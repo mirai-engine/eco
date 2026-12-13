@@ -1,5 +1,6 @@
 package eco
 
+import "core:net"
 import "core:testing"
 import "core:time"
 import dw "desktop_wire"
@@ -72,6 +73,38 @@ reject_video_chunks :: proc(t: ^testing.T) {
     response := []byte{0, 2, 1, 0, 0, 0, 1, 0x65}
     testing.expect(t, valid_video_response(.H264, response) && !valid_video_response(.Hevc, response))
     for i in 0..<len(response) { testing.expect(t, !valid_video_response(.H264, response[:i])) }
+}
+
+@(test)
+video_route_limits :: proc(t: ^testing.T) {
+    host, _ := net.parse_endpoint("127.0.0.1:8443")
+    relay, _ := net.parse_endpoint("127.0.0.1:9443")
+    link := Link{remote = host}
+    stream := Stream{link = &link}
+    slot := &stream
+    for codec in ([]dw.Codec{.H264, .Hevc, .Mjpeg}) {
+        for rate in ([]int{1, 24, 30, 31, 60}) {
+            request: [4+dw.VIDEO_SIZE]byte
+            d := Desktop_Call{codec = codec, request = request[:], video_slot = &slot,
+                              relay = relay, requested_fps = rate, requested_kbps = 12000}
+            for addr in ([]net.Endpoint{host, relay, host}) {
+                link.remote = addr
+                update_video_rate(&d)
+                fps := min(rate, 30) if addr.port == relay.port else rate
+                slack := d.interval*time.Duration(fps) - time.Second
+                testing.expect(t, slack >= 0 && slack < time.Duration(fps))
+                if codec == .Mjpeg {
+                    testing.expect(t, request == {})
+                } else {
+                    testing.expect_value(t, int(request[9]), fps)
+                    testing.expect_value(t, int(dw.get_u32(request[12:])), 12000*fps/rate)
+                }
+                begin_desktop_request(&d)
+                update_video_rate(&d)
+                testing.expect(t, !d.force)
+            }
+        }
+    }
 }
 
 @(test)

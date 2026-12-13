@@ -309,8 +309,11 @@ def main():
         for x, command in [(370,"gemini"), (230,"codex")]:
             ui.click(x, 322)
             wait(lambda: f"agent_command={command}\n" in (home/"tray.conf").read_text())
-        ui.click(660, 322)
         launch = base/"launch-args"
+        ui.click(415, 220)
+        wait(lambda: launch.exists() and len(launch.read_text().splitlines()) == 4)
+        assert launch.read_text().splitlines() == [str(BINARY), "--host", "lab", "shell"]
+        ui.click(660, 322)
         wait(lambda: launch.exists() and len(launch.read_text().splitlines()) == 5)
         args = launch.read_text().splitlines()
         assert args[:4] == [str(BINARY), "--host", "lab", "attach"], args

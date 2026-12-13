@@ -41,13 +41,17 @@ login_text :: proc(exe: string, mac: bool) -> string {
     }
     path := strings.to_string(b)
     if mac {
+        association := ""
+        if strings.has_suffix(exe, ".app/Contents/MacOS/eco-tray") {
+            association = "<key>AssociatedBundleIdentifiers</key><array><string>com.mirai.eco</string></array>\n"
+        }
         return fmt.tprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>Label</key><string>com.eco.tray</string>
-<key>ProgramArguments</key><array><string>%s</string><string>--hidden</string></array>
+%s<key>ProgramArguments</key><array><string>%s</string><string>--hidden</string></array>
 <key>RunAtLoad</key><true/>
 </dict></plist>
-`, path)
+`, association, path)
     }
     return fmt.tprintf("[Desktop Entry]\nType=Application\nName=Eco\nExec=\"%s\" --hidden\nTerminal=false\n", path)
 }

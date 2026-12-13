@@ -2,6 +2,7 @@
 """The real Linux helper under Xvfb with two RandR monitors: eco drives it through a server and
 client, and an Xlib probe window checks capture pixels, pointer, keys, typing and clipboard."""
 from contextlib import ExitStack
+import base64
 import ctypes as C
 import json
 import os
@@ -14,7 +15,9 @@ import time
 import zlib
 
 from extended_test import endpoint, port_for, wait_ready
+from shares_test import selection
 from smoke import background, cli
+from tools_test import call, tools
 
 ROOT = Path(__file__).resolve().parent.parent
 HELPER = ROOT / "bin" / "eco-desktop"
@@ -256,8 +259,10 @@ def main():
         client_key = cli("keygen", base / "client.key").stdout.decode().strip()
         cli("trust", "add", base / "clients", client_key, "desktop")
         port = port_for()
-        local = base / "client"
-        env = {**x11_env, "ECO_SOCKET": str(local), "ECO_DESKTOP_SOCKET": str(socket_path)}
+        env = {**x11_env, "ECO_HOME": str(base / "eco"), "ECO_DESKTOP_SOCKET": str(socket_path),
+               "ECO_HOST": "lab", "ECO_PEER": server_key}
+        cli("host", "add", "lab", endpoint(port), base / "client.key", env=env)
+        local = Path(selection(env, "--host", "lab")["socket"])
         server = stack.enter_context(background("serve", endpoint(port), base / "server.key", base / "clients",
                                                 base, "run", env=env))
         assert b"listening" in server.stderr.readline()
@@ -339,6 +344,23 @@ def main():
             probe.own_clipboard(b"xyz", getter)
             output, errors = getter.communicate(timeout=5)
         assert getter.returncode == 0 and output == b"xyz", (getter.returncode, output, errors)
+
+        # Drive the second monitor from an MCP screenshot and verify actual X11 events.
+        with tools(env) as agent:
+            assert json.loads(call(agent, "screen_info")[0]["text"])["layout"] == layout
+            image = call(agent, "screenshot", monitor=2)[1]
+            width, height, rows = png_pixels(base64.b64decode(image["data"], validate=True))
+            assert (width, height) == (800, 900)
+            assert rows[100][300:303] == RIGHT.to_bytes(3, "big")
+            probe.events()
+            call(agent, "move", x=111, y=123)
+            call(agent, "click", x=100, y=100)
+            call(agent, "type", text="eco")
+            call(agent, "key", spec="Enter")
+            events = probe.events()
+            assert any(e[0] == MOTION and e[1:3] == (911, 123) for e in events)
+            assert [e[1:3] for e in events if e[0] == BUTTON_PRESS] == [(900, 100)]
+            assert [e[2] for e in events if e[0] == KEY_PRESS] == [101, 99, 111, 0xff0d]
 
         # 11. A stale layout serial is rejected once the monitors change.
         desktop("move", "1", "1", "--layout", str(layout))

@@ -4,6 +4,7 @@ import "core:c"
 import "core:crypto"
 import "core:crypto/ecdh"
 import "core:crypto/ed25519"
+import "core:encoding/base64"
 import "core:encoding/hex"
 import "core:fmt"
 import "core:net"
@@ -36,13 +37,21 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   issuer-keygen KEY
   grant ISSUER_KEY SERVER_KEY CLIENT_KEY RWXT TTL_SECONDS PATH
   client SOCKET UDP KEY PEER         keep a client daemon in the foreground
+  relay UDP KEY CLIENTS              coordinate paired devices and relay encrypted UDP
+  relay set UDP RELAY_PUB | relay status | relay clear
+  tools                              expose the named target over MCP stdio
   ping                               request via the local daemon
+  route                              show the active UDP endpoint and ping time
   ping-early UDP KEY PEER             send a cold 0-RTT ping in Noise IK's first message
   stat|list|hash|watch PATH            native operations inside the server root
   read PATH                          write remote bytes to stdout
   get REMOTE LOCAL
   write REMOTE                       read bytes from stdin
   put LOCAL REMOTE
+  shell                              open an interactive remote shell
+  shell -c|-lc SCRIPT [NAME [ARG...]]
+                                     NAME sets $0 (default sh), ARGs set $1...
+                                     omit "shell" with --host NAME or ECO_HOST
   run [--stdin|--no-stdin] [--sh] [--cwd DIR] [--timeout-ms N] -- PROGRAM [ARG...]
                                      --sh runs PROGRAM as a script of the server's POSIX
                                      shell with ARGs as $1...: /bin/sh, or Git Bash on Windows
@@ -52,6 +61,9 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
                                      attach from a terminal to a --tty job is interactive;
                                      Ctrl-] detaches and leaves the job running
   snapshot ID                        print the screen of a --tty job as plain text
+  send ID TEXT [--enter]             send terminal input without attaching or resizing
+  wait ID                            wait for exit without downloading the job output
+  events ID [STDOUT_OFFSET STDERR_OFFSET]  stream JSON lines with byte offsets and exit status
   desktop info [--max-dim N]         print monitors, pointer and layout as JSON
   desktop capture [--monitor ID] [--max-dim N] [--format jpeg|png] [--quality Q] [--no-cursor] [--meta]
   desktop stream [FPS] [--monitor ID] [--max-dim N] [--quality Q] [--no-cursor]
@@ -372,6 +384,23 @@ print_screen_info :: proc(data: []byte) -> bool {
     return true
 }
 
+shell_cli :: proc(args: []string) -> int {
+    if len(args) == 0 {
+        return command_cli([]string{"tty", "--sh", "--", "exec sh -i"})
+    }
+    if len(args) < 2 || (args[0] != "-c" && args[0] != "-lc") { return error_exit(USAGE) }
+    if len(args) == 2 && args[0] == "-c" && args[1] != "" {
+        return command_cli([]string{"run", "--sh", "--", args[1]})
+    }
+    // Let the remote shell assign $0 and positional parameters without re-quoting caller data.
+    prefix := []string{"run", "--sh", "--", `exec sh "$@"`}
+    command, err := make([]string, len(prefix)+len(args), context.temp_allocator)
+    if err != nil { return error_exit("out of memory") }
+    copy(command, prefix)
+    copy(command[len(prefix):], args)
+    return command_cli(command)
+}
+
 command_cli :: proc(args: []string) -> int {
     command := args[0]
     op: Op
@@ -384,6 +413,7 @@ command_cli :: proc(args: []string) -> int {
     screen_seen := false
     desktop: dw.Request
     job_data: [MESSAGE_MAX-1]byte
+    offsets: [2]int
     switch command {
     case "desktop":
         error: string
@@ -402,9 +432,9 @@ command_cli :: proc(args: []string) -> int {
     case "shares":
         if len(args) != 1 { return error_exit(USAGE) }
         op = .Shares
-    case "ping":
+    case "ping", "route":
         if len(args) != 1 { return error_exit(USAGE) }
-        op = .Ping
+        op = .Ping if command == "ping" else .Route
     case "start":
         rest := args[1:]
         identified, tty := false, false
@@ -445,15 +475,23 @@ command_cli :: proc(args: []string) -> int {
         if run[4] & RUN_STDIN != 0 { return error_exit("background jobs require a command without stdin") }
         if tty { run[4] |= RUN_TTY }
         payload, op = command_data[:JOB_ID+len(run)], .Start
-    case "attach", "kill", "snapshot":
-        attaching := command == "attach"
+    case "send":
+        if len(args) != 3 && !(len(args) == 4 && args[3] == "--enter") { return error_exit(USAGE) }
+        if !decode_key(args[1], job_data[:JOB_ID]) { return error_exit("expected a 32-character job id") }
+        n := len(args[2]) + int(len(args) == 4)
+        if n == 0 || n > len(job_data)-JOB_ID { return error_exit("invalid terminal input length") }
+        copy(job_data[JOB_ID:], args[2])
+        if len(args) == 4 { job_data[JOB_ID+n-1] = '\r' }
+        payload, op = job_data[:JOB_ID+n], .Job_Send
+    case "attach", "events", "wait", "kill", "snapshot":
+        attaching := command == "attach" || command == "events"
         if len(args) != 2 && !(attaching && len(args) == 4) { return error_exit(USAGE) }
         if !decode_key(args[1], job_data[:JOB_ID]) { return error_exit("expected a 32-character job id") }
         size := JOB_ID
         if attaching {
             size += 16
             // Without offsets, a local terminal attaches interactively to a job that has one.
-            if len(args) == 2 && eco_terminal_size(0, &term_rows, &term_cols) == 0 &&
+            if command == "attach" && len(args) == 2 && eco_terminal_size(0, &term_rows, &term_cols) == 0 &&
                eco_terminal_size(1, &term_rows, &term_cols) == 0 {
                 encode_size(job_data[size:], u16(min(int(term_rows), VT_MAX_ROWS)), u16(min(int(term_cols), VT_MAX_COLS)))
                 size += 4
@@ -464,11 +502,13 @@ command_cli :: proc(args: []string) -> int {
                     offset, valid := strconv.parse_int(value, 10)
                     if !valid || offset < 0 || offset > JOB_OUTPUT_MAX { return error_exit("invalid job offset") }
                     put_u64(job_data[JOB_ID+i*8:], u64(offset))
+                    offsets[i] = offset
                 }
             }
         }
         payload = job_data[:size]
         op = .Attach if attaching else (.Kill if command == "kill" else .Snapshot)
+        if command == "wait" { op = .Job_Wait }
     case "jobs":
         if len(args) != 1 { return error_exit(USAGE) }
         op = .Jobs
@@ -487,7 +527,8 @@ command_cli :: proc(args: []string) -> int {
         op = .Read if command == "get" else .Write
         path, local = args[1], args[2]
         if op == .Write { path, local = local, path }
-        if bulk_enabled() { return bulk_client(op, path, local) }
+        // Bulk TCP dials the saved address directly and cannot migrate between routes.
+        if bulk_enabled() && env("ECO_RELAY") == "" { return bulk_client(op, path, local) }
     case:
         if len(args) != 2 { return error_exit(USAGE) }
         path = args[1]
@@ -547,7 +588,15 @@ command_cli :: proc(args: []string) -> int {
     desktop_reply := make([dynamic]byte, context.temp_allocator)
     verified := false
     for {
-        if op == .Desktop_Stream && eco_stopping() != 0 { return 130 }
+        if eco_stopping() != 0 { return 130 }
+        if op == .Watch {
+            // A stop can arrive between printing the last change and the next blocking read.
+            mask := c.int(POLL_READ)
+            ready := eco_poll(&fd, &mask, 1, 250)
+            if eco_stopping() != 0 { return 130 }
+            if ready < 0 { return error_exit("cannot wait for file changes") }
+            if ready == 0 { continue }
+        }
         response := read_local(fd, buffer[:])
         if response == nil {
             if eco_stopping() != 0 { return 130 }
@@ -561,6 +610,9 @@ command_cli :: proc(args: []string) -> int {
             if len(body) != 4 { return error_exit("invalid exit status") }
             if op == .Snapshot && !screen_seen { return error_exit("job screen unavailable") }
             result := get_u32(body)
+            if command == "events" {
+                fmt.printfln(`{{"event":"exit","code":%d}}`, result)
+            }
             if result != 0 { return process_exit(result) }
             if op == .Read && !verified { return error_exit("missing file digest") }
             if temp != "" {
@@ -597,6 +649,17 @@ command_cli :: proc(args: []string) -> int {
             if op == .Jobs || op == .Start || op == .Shares { fmt.println(string(body)) }
             else { fmt.printfln("%q", string(body)) }
         case .Stdout, .Stderr:
+            if command == "events" {
+                channels := JOB_CHANNELS
+                i := int(Op(response[0]) == .Stderr)
+                data, err := base64.encode(body)
+                if err != nil { return error_exit("cannot encode job output") }
+                fmt.printfln(`{{"event":"%s","offset":%d,"base64":"%s"}}`,
+                             channels[i], offsets[i], string(data))
+                delete(data)
+                offsets[i] += len(body)
+                continue
+            }
             if op == .Read { blake3.update(&hasher, body) }
             if op == .Desktop_Query && dw.Action(payload[1]) == .Info {
                 if len(desktop_reply)+len(body) > dw.DESKTOP_CLIPBOARD_GET_MAX { return error_exit("desktop info is too large") }
@@ -640,6 +703,11 @@ main :: proc() {
     }
     if len(args) == 0 { os.exit(error_exit(USAGE)) }
     switch args[0] {
+    case "serve", "client", "use":
+        if !load_relay_settings() { os.exit(error_exit("invalid relay configuration")) }
+    }
+    switch args[0] {
+    case "relay": os.exit(relay_cli(args[1:]))
     case "autostart": os.exit(autostart_cli(args[1:]))
     case "control": os.exit(control_cli(args[1:]))
     case "host": os.exit(host_cli(args[1:]))
@@ -649,6 +717,10 @@ main :: proc() {
     case "client", "ping-early":
         if share != "" && os.set_env("ECO_SHARE", share) != nil { os.exit(125) }
     case:
+        if !load_relay_settings() { os.exit(error_exit("invalid relay configuration")) }
+        if (args[0] == "-c" || args[0] == "-lc") && alias == "" && env("ECO_HOST") == "" {
+            os.exit(error_exit("shell flags require --host NAME or ECO_HOST"))
+        }
         show := args[0] == "whoami" || args[0] == "status"
         if args[0] == "request" && len(args) == 2 && valid_request(args[1]) {
             share = args[1] if valid_name(args[1]) else REQUEST_PC
@@ -658,6 +730,12 @@ main :: proc() {
         if show { os.exit(0) }
     }
     switch args[0] {
+    case "tools":
+        os.exit(tools_cli(args[1:], alias, share))
+    case "shell":
+        os.exit(shell_cli(args[1:]))
+    case "-c", "-lc":
+        os.exit(shell_cli(args))
     case "help", "--help", "-h":
         fmt.print(USAGE)
     case "keygen":

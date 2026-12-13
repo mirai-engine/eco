@@ -156,7 +156,7 @@ end run`
     if len(args) == 0 { notice(a, "Set a terminal command"); return }
     append(&args, eco.sibling("eco"), "--host", host)
     if foreground_agent { append(&args,"tty","--",agent_command(a.cfg.agent)) }
-    else if id == "" { append(&args, "tty", "--sh", "--", "exec sh -i") }
+    else if id == "" { append(&args, "shell") }
     else { append(&args, "attach", id) }
     detach(a, args[:])
 }

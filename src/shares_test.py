@@ -427,6 +427,7 @@ def main():
         rejected(guest, *b, "run", "--", "/usr/bin/true")
         rejected(guest, *b, "put", alpha / "which", "which")
         assert output(guest, *a, "run", "--sh", "--", "cat which") == "alpha"
+        rejected(guest, *a, "run", "--", "/bin/cat", str(beta / "which"))
         job = output(guest, *a, "start", "--sh", "--", "cat which").strip()
         assert output(guest, *a, "attach", job) == "alpha"
         rejected(guest, *b, "attach", job)
@@ -439,8 +440,9 @@ def main():
         output(owner, "control", "reload")
         if sys.platform == "linux":
             sandbox(guest, False)
-            rejected(guest, *a, "run", "--sh", "--", "echo nope > locked")
-            assert not (alpha / "locked").exists()
+        assert output(guest, *a, "run", "--sh", "--", "cat which") == "alpha"
+        rejected(guest, *a, "run", "--sh", "--", "echo nope > locked")
+        assert not (alpha / "locked").exists()
         output(owner, "access", "grant", guest_key, "alpha", "rwxg", "3")
         output(owner, "control", "reload")
         start = time.monotonic()

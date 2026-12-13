@@ -17,7 +17,7 @@ Op :: enum u8 {
     Desktop_Capture = 24, Desktop_Stream, Desktop_Input, Command_Spec, Arguments, Snapshot,
     Desktop_Query = 30, Desktop_Control,
     Stdout = 32, Stderr, Entry, Info, Digest, Done, Failure, Ready, Output_End,
-    Shares = 41, Request_Share,
+    Shares = 41, Request_Share, Route, Job_Send, Job_Wait,
 }
 
 Access :: enum { Read, Write, Run, Tunnel }
@@ -32,6 +32,7 @@ SHELL_MISSING :: "Git Bash is required on Windows: install Git for Windows " +
 
 Server :: struct {
     udp: net.UDP_Socket,
+    relay: net.Endpoint,
     own: ecdh.Private_Key,
     // Trust store of client keys, read on every handshake so a revocation applies at once.
     clients: string,
@@ -307,7 +308,7 @@ open_call :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, message:
 }
 
 job_op :: proc(op: Op) -> bool {
-    return (op >= .Start && op <= .Kill) || op == .Snapshot
+    return (op >= .Start && op <= .Kill) || op == .Snapshot || op == .Job_Send || op == .Job_Wait
 }
 
 allow_command :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call) -> bool {
@@ -567,7 +568,7 @@ pump_call :: proc(stream: ^Stream, call: ^Server_Call, buffer: []byte) -> bool {
         if time.tick_since(call.deadline) >= 0 { fail_call(stream, call, "share request expired") }
     case .Desktop_Capture, .Desktop_Stream, .Desktop_Input, .Desktop_Query, .Desktop_Control:
         return pump_desktop(stream, call)
-    case .Attach, .Snapshot:
+    case .Attach, .Snapshot, .Job_Send, .Job_Wait:
         if call.relay != .None { return pump_relay(stream, call, buffer) }
         return pump_job(stream, call, buffer)
     case .Jobs:
@@ -658,25 +659,31 @@ process_stream :: proc(server: ^Server, slot: ^^Stream) -> bool {
     return progressed
 }
 
-receive_server :: proc(server: ^Server, packet, scratch: []byte, from: net.Endpoint) {
+receive_server :: proc(server: ^Server, udp: net.UDP_Socket, packet, scratch: []byte,
+                       from: net.Endpoint) {
     header, ok := parse_header(packet)
     if !ok { return }
     if header.kind == .Pair {
-        receive_pair(server, packet, header, from)
+        if udp == server.udp { receive_pair(server, packet, header, from) }
         return
     }
     for link in server.links {
         if link == nil || link.id != header.id { continue }
         if header.kind == .Hello {
-            if !link.verified && same_endpoint(from, link.remote) &&
+            known := same_endpoint(from, link.remote) || same_endpoint(from, server.relay)
+            if !link.verified && known &&
                string(link.client_hello[:link.hello_len]) == string(packet) {
-                _, _ = net.send_udp(server.udp, link.server_hello[:link.welcome_len], from)
+                // The direct request may have arrived over a one-way path. Only a valid
+                // post-handshake record may select this alternate return address.
+                if !same_endpoint(from, link.remote) { link.path = from }
+                _, _ = net.send_udp(udp, link.server_hello[:link.welcome_len], from)
             }
         } else {
             if link.closing || (link.grant_expiry != 0 && u64(time.to_unix_seconds(time.now())) >= link.grant_expiry) {
                 return
             }
-            if query := receive_record(link, header, from, packet, scratch, true); query != nil {
+            if query := receive_record(link, header, from, packet, scratch, true, udp);
+               query != nil {
                 if !binding_valid(&link.binding, true) {
                     _ = send_record(link, .Close, []byte{0}, link.remote)
                     link.closing = true
@@ -696,7 +703,7 @@ receive_server :: proc(server: ^Server, packet, scratch: []byte, from: net.Endpo
     for &slot in server.links {
         if slot != nil { continue }
         server.handshakes += 1
-        slot = accept_link(server, from, packet, header)
+        slot = accept_link(server, udp, from, packet, header)
         return
     }
 }
@@ -734,8 +741,30 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
     if udp_fd < 0 { net.close(udp); return error_exit("cannot register UDP socket") }
     defer _ = eco_close(udp_fd)
     if eco_fd_setup(udp_fd, 1) < 0 { return error_exit("cannot configure UDP socket") }
+    relay, configured := relay_for_endpoint(endpoint)
+    if !configured {
+        return error_exit("invalid IPv4 relay configuration")
+    }
+    // Keep LAN replies off the outbound mapping. On macOS a local exchange can make
+    // subsequent sends to the public relay on the same socket fail with EHOSTUNREACH.
+    sockets := [2]net.UDP_Socket{udp, 0}
+    socket_count := 1
+    wan_fd: c.int = -1
+    defer close_fd(&wan_fd)
+    if relay.endpoint.port != 0 {
+        wan, wan_err := net.make_bound_udp_socket(endpoint.address, 0)
+        if wan_err != nil { return error_exit("cannot bind relay socket", wan_err) }
+        wan_fd = eco_socket_fd(uintptr(wan))
+        if wan_fd < 0 { net.close(wan); return error_exit("cannot register relay socket") }
+        if eco_fd_setup(wan_fd, 1) < 0 { return error_exit("cannot configure relay socket") }
+        sockets[1], socket_count = wan, 2
+    }
+    registration: Relay_Dial
+    last_direct: time.Tick
+    defer relay_clear(&registration)
     server := Server{udp = udp, own = own^, clients = clients, root = fd, access = access, policy = policy, root_path = root, jobs = jobs}
     server.policy_file = policy_path()
+    server.relay = relay.endpoint
     server.policy_required = env("ECO_POLICY") != ""
     if _, valid := server_policy(&server); !valid { return error_exit("invalid or missing policy") }
     if path := os.get_env("ECO_DESKTOP_SOCKET", context.temp_allocator); path != "" {
@@ -759,7 +788,12 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
     if bulk_enabled() && !enable_bulk(endpoint, &bulk) { return error_exit("cannot listen for bulk TCP") }
     defer clear_bulk(&bulk)
     defer ecdh.private_key_clear(&server.own)
-    defer for &link in server.links { if link != nil { close_link(&link) } }
+    defer for &link in server.links {
+        if link == nil { continue }
+        // Let warm clients reconnect immediately after a managed listener restart.
+        if link.verified { _ = send_record(link, .Close, []byte{0}, link.remote) }
+        close_link(&link)
+    }
 
     children := eco_child_events()
     if children < 0 { return error_exit("cannot subscribe to child exit") }
@@ -771,11 +805,31 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
     scratch: [KCP_MTU]byte
     for eco_stopping() == 0 {
         _ , _ = runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+        if relay.endpoint.port != 0 {
+            if registration.link.id == 0 ||
+               time.tick_since(registration.link.born) >= 15*time.Second {
+                if !relay_begin(&registration, &relay, sockets[1], own) {
+                    return error_exit("cannot initialize relay registration")
+                }
+            }
+            // After direct traffic some hosts stop receiving invitations until they
+            // send to the relay again. Refresh within the four-second dial window.
+            recent := last_direct != {} && time.tick_since(last_direct) < 4*time.Second
+            slow := registration.link.verified && !recent
+            relay_send(&registration, 5*time.Second if slow else time.Second)
+        }
         for eco_read(children, raw_data(buffer[:]), c.int(len(buffer))) > 0 {}
-        for _ in 0..<64 {
-            n, from, read_err := net.recv_udp(udp, buffer[:])
-            if read_err != nil { break }
-            receive_server(&server, buffer[:n], scratch[:], from)
+        for sock in sockets[:socket_count] {
+            for _ in 0..<64 {
+                n, from, read_err := net.recv_udp(sock, buffer[:])
+                if read_err != nil { break }
+                if sock != udp && same_endpoint(from, relay.endpoint) &&
+                   n >= HEADER_SIZE && buffer[4] >= 128 {
+                    relay_input(&registration, buffer[:n], clients)
+                    continue
+                }
+                receive_server(&server, sock, buffer[:n], scratch[:], from)
+            }
         }
         timeout: c.int = 1000
         if server.pairing.active {
@@ -786,6 +840,10 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
         fds[0], events[0] = udp_fd, POLL_READ
         fds[1], events[1] = children, POLL_READ
         count := 2
+        if wan_fd >= 0 {
+            fds[count], events[count] = wan_fd, POLL_READ
+            count += 1
+        }
         if server.controlled {
             poll_control(&server, &control, &fds[count], &events[count], &timeout)
             count += 1
@@ -793,6 +851,11 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
         poll_bulk(&bulk, &server, fds[:], events[:], &count, &timeout)
         for &link in server.links {
             if link == nil { continue }
+            if relay.endpoint.port != 0 && link.verified &&
+               !same_endpoint(link.remote, relay.endpoint) &&
+               (last_direct == {} || time.tick_diff(last_direct, link.seen) > 0) {
+                last_direct = link.seen
+            }
             timeout = min(timeout, 200)
             if (link.grant_expiry != 0 && unix_now() >= link.grant_expiry) || !binding_valid(&link.binding) {
                 _ = send_record(link, .Close, []byte{0}, link.remote)

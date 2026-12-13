@@ -15,6 +15,9 @@ manage shared folders and approve requests. See the [tray guide](src/README.md#e
 for setup and [Devices](src/README.md#devices) for the difference between viewing and controlling.
 
 - On macOS, install the Homebrew libraries with `brew install sdl3 sdl3_ttf ffmpeg`.
+  Allow Local Network access for Eco. If only one direction uses the LAN, check
+  [permissions and active clients](src/relay.md#macos-local-network-access).
+  For a personal build, see [local macOS installation](src/README.md#local-macos-installation).
 - On Windows, run the included `install-media.ps1` from PowerShell for desktop streaming. It
   downloads the matching FFmpeg build, verifies its SHA-256 and installs the four shared libraries
   next to Eco. The CLI and tray work without this download.
@@ -34,7 +37,30 @@ Follow the [pairing instructions](src/README.md#build-and-pair) to authorize a c
 when starting the server if the client should be able to run tools on that machine. Remote processes
 run with the server account's privileges unless a scoped execution grant applies.
 
+## Connect across networks
+
+Eco prefers a direct connection. For paired machines on separate networks you can run an
+[optional Eco relay](src/relay.md) on your own server. It introduces peers and forwards
+encrypted packets when the direct route fails. Local connections need no infrastructure.
+
 ## Use ECO from an agent
+
+For a paired host, `eco --host mac shell` opens an interactive remote shell. Run
+`eco --host mac route` to see the authenticated UDP endpoint and ping time.
+
+For a local tool that lets you choose its shell, set the shell executable to the absolute path
+of `eco` and set `ECO_HOST=mac` in that process. Optionally set `ECO_SHARE=project`.
+The tool can now invoke the shell with `-c` or `-lc` and a script. Only shell calls made through
+that executable run remotely. Direct filesystem and desktop APIs still target the local machine.
+See [remote shells](src/README.md#remote-shells) for examples and permission requirements.
+
+An agent can run a persistent terminal with `eco start --tty`, send input with `eco send`,
+read its screen with `eco snapshot`, and wait for completion with `eco wait`. Use `eco events`
+to stream or resume its output as JSON lines. See [job control](src/README.md#driving-jobs-from-scripts-and-agents).
+
+For clients that support MCP over stdio, launch `eco --host mac tools` to use remote files,
+screenshots and input. Launch `eco --host mac --share project tools` for files only.
+See [Eco tools](src/tools.md) for setup, scope and limits.
 
 After pairing and setting the client environment, an agent with a local shell tool can call the CLI
 directly. This example uses a client built on macOS or Linux and a remote checkout with Git installed.

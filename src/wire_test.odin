@@ -3,11 +3,85 @@ package eco
 import "core:crypto/ecdh"
 import "core:crypto/noise"
 import "core:fmt"
+import "core:net"
 import "core:os"
 import "core:strings"
 import "core:testing"
 import "core:time"
 import "deps:blake3"
+
+@(test)
+relay_control_is_separate :: proc(t: ^testing.T) {
+    data: [HEADER_SIZE+1]byte
+    for i in 0..<256 {
+        kind := Packet_Kind(i)
+        write_header(data[:], kind, 7, 0)
+        _, control := parse_header(data[:], true)
+        _, session := parse_header(data[:])
+        testing.expect(t, control == (kind >= .Hub_Start && kind <= .Hub_Route))
+        testing.expect(t, session == (kind >= .Hello && kind <= .Desktop_IDR))
+        testing.expect(t, !control || !session)
+    }
+    write_header(data[:], .Hub_Start, 0, 0)
+    _, valid := parse_header(data[:], true)
+    testing.expect(t, !valid)
+}
+
+@(test)
+relay_destinations :: proc(t: ^testing.T) {
+    packed: [6]byte
+    for addr in ([]string{"0.0.0.0:10", "224.0.0.1:12", "255.255.255.255:9", "127.0.0.1:0",
+                          "10.0.0.1:65535", "127.0.0.1:8443"}) {
+        ep, parsed := net.parse_endpoint(addr)
+        testing.expect(t, parsed)
+        relay_address(packed[:], ep)
+        result := relay_endpoint(packed[:])
+        allowed := addr == "10.0.0.1:65535" || addr == "127.0.0.1:8443"
+        testing.expect(t, same_endpoint(result, ep) if allowed else result.port == 0)
+    }
+}
+
+@(test)
+relay_admission_expiry :: proc(t: ^testing.T) {
+    dir, err := os.make_directory_temp("", "eco-hub-*", context.temp_allocator)
+    testing.expect(t, err == nil)
+    defer _ = os.remove_all(dir)
+    hub := new(Relay_Hub)
+    defer free(hub)
+    hub.clients = fmt.tprintf("%s/peers", dir)
+    client, server: [32]byte = 1, 2
+    testing.expect(t, trust_put(hub.clients, trust_entry(client[:], "client"), false))
+    host := trust_entry(server[:], "server")
+    testing.expect(t, trust_put(hub.clients, host, false))
+    for &slot, i in hub.slots[:4] {
+        slot.peer, slot.target, slot.sid = client, server, u64(i+1)
+        slot.link.id, slot.link.verified, slot.link.seen = slot.sid, i != 1, time.tick_now()
+        if i == 2 { slot.sid, slot.target = 0, {} }
+        age := [4]int{0, 6, 46, 91}
+        slot.link.seen = time.tick_add(slot.link.seen, -time.Duration(age[i])*time.Second)
+    }
+    relay_expire(hub)
+    for &slot, i in hub.slots[:4] { testing.expect(t, (slot.link.id != 0) == (i == 0)) }
+    host.revoked = true
+    testing.expect(t, trust_put(hub.clients, host, false))
+    hub.checked = {}
+    relay_expire(hub)
+    testing.expect(t, hub.slots[0].link.id == 0)
+}
+
+@(test)
+lan_only_for_private_ipv4 :: proc(t: ^testing.T) {
+    for addr in ([]string{"10.0.0.1:8444", "172.16.0.2:8444", "192.168.0.75:8444"}) {
+        endpoint, ok := net.parse_endpoint(addr)
+        dst := lan_destination(endpoint)
+        testing.expect(t, ok && dst.port == 8444 && net.is_limited_broadcast(dst.address))
+    }
+    for addr in ([]string{"127.0.0.1:8444", "172.32.0.1:8444", "8.8.8.8:8444",
+                          "0.0.0.0:8444", "[fd00::1]:8444", "[::1]:8444"}) {
+        endpoint, ok := net.parse_endpoint(addr)
+        testing.expect(t, ok && lan_destination(endpoint).port == 0)
+    }
+}
 
 @(test)
 keepalives_cover_rotated_links :: proc(t: ^testing.T) {

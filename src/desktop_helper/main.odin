@@ -43,6 +43,7 @@ Connection :: struct {
     response: [dynamic]byte,
     sent: int,
     encoder: rawptr,
+    video: Video_History,
     control: bool,
     held: [64]Held_Key,
     buttons: bit_set[dw.Button],

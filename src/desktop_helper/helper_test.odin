@@ -2,6 +2,7 @@ package main
 
 import "core:strings"
 import "core:testing"
+import "core:time"
 import dw "../desktop_wire"
 
 @(test)
@@ -109,4 +110,35 @@ named_keys_complete :: proc(t: ^testing.T) {
         testing.expect(t, WINDOWS_KEYS[key].vk == 0x70 + u16(int(key)-int(dw.Named_Key.F1)))
     }
     testing.expect(t, char_keysym('a') == 'a' && char_keysym('é') == 0xe9 && char_keysym('€') == 0x010020ac)
+}
+
+@(test)
+idle_video :: proc(t: ^testing.T) {
+    rgb: [32*16*3]byte
+    v := dw.Video{codec = .H264, fps = 60, bitrate = 4000}
+    now := time.tick_now()
+    first, force, skip := video_plan({}, v, rgb[:], 32, 16, now)
+    testing.expect(t, force && !skip)
+    history := Video_History{previous = first, last_key = now}
+    _, force, skip = video_plan(history, v, rgb[:], 32, 16, now)
+    testing.expect(t, !force && !skip, "send a trailing delta to expose loss")
+    history.repeated = true
+    before := time.tick_add(now, 1999*time.Millisecond)
+    _, force, skip = video_plan(history, v, rgb[:], 32, 16, before)
+    testing.expect(t, !force && skip)
+    _, force, skip = video_plan(history, v, rgb[:], 32, 16, time.tick_add(now, 2*time.Second))
+    testing.expect(t, force && !skip, "idle refresh")
+    v.force = true
+    forced, requested, omitted := video_plan(history, v, rgb[:], 32, 16, now)
+    testing.expect(t, requested && !omitted && forced == first, "forced IDR")
+    v.force = false
+    _, _, skip = video_plan(history, v, rgb[:], 16, 32, now)
+    testing.expect(t, !skip, "new dimensions with identical pixels")
+    v.codec = .Hevc
+    _, _, skip = video_plan(history, v, rgb[:], 32, 16, now)
+    testing.expect(t, !skip, "codec changed")
+    v.codec = .H264
+    blend_cursor(rgb[:], 32, 16, []u32{0xff0000ff}, 1, 1, 31, 15)
+    _, force, skip = video_plan(history, v, rgb[:], 32, 16, now)
+    testing.expect(t, !force && !skip, "cursor change in the last byte")
 }

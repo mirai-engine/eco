@@ -187,14 +187,20 @@ open_job :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body: []b
             copy(call.terminal[:], body[16:])
             call.relay = .Waiting
         }
-    case .Snapshot:
-        if len(body) != 0 || !job_exists(call.job_path, "request") {
+    case .Snapshot, .Job_Send, .Job_Wait:
+        if (call.op == .Job_Send) != (len(body) > 0) || !job_exists(call.job_path, "request") {
             fail_call(stream, call, "job does not exist")
             return
         }
+        if call.op == .Job_Wait { return }
         if !job_is_terminal(call.job_path) {
             fail_call(stream, call, "job has no terminal; start it with --tty")
             return
+        }
+        if call.op == .Job_Send {
+            // Keep the request here until the worker connects. No response can arrive yet.
+            call.relay_in[0] = byte(call.op)
+            call.relay_used = 1 + copy(call.relay_in[1:], body)
         }
         call.relay = .Waiting
     case .Kill:
@@ -237,6 +243,7 @@ pump_job :: proc(stream: ^Stream, call: ^Server_Call, buffer: []byte) -> bool {
     code, finished := job_status(call.job_path)
     progress := false
     for name, i in JOB_CHANNELS {
+        if call.op == .Job_Wait { break }
         if call.job_output[i] == nil {
             path := job_file(call.job_path, name)
             call.job_output[i], _ = os.open(path)

@@ -38,6 +38,7 @@ Job_Terminal :: struct {
     // Input the pseudo-terminal has not accepted yet; clients are not read until it drains.
     pending: [MESSAGE_MAX]byte,
     pending_used, pending_offset: int,
+    sender: ^Job_Client,
 }
 
 job_is_terminal :: proc(path: string) -> bool {
@@ -139,12 +140,12 @@ receive_client :: proc(terminal: ^Job_Terminal, client: ^Job_Client, message: []
         resize_terminal(terminal, body)
         client.live = true
         return queue_repaint(terminal, client)
-    case .Input:
-        if !client.live || len(body) == 0 { return false }
-        if terminal.master >= 0 {
-            terminal.pending_used = copy(terminal.pending[:], body)
-            terminal.pending_offset = 0
-        }
+    case .Input, .Job_Send:
+        single := Op(message[0]) == .Job_Send
+        if client.live == single || len(body) == 0 || terminal.master < 0 { return false }
+        if single { terminal.sender = client }
+        terminal.pending_used = copy(terminal.pending[:], body)
+        terminal.pending_offset = 0
         return true
     case .Resize:
         if !client.live || len(body) != 4 { return false }
@@ -256,13 +257,26 @@ run_job_terminal :: proc(path: string, call: ^Server_Call, terminal: ^Job_Termin
         }
 
         if terminal.pending_offset < terminal.pending_used {
+            accepted := false
             if terminal.master < 0 {
                 terminal.pending_offset = terminal.pending_used
             } else {
                 data := terminal.pending[terminal.pending_offset:terminal.pending_used]
                 n := eco_write(terminal.master, raw_data(data), c.int(len(data)))
-                if n > 0 { terminal.pending_offset += int(n) }
+                if n > 0 {
+                    terminal.pending_offset += int(n)
+                    accepted = terminal.pending_offset == terminal.pending_used
+                }
                 else if n != -2 { terminal.pending_offset = terminal.pending_used }
+            }
+            if terminal.sender != nil && terminal.pending_offset == terminal.pending_used {
+                sender := terminal.sender
+                terminal.sender = nil
+                sender.closing = true
+                if accepted {
+                    done: [4]byte
+                    if !queue_frame(sender, .Done, done[:]) { clear(&sender.output) }
+                }
             }
         }
         for _ in 0..<8 {
@@ -296,6 +310,7 @@ run_job_terminal :: proc(path: string, call: ^Server_Call, terminal: ^Job_Termin
                 if message == nil { break }
             }
             if client == nil { continue }
+            if client == terminal.sender { continue }
             if !flush_client(terminal, client) || (client.closing && client.sent == len(client.output)) {
                 drop_client(&client)
             }
@@ -320,7 +335,11 @@ request_relay :: proc(stream: ^Stream, call: ^Server_Call) {
         copy(message[1:], call.terminal[:])
         size = 5
     }
-    call.input_used = frame_local(call.input_pending[:], message[:size])
+    if call.op == .Job_Send {
+        call.input_used = frame_local(call.input_pending[:], call.relay_in[:call.relay_used])
+    } else {
+        call.input_used = frame_local(call.input_pending[:], message[:size])
+    }
     call.input_offset = 0
     call.relay = .Open
     call.relay_used = 0
@@ -348,6 +367,10 @@ pump_relay :: proc(stream: ^Stream, call: ^Server_Call, buffer: []byte) -> bool 
     case .Waiting:
         if code, finished := job_status(call.job_path); finished {
             if call.op == .Snapshot { return open_screen(stream, call, buffer) }
+            if call.op == .Job_Send {
+                fail_call(stream, call, "job has exited")
+                return false
+            }
             if call.kind == RELAY_ENDED {
                 finish_call(stream, call, code)
                 return false
@@ -379,6 +402,11 @@ pump_relay :: proc(stream: ^Stream, call: ^Server_Call, buffer: []byte) -> bool 
         message, ok := read_frame(call.file, call.relay_in[:], &call.relay_used)
         if ok && message == nil { return false }
         op := Op(message[0]) if ok else .Done
+        if call.op == .Job_Send && (!ok || op != .Done) {
+            // A dropped acknowledgement must not replay keystrokes.
+            fail_call(stream, call, "job input delivery unknown")
+            return false
+        }
         if !ok || (call.op == .Snapshot && call.kind == 0 && op != .Info) {
             // The job is ending: a snapshot reads the screen it publishes, an attach its status.
             close_fd(&call.file)

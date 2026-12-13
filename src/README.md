@@ -180,7 +180,9 @@ display label and a selected model do not identify separate security principals.
 Scoped processes receive a minimal environment. Linux uses Landlock ABI 3 or newer for file access
 and seccomp to deny new network sockets. With `g`, available DRM and NVIDIA device nodes and
 driver metadata are added to the allowlist. This requires host device permissions. On macOS,
-`sandbox-exec` receives the share path as a Seatbelt parameter. The GPU option enables IOKit
+`sandbox-exec` receives the share path as a Seatbelt parameter. The system loader can read
+the root directory itself and the system shell selector. This does not grant recursive access
+to the filesystem. The GPU option enables IOKit
 and selected Metal services. These interfaces expose more of the host driver stack.
 
 Windows creates a fresh [AppContainer](https://learn.microsoft.com/windows/win32/secauthz/appcontainer-isolation)
@@ -225,6 +227,56 @@ for one invocation. Otherwise the shell selection wins over the saved default. A
 separate local endpoints for different targets, identities, pins and grants. `eco status` and
 `eco whoami` show this local selection, socket and public keys without connecting.
 
+### Finding a paired computer on the LAN
+
+`eco --host studio route` sends an authenticated ping. The tab-separated response gives the
+transport, current endpoint and elapsed microseconds for the ping, including retries. Initial
+connection setup is excluded. `whoami` continues to report the configured address.
+
+For a named private IPv4 target, Eco tries the saved endpoint first. If it stays silent, Eco
+sends the encrypted Noise handshake to the limited broadcast address on the same UDP port
+after about 400 ms and again after 1.4 seconds. Only a response authenticated with the pinned
+server key can establish the session. The client daemon remembers the working endpoint in
+memory. The alias, saved pin and permissions stay unchanged. LAN observers can see the presence,
+timing, session ID and size of these datagrams.
+
+An established connection with unanswered requests can send encrypted LAN keepalives and
+validate a new path by challenge and response. After a server restart, a timed-out ping or
+stat can open one fresh session if no streams are active. Eco never starts a command again
+to recover a connection. Use detached jobs for work that must survive a lost session.
+
+This requires a broadcast-capable LAN and a server listening on the unchanged port on all
+IPv4 interfaces. Network isolation, firewalls and interface selection can prevent discovery.
+Set `ECO_LAN=0` to disable it. Pairing, explicit numeric targets without aliases, IPv6,
+`ping-early` and the optional bulk TCP path use the configured address directly.
+
+### Across networks
+
+An optional [self-hosted relay](relay.md) connects paired IPv4 peers across networks.
+Use `eco relay status` to inspect the configured coordinator. Use `eco --host studio route`
+to see whether that session is direct (`udp`) or forwarded (`relay`).
+
+### Remote shells
+
+```sh
+eco --host studio shell
+eco --host studio --share project shell -c 'pwd && git status --short'
+ECO_HOST=studio ECO_SHARE=project eco -c 'printf "%s\n" "$1"' task 'first argument'
+```
+
+The interactive form uses a PTY. Within it, commands, pipelines and directory changes run
+on the server until you exit. Each `-c` invocation starts a new shell in the server root or
+selected folder. Arguments after the script supply `$0` (default `sh`), then `$1` and so on.
+Use `-lc` to request a login shell. Interactive, login and explicit argument forms require
+`sh` on the server's PATH. Shell access requires server run mode and permission to execute.
+
+A runner can use the Eco binary itself as its shell executable. Give the runner a per-process
+`ECO_HOST` and optionally `ECO_SHARE`. Bare `-c` and `-lc` require `ECO_HOST` or an explicit
+`--host`, even with a saved default. The script travels with its arguments, piped input,
+stdout, stderr and exit status. Executables launched directly by the runner and its built-in
+file or screen tools are unaffected. No provider SDK, external service or global shell change
+is required for this interface.
+
 ## Eco tray and login
 
 Build the CLI and tray together and keep them in the same directory. Linux and macOS use the
@@ -257,6 +309,9 @@ on the library path. Put their DLLs and runtime dependencies beside the executab
 For LLVM-MinGW, put both import libraries in `$SDL3_ROOT/lib` and run
 `./src/build-windows-cross.sh "$LLVM_MINGW_BIN" tray`.
 
+On macOS, use the [local app installer](#local-macos-installation) to keep the CLI, tray and
+desktop components together. The login agent associates its network requests with Eco.
+
 **Start on login** manages only the current user's registration. It uses
 `$XDG_CONFIG_HOME/autostart/eco-tray.desktop` (default `~/.config/autostart` on Linux),
 `~/Library/LaunchAgents/com.eco.tray.plist` on macOS and the `EcoTray` value under
@@ -273,6 +328,36 @@ then hides the window. Closing the window also hides it. Use Ctrl+Q or the tray 
 Launching the tray again for the same Eco home brings it back. Quit stops the managed
 server and helper. It leaves an external server, independent viewers, terminals and
 persistent remote jobs running.
+
+### Local macOS installation
+
+Build the CLI, tray, desktop helper and viewer on Apple Silicon. Run `./src/build.sh app` to
+assemble `bin/Eco.app` with private copies of its linked Homebrew libraries. The build uses
+local ad hoc signatures by default and requires no Apple developer account. Use the following
+commands only with a build you made and trust. A local signature does not identify a publisher.
+
+```sh
+python3 -B src/install-macos.py --local --check bin/Eco.app
+# Quit Eco from the tray and stop any separately managed listener before installing.
+python3 -B src/install-macos.py --local bin/Eco.app
+open "$HOME/Applications/Eco.app"
+```
+
+The installer uses `~/Applications/Eco.app` and `~/.local/bin/eco`. It preserves the login
+setting, hosts, keys, grants and folders. The check can run while Eco is active. A migration
+from the loose binaries or a changed local signature stops before replacement. To accept the
+possibility of new permission prompts, add `--accept-new-build` to the install command.
+The installer records the previous CLI target and login entry under `~/.local/state/eco`,
+and archives the previous bundle there when replacing it. It restores the old installation
+if activation fails. Quit and install from a local terminal on the Mac, outside the running
+Eco connection. If a login entry was already loaded, the new entry takes effect at next login.
+
+Check `eco --host NAME route` from both computers after launching. See
+[Local Network access](relay.md#macos-local-network-access) for permission troubleshooting.
+Run `python3 -B src/macos_app_test.py` after building to test without replacing your own app.
+For distribution builds, `ECO_CODESIGN_IDENTITY` selects a Developer ID Application identity.
+Set `ECO_VERSION` to a three-part version and `ECO_BUILD` to a positive integer. Distribution
+and notarization are separate from the local install workflow.
 
 ### Server and permissions
 
@@ -489,6 +574,34 @@ does not rerun it. When `serve ... run` starts without `ECO_JOBS` set, Eco uses 
 Jobs retain at most 64 MiB per output stream and remain on disk until the operator removes them.
 A machine reboot can terminate the workers themselves.
 
+### Driving jobs from scripts and agents
+
+```sh
+job=$(eco start --tty --sh -- 'read -r line && printf "received %s\n" "$line"')
+eco send "$job" hello --enter
+eco wait "$job"
+eco events "$job"
+```
+
+`send ID TEXT [--enter]` writes to a running terminal without attaching or changing its size.
+It sends 1–1,119 bytes including the optional carriage return. A successful response means
+the terminal accepted the bytes. The application may still be processing them. Check
+`snapshot` after a lost response before deciding whether to repeat input.
+
+`wait ID` waits for a terminal or plain job and returns its exit status without downloading
+the output. Interrupting the wait leaves the job running.
+
+`events ID [STDOUT_OFFSET STDERR_OFFSET]` follows the same persistent output as a plain
+`attach` and returns the job's exit status. Each JSON line is a stdout or stderr chunk with
+its initial byte offset and Base64 payload, or the final exit event. To resume, add each
+decoded length to its offset and pass the next offsets for both streams. The streams have
+independent offsets and no guaranteed ordering relative to each other.
+
+```jsonl
+{"event":"stdout","offset":0,"base64":"b2sK"}
+{"event":"exit","code":0}
+```
+
 ### Terminal jobs
 
 `start --tty` runs the job's program on a pseudo-terminal that its worker keeps: a PTY on macOS
@@ -528,6 +641,10 @@ bounded. Queries such as cursor position reports go unanswered unless an attache
 them.
 
 ## Adapters for agents and tools
+
+Run `eco --host studio tools` to expose the selected computer to a local MCP client over
+stdio. A named folder exposes only file operations. See [Eco tools](tools.md) for setup,
+desktop permissions, screenshot coordinates and the JSON-RPC contract.
 
 First-party tools use the ECO CLI or binary IPC for native operations. To try a third-party ACP
 agent or MCP server over stdio, configure its client to launch
@@ -707,6 +824,10 @@ held by that connection are released when it closes.
 60 FPS, 12000 kbps and a longest side of 1280 pixels. FPS is a target from 1 through 60.
 H.264 and HEVC take 100 to 200000 kbps and round image dimensions down to even numbers.
 `--max-dim 0` requests native resolution. Choose a lower bitrate or resolution on slower links.
+Forwarded desktop video is limited to 30 fps. Eco scales the H.264 and HEVC target bitrate
+in proportion to the frame rate, with a 100 kbps minimum. A 60 fps, 12000 kbps request
+becomes 30 fps, 6000 kbps over the relay. Lower frame rates are preserved. A direct path
+restores the requested settings on the same stream. Input is independent of the video rate.
 `stream` without video options retains concatenated JPEGs at 4 FPS, or 1 through 10 with positional
 FPS. Use `--codec mjpeg` to fall back to JPEG explicitly. Only JPEG takes `--quality`.
 
@@ -717,6 +838,15 @@ on the helper to its FFmpeg name, for example `libx264` or `hevc_nvenc`. macOS u
 ScreenCaptureKit and hardware VideoToolbox. Video uses zero B frames and a two-second keyframe
 interval. The viewer tries CUDA or VAAPI on Linux, D3D11VA or CUDA on Windows and VideoToolbox
 on macOS. Set `ECO_VIDEO_DECODER=software` on the viewer to force CPU decoding.
+
+On Linux and Windows the H.264 and HEVC helpers fingerprint the captured RGB image, including
+the cursor when requested. After a final delta to make loss detectable, repeated images skip
+encoding and transmission until the next change or keyframe. Capture continues at the requested
+rate. On macOS the helper tracks completed ScreenCaptureKit samples instead of scanning pixels.
+It skips encoding after one trailing delta until a new sample or refresh is due.
+A forced refresh takes precedence and an idle keyframe is requested every two seconds.
+Keep the server and its local helper from the same build. A successful status-only video reply
+means no frame was emitted and consumes no frame ID.
 
 ### Protocol
 
@@ -785,6 +915,9 @@ respect the grant expiry. The job namespace binds to the client identity and gra
   jobs and tunnels require authenticated post-handshake traffic.
 - Transport records have a 512-packet replay window and fit within a 1,200-byte UDP payload. A
   challenge-response verifies a new return path before changing the session endpoint.
+- If a download falls silent for 500 ms while its reader is ready, the client sends a stream
+  liveness message. This lets the server verify a changed client port even when the original
+  request was already acknowledged. Other streams retain the ten-second liveness interval.
 - Each active stream uses KCP for selective retransmission and flow control. Congestion windows
   are per stream. A shared byte budget paces large UDP file records across streams. Set
   `ECO_BULK_MBPS` on each sending daemon to match the available rate in megabits per second.
@@ -862,6 +995,11 @@ python3 -B src/smoke.py
 python3 -B src/shares_test.py
 python3 -B src/extended_test.py
 python3 -B src/pty_job_test.py
+python3 -B src/shell_test.py
+python3 -B src/tools_test.py
+python3 -B src/relay_test.py
+python3 -B src/lan_test.py            # Linux, unshare with user namespaces and iproute2
+python3 -B src/terminal_bench.py      # POSIX, optional Neovim or Vim samples
 python3 -B src/desktop_test.py
 python3 -B src/desktop_x11_test.py   # needs Xvfb and ./src/build.sh desktop
 ./src/build.sh viewer
@@ -870,6 +1008,13 @@ ECO_VIDEO_ENCODER=libx264 ECO_VIDEO_DECODER=software python3 -B src/desktop_stre
 python3 -B src/bench.py --bulk-mib 8
 python3 -B src/compare.py
 ```
+
+The LAN test runs inside a separate network namespace. It checks discovery after an IP change,
+live path changes, server restart, a mismatched pin and the discovery opt-out. The shell test
+checks a real configured-shell runner, PTY geometry, arguments, input, exit status and grants.
+The terminal benchmark uses a 120 by 40 PTY and a loopback datagram counter. It compares full
+and incremental updates of the same counter at 60 Hz, then measures an idle editor and typing.
+UDP payload counts include acknowledgments and exclude IP and UDP headers.
 
 The shares test covers pairing, control framing, concurrent selections, expiry and Linux DRM access.
 The loopback tests cover binary files, verified atomic replacement, concurrent streams, terminal

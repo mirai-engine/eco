@@ -441,8 +441,11 @@ static void scoped_exec(char *const args[], int scope, int allow_gpu, int writab
     char profile[2048];
     int n = snprintf(profile, sizeof(profile),
         "(version 1)(deny default)"
-        "(allow process-exec process-fork sysctl-read signal (target self))"
-        "(allow file-read* file-map-executable (subpath (param \"ROOT\"))"
+        "(allow process-fork sysctl-read)(allow signal (target self))"
+        // dyld opens the root directory and /bin/sh reads the system shell selector.
+        "(allow file-read* (literal \"/\" \"/private/var/select/sh\"))"
+        "(allow file-read-metadata (literal \"/var\"))"
+        "(allow process-exec file-read* file-map-executable (subpath (param \"ROOT\"))"
         " (subpath \"/System\") (subpath \"/usr\") (subpath \"/bin\") (subpath \"/sbin\")"
         " (subpath \"/Library/Developer\") (subpath \"/Applications/Xcode.app\")"
         " (subpath \"/private/var/db/dyld\") (literal \"/dev/urandom\" \"/dev/random\"))"

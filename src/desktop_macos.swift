@@ -1,3 +1,26 @@
+import Dispatch
+
+struct VideoHistory {
+    enum Plan { case key, delta, idle }
+
+    private var previous: UInt64?
+    private var repeated = false
+    private var nextKey: DispatchTime?
+
+    func plan(_ generation: UInt64, force: Bool, now: DispatchTime) -> Plan {
+        guard !force, let nextKey, now < nextKey else { return .key }
+        return repeated && previous == generation ? .idle : .delta
+    }
+
+    mutating func sent(_ generation: UInt64, key: Bool, now: DispatchTime) {
+        if key { nextKey = now + .seconds(2) }
+        // A trailing delta makes loss of the final change detectable before idle.
+        repeated = !key && previous == generation
+        previous = generation
+    }
+}
+
+#if !ECO_VIDEO_TEST
 import AppKit
 import Carbon.HIToolbox
 import CoreGraphics
@@ -185,12 +208,14 @@ private struct Layout {
 // complete surface so the peer can still request a new IDR, including on a static desktop.
 private final class VideoFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private var stream: SCStream?
+    private var settings: SCStreamConfiguration?
     private var encoder: VTCompressionSession?
     private var config: [UInt8] = []
     private let lock = NSCondition()
     private var latest: CVPixelBuffer?
+    private var generation: UInt64 = 0
+    private var history = VideoHistory()
     private var stopped = false
-    private var sequence: Int64 = 0
     private var codec: UInt8 = 0
     private let output = DispatchSemaphore(value: 0)
     private var result: [UInt8]?
@@ -210,6 +235,8 @@ private final class VideoFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unch
               let status = items.first?[.status] as? Int, status == SCFrameStatus.complete.rawValue else { return }
         lock.lock()
         latest = image
+        // Only complete samples advance the image, including composited cursor updates.
+        generation &+= 1
         lock.signal()
         lock.unlock()
     }
@@ -243,6 +270,7 @@ private final class VideoFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unch
         try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: DispatchQueue(label: "eco.frames"))
         stream = capture
         try await capture.startCapture()
+        self.settings = settings
 
         codec = r[4]
         let spec = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true] as CFDictionary
@@ -315,39 +343,69 @@ private final class VideoFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unch
         return bytes.count <= 4 * 1024 * 1024 + 2 ? bytes : nil
     }
 
+    private func updateRate(_ r: [UInt8]) async throws {
+        guard let stream, let settings, let encoder, config.count == 12,
+              r[0..<5].elementsEqual(config[0..<5]),
+              r[6..<8].elementsEqual(config[6..<8]) else { throw DesktopError.invalid }
+        let fps = Int(r[5])
+        settings.minimumFrameInterval = CMTime(value: 1, timescale: Int32(fps))
+        try await stream.updateConfiguration(settings)
+        let rates: [CFString: Any] = [
+            kVTCompressionPropertyKey_ExpectedFrameRate: fps,
+            kVTCompressionPropertyKey_MaxKeyFrameInterval: 2 * fps,
+            kVTCompressionPropertyKey_AverageBitRate: Int(get32(r, 8)) * 1000
+        ]
+        guard VTSessionSetProperties(encoder, propertyDictionary: rates as CFDictionary) == noErr
+        else { throw DesktopError("cannot update video rate") }
+        config = Array(r.prefix(12))
+        history = VideoHistory()
+    }
+
     func frame(_ r: [UInt8]) throws -> [UInt8] {
         guard r.count == 14, get16(r, 2) <= dimMax, (2...3).contains(r[4]), (1...60).contains(r[5]),
               Int(r[6]) <= monitorsMax, r[7] <= 1, (100...200000).contains(get32(r, 8)), r[12] <= 1,
               (1...100).contains(r[13]) else { throw DesktopError.invalid }
-        if stream == nil {
+        if !config.elementsEqual(r.prefix(12)) {
             let ready = DispatchSemaphore(value: 0)
             let box = ResultBox()
             Task.detached {
                 defer { ready.signal() }
-                do { try await self.start(r); box.value = .success([]) }
+                do {
+                    if self.stream == nil { try await self.start(r) }
+                    else { try await self.updateRate(r) }
+                    box.value = .success([])
+                }
                 catch { box.value = .failure(error) }
             }
             ready.wait()
             _ = try box.value.get()
         }
-        guard config == Array(r.prefix(12)), let encoder else { throw DesktopError.invalid }
+        guard let encoder else { throw DesktopError.invalid }
         lock.lock()
         let deadline = Date(timeIntervalSinceNow: 3)
         while latest == nil && !stopped && lock.wait(until: deadline) {}
         let image = stopped ? nil : latest
+        let captured = generation
         lock.unlock()
         guard let image else { throw DesktopError("no ScreenCaptureKit frame") }
-        let props = [kVTEncodeFrameOptionKey_ForceKeyFrame: r[12] != 0] as CFDictionary
-        let pts = CMTime(value: sequence, timescale: Int32(r[5]))
-        sequence += 1
+        let now = DispatchTime.now()
+        let plan = history.plan(captured, force: r[12] != 0, now: now)
+        if plan == .idle { return [] }
+        let props = [kVTEncodeFrameOptionKey_ForceKeyFrame: plan == .key] as CFDictionary
+        // A frame counter divided by a changing frame rate can move backwards.
+        let pts = CMClockGetTime(CMClockGetHostTimeClock())
+        let duration = CMTime(value: 1, timescale: Int32(r[5]))
         result = nil
         guard VTCompressionSessionEncodeFrame(encoder, imageBuffer: image, presentationTimeStamp: pts,
-              duration: CMTime(value: 1, timescale: pts.timescale), frameProperties: props,
+              duration: duration, frameProperties: props,
               sourceFrameRefcon: nil, infoFlagsOut: nil) == noErr,
               VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: pts) == noErr,
-              output.wait(timeout: .now() + 3) == .success, let result else {
+              output.wait(timeout: .now() + 3) == .success, let result,
+              plan != .key || result[1] == 1 else {
+            history = VideoHistory()
             throw DesktopError("VideoToolbox failed to produce a frame")
         }
+        history.sent(captured, key: result[1] == 1, now: now)
         return result
     }
 }
@@ -924,3 +982,4 @@ private struct DesktopHelper {
         exit(125)
     }
 }
+#endif

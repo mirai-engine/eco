@@ -1,6 +1,8 @@
 package main
 
 import "core:c"
+import "core:hash/xxhash"
+import "core:time"
 import dw "../desktop_wire"
 
 when ODIN_OS == .Windows {
@@ -14,6 +16,29 @@ foreign desktop {
     eco_encoder_close :: proc(encoder: rawptr) ---
     eco_encode_video :: proc(encoder: ^rawptr, rgb: [^]byte, sw, sh, w, h, codec, fps, kbps, force: c.int,
                              out: [^]byte, capacity: c.int) -> c.int ---
+}
+
+Video_Frame :: struct {
+    pixels: u128,
+    width, height: int,
+    settings: dw.Video,
+}
+
+Video_History :: struct {
+    previous: Video_Frame,
+    last_key: time.Tick,
+    repeated: bool,
+}
+
+video_plan :: proc(history: Video_History, v: dw.Video, rgb: []byte, width, height: int,
+                   now: time.Tick) -> (frame: Video_Frame, force, skip: bool) {
+    // A frame-count GOP alone cannot bound recovery time when the desktop is still.
+    force = v.force || history.last_key == {} ||
+            time.tick_diff(history.last_key, now) >= 2*time.Second
+    frame = {xxhash.XXH3_128(rgb), width, height, v}
+    frame.settings.force = false
+    skip = !force && history.repeated && frame == history.previous
+    return
 }
 
 video_request :: proc(helper: ^Helper, conn: ^Connection, request: []byte, out: ^[dynamic]byte) -> string {
@@ -30,11 +55,25 @@ video_request :: proc(helper: ^Helper, conn: ^Connection, request: []byte, out: 
     when ODIN_OS == .Windows { helper.backend.streaming = true }
     defer { when ODIN_OS == .Windows { helper.backend.streaming = false } }
     if error = backend_grab(&helper.backend, m, v.capture.cursor, helper.rgb[:]); error != "" { return error }
+    now := time.tick_now()
+    frame, force, skip := video_plan(conn.video, v, helper.rgb[:], sw, sh, now)
+    if skip {
+        respond(out, true)
+        return ""
+    }
     resize(&helper.encoded, dw.VIDEO_MAX+2)
     size := eco_encode_video(&conn.encoder, raw_data(helper.rgb), c.int(sw), c.int(sh), c.int(w), c.int(h),
-                             c.int(v.codec), c.int(v.fps), c.int(v.bitrate), c.int(v.force),
+                             c.int(v.codec), c.int(v.fps), c.int(v.bitrate), c.int(force),
                              raw_data(helper.encoded), c.int(len(helper.encoded)))
-    if size <= 2 { return "no low-latency encoder for this size and codec; try --codec mjpeg" }
+    if size <= 2 {
+        conn.video = {}
+        return "no low-latency encoder for this size and codec; try --codec mjpeg"
+    }
+    // One trailing delta lets a receiver detect loss of the last change before idle.
+    key := helper.encoded[1] == dw.VIDEO_KEY
+    if key { conn.video.last_key = now }
+    conn.video.repeated = !key && frame == conn.video.previous
+    conn.video.previous = frame
     respond(out, true, helper.encoded[:size])
     return ""
 }

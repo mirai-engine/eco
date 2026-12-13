@@ -1,5 +1,8 @@
 package eco
 
+import "core:fmt"
+import "core:net"
+import "core:strings"
 import "core:time"
 
 // Queries are read-only and can be repeated after loss without allocating a reliable stream.
@@ -56,13 +59,26 @@ has_pending_query :: proc(bridge: ^Bridge, link: ^Link) -> bool {
     return false
 }
 
-retry_query :: proc(call: ^Local_Call) {
+retry_query :: proc(bridge: ^Bridge, call: ^Local_Call) {
     now := time.tick_now()
     if call.next_query != {} && time.tick_diff(call.next_query, now) < 0 { return }
     if call.query_attempts >= QUERY_MAX_ATTEMPTS {
-        call.query_id = 0
-        local_failure(call, "remote query timed out")
-        return
+        // A restarted server has forgotten the old session. Only ping/stat can be repeated.
+        // A synchronous handshake must not block streams on another link.
+        busy := false
+        for l in bridge.links {
+            if l != nil && has_streams(l) { busy = true; break }
+        }
+        // Concurrent queries share the first redial, including a failed attempt.
+        can_retry := !busy && !call.redialed && bridge.link != nil
+        if !busy && bridge.link == call.query_link { bridge.link = nil }
+        if !can_retry || !connect_bridge(bridge) {
+            call.query_id = 0
+            local_failure(call, "remote query timed out")
+            return
+        }
+        call.query_link, call.query_attempts, call.redialed = bridge.link, 0, true
+        now = time.tick_now()
     }
     data: [QUERY_PREFIX+MESSAGE_MAX]byte
     put_u32(data[:], call.query_id)
@@ -82,7 +98,18 @@ receive_query_result :: proc(bridge: ^Bridge, link: ^Link, result: []byte) {
         if call == nil || call.query_id != id || call.query_link != link { continue }
         call.query_id = 0
         call.out_pos, call.out_len = 0, 0
-        if op != .Done {
+        if op == .Done && call.route_started != {} {
+            storage: [96]byte
+            builder := strings.builder_from_bytes(storage[:])
+            addr := net.endpoint_to_string(link.remote, &builder)
+            line: [160]byte
+            line[0] = byte(Op.Stdout)
+            elapsed := time.tick_since(call.route_started)
+            mode := "relay" if same_endpoint(link.remote, bridge.relay.endpoint) else "udp"
+            us := i64(elapsed/time.Microsecond)
+            text := fmt.bprintf(line[1:], "%s\t%s\t%d us\n", mode, addr, us)
+            call.out_len = frame_local(call.output[:], line[:1+len(text)])
+        } else if op != .Done {
             call.out_len = frame_local(call.output[:], result[QUERY_PREFIX:])
         }
         if op != .Failure {

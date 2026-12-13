@@ -28,16 +28,20 @@ Local_Call :: struct {
     video: ^Video_Receiver,
     input, output: [FRAME_MAX]byte,
     used, out_len, out_pos: int,
-    complete, disconnecting, batch: bool,
+    complete, disconnecting, batch, redialed, downloading: bool,
     query_id: u32,
     query_link: ^Link,
     query_len, query_attempts: int,
+    route_started: time.Tick,
     next_query: time.Tick,
     last_touch, opened: time.Tick,
 }
 
 Bridge :: struct {
-    endpoint: net.Endpoint,
+    endpoint, lan: net.Endpoint,
+    relay: Relay_Config,
+    recovery: Relay_Dial,
+    checked_direct: time.Tick,
     udp: net.UDP_Socket,
     udp_fd: c.int,
     link: ^Link,
@@ -119,15 +123,48 @@ connect_bridge :: proc(bridge: ^Bridge) -> bool {
         if slot != nil { continue }
         link := new(Link)
         if !connect_link(bridge.udp, bridge.endpoint, bridge.own, bridge.peer, bridge.token,
-                         false, link, bridge.udp_fd) {
+                         false, link, bridge.udp_fd, bridge.lan, &bridge.relay) {
             free(link)
             return false
         }
         slot = link
+        bridge.checked_direct = time.tick_now()
+        if !same_endpoint(link.remote, bridge.relay.endpoint) { bridge.endpoint = link.remote }
         bridge.link = link
         return true
     }
     return false
+}
+
+// Rediscover a stalled path with an encrypted keepalive. Never replay an application call.
+recover_path :: proc(bridge: ^Bridge, link: ^Link, now: time.Tick) {
+    if (bridge.lan.port == 0 && bridge.relay.endpoint.port == 0) || link.closing { return }
+    if link == bridge.link && !same_endpoint(link.remote, bridge.relay.endpoint) {
+        bridge.endpoint = link.remote
+    }
+    if time.tick_diff(link.seen, now) < 200*time.Millisecond {
+        link.lan_wait, link.lan_probe = {}, {}
+        relay_recover(bridge, link, now, false)
+        return
+    }
+    pending := has_pending_query(bridge, link)
+    if !pending {
+        for stream in link.streams {
+            if stream != nil && ikcp_waitsnd(stream.kcp) > 0 { pending = true; break }
+        }
+    }
+    if !pending {
+        link.lan_wait, link.lan_probe = {}, {}
+        relay_recover(bridge, link, now, false)
+        return
+    }
+    if link.lan_wait == {} { link.lan_wait = now; return }
+    if time.tick_diff(link.lan_wait, now) < 300*time.Millisecond { return }
+    relay_recover(bridge, link, now, true)
+    if bridge.lan.port == 0 ||
+       (link.lan_probe != {} && time.tick_diff(link.lan_probe, now) < time.Second) { return }
+    link.lan_probe = now
+    _ = send_record(link, .Keepalive, []byte{0}, bridge.lan)
 }
 
 tick_keepalives :: proc(bridge: ^Bridge, now: time.Tick) {
@@ -191,7 +228,7 @@ forward_local :: proc(bridge: ^Bridge, call: ^Local_Call) -> bool {
     if call.disconnecting && time.tick_since(call.opened) >= 2*time.Second { return false }
     if call.query_id != 0 {
         if call.fd < 0 { return false }
-        retry_query(call)
+        retry_query(bridge, call)
         return true
     }
     if call.stream == nil && !call.batch && time.tick_since(call.opened) >= 10*time.Second { return false }
@@ -217,6 +254,15 @@ forward_local :: proc(bridge: ^Bridge, call: ^Local_Call) -> bool {
                     local_failure(call, "cannot establish Noise session")
                     return true
                 }
+                if op == .Route {
+                    if len(message) != 1 {
+                        local_failure(call, "invalid route request")
+                        return true
+                    }
+                    // Route diagnostics stay local. Only a standard ping crosses the wire.
+                    call.route_started = time.tick_now()
+                    message[0], op = byte(Op.Ping), .Ping
+                }
                 if op == .Ping || op == .Stat {
                     bridge.query_serial += 1
                     if bridge.query_serial == 0 { bridge.query_serial = 1 }
@@ -224,8 +270,9 @@ forward_local :: proc(bridge: ^Bridge, call: ^Local_Call) -> bool {
                     call.query_link = bridge.link
                     call.query_len = len(message)
                     call.query_attempts = 0
+                    call.redialed = false
                     call.next_query = {}
-                    retry_query(call)
+                    retry_query(bridge, call)
                     return true
                 }
                 call.stream = new_stream(bridge.link, bridge.link.high_stream+1)
@@ -233,7 +280,8 @@ forward_local :: proc(bridge: ^Bridge, call: ^Local_Call) -> bool {
                     local_failure(call, "no remote stream available")
                     return true
                 }
-                call.stream.bulk = op == .Read || op == .Write || op == .Desktop_Capture || op == .Desktop_Query
+                call.downloading = op == .Read || op == .Desktop_Capture || op == .Desktop_Query
+                call.stream.bulk = call.downloading || op == .Write
                 if op == .Desktop_Stream {
                     call.video = new(Video_Receiver)
                     call.video.codec = dw.stream_codec(message[1:])
@@ -247,12 +295,18 @@ forward_local :: proc(bridge: ^Bridge, call: ^Local_Call) -> bool {
         }
     }
     if call.stream == nil { return call.fd >= 0 }
-    if !call.complete && !call.disconnecting && time.tick_since(call.last_touch) >= 10*time.Second &&
+    // A download can lose its return path with no client data left for KCP to retransmit.
+    silent := time.tick_since(call.stream.last_seen)
+    interval := 10*time.Second
+    if call.downloading && call.out_pos == call.out_len && silent >= 500*time.Millisecond {
+        interval = 500*time.Millisecond
+    }
+    if !call.complete && !call.disconnecting && time.tick_since(call.last_touch) >= interval &&
        ikcp_waitsnd(call.stream.kcp) < c.int(window_for(call.stream)) {
         call.last_touch = time.tick_now()
         reply(call.stream, .Touch)
     }
-    if time.tick_since(call.stream.last_seen) >= ACTIVE_TIMEOUT {
+    if silent >= ACTIVE_TIMEOUT {
         local_failure(call, "remote stream timed out; result may be unknown")
         return true
     }
@@ -309,7 +363,17 @@ client_daemon :: proc(path: string, endpoint: net.Endpoint, own: ^ecdh.Private_K
     started := time.tick_now()
     bridge := Bridge{endpoint = endpoint, udp = udp, udp_fd = udp_fd, own = own, peer = peer,
                      idle = started, keepalive = started, token = token}
+    valid_relay: bool
+    bridge.relay, valid_relay = relay_for_endpoint(endpoint)
+    if !valid_relay {
+        return error_exit("invalid IPv4 relay configuration")
+    }
+    if env("ECO_HOST") != "" && env("ECO_LAN") != "0" && !bridge.relay.only {
+        lan := lan_destination(endpoint)
+        if lan.port != 0 && net.set_option(udp, .Broadcast, true) == nil { bridge.lan = lan }
+    }
     defer {
+        relay_clear(&bridge.recovery)
         for &call in bridge.calls { close_local(&call) }
         for &link in bridge.links { if link != nil { close_client_link(&link) } }
     }
@@ -319,11 +383,17 @@ client_daemon :: proc(path: string, endpoint: net.Endpoint, own: ^ecdh.Private_K
         for _ in 0..<64 {
             n, from, read_err := net.recv_udp(udp, packet[:])
             if read_err != nil { break }
+            if bridge.relay.only && !same_endpoint(from, bridge.relay.endpoint) { continue }
+            if n >= HEADER_SIZE && packet[4] >= 128 && same_endpoint(from, bridge.relay.endpoint) {
+                relay_input(&bridge.recovery, packet[:n])
+                continue
+            }
             header, ok := parse_header(packet[:n])
             if !ok { continue }
             for link in bridge.links {
                 if link == nil || header.id != link.id { continue }
-                if result := receive_record(link, header, from, packet[:n], scratch[:], false); result != nil {
+                if result := receive_record(link, header, from, packet[:n], scratch[:], false, udp);
+                   result != nil {
                     if header.kind == .Desktop_Frame {
                         receive_desktop_frame(&bridge, link, result)
                     } else {
@@ -385,10 +455,12 @@ client_daemon :: proc(path: string, endpoint: net.Endpoint, own: ^ecdh.Private_K
         if active {
             bridge.idle = time.tick_now()
         }
-        tick_keepalives(&bridge, time.tick_now())
+        now := time.tick_now()
+        tick_keepalives(&bridge, now)
         if !active && time.tick_since(bridge.idle) >= IDLE_LIFETIME { break }
         for &link in bridge.links {
             if link == nil { continue }
+            recover_path(&bridge, link, now)
             if drain_pacer(link) { deadline = min(deadline, 1) }
         }
         _ = eco_poll(raw_data(fds[:]), raw_data(events[:]), c.int(count), deadline)

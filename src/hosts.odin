@@ -147,10 +147,13 @@ resolve_target :: proc(alias, share: string, selecting: bool) -> (t: Target, ok:
         }
         t.pin = client_peer(t.address)
     }
-    if alias != "" || t.share != "" {
+    if alias != "" || t.share != "" || env("ECO_RELAY") != "" {
         // Include the credentials so a new pin, identity or signed grant cannot reuse a daemon.
-        id := scope_key(fmt.tprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s",
-                        t.name, t.address, t.key, t.identity, t.share, t.pin, env("ECO_CAPABILITY")))
+        format :: "%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%t\x00%s\x00%s\x00%s"
+        id := scope_key(fmt.tprintf(format,
+                        t.name, t.address, t.key, t.identity, t.share, t.pin, env("ECO_CAPABILITY"),
+                        env("ECO_LAN") != "0", env("ECO_RELAY"), env("ECO_RELAY_PEER"),
+                        env("ECO_RELAY_ONLY")))
         suffix := hex_key(id)[:24]
         when ODIN_OS == .Windows {
             t.socket = fmt.tprintf("%s-%s", default_pipe_name(), suffix)
@@ -207,6 +210,7 @@ configure_target :: proc(alias, share: string, show: bool) -> bool {
                      t.name, t.share, t.address, t.socket, t.identity, t.pin)
         return true
     }
-    return os.set_env("ECO_ADDR", t.address) == nil && os.set_env("ECO_KEY", t.key) == nil &&
+    return os.set_env("ECO_HOST", t.name) == nil &&
+           os.set_env("ECO_ADDR", t.address) == nil && os.set_env("ECO_KEY", t.key) == nil &&
            os.set_env("ECO_SOCKET", t.socket) == nil && os.set_env("ECO_SHARE", t.share) == nil
 }

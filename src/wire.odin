@@ -103,6 +103,7 @@ POLL_CLOSED :: 8 | 16 | 32
 Packet_Kind :: enum u8 {
     Hello = 1, Welcome, Data, Path_Challenge, Path_Response, Confirm, Keepalive, Close, Query, Query_Result,
     Pair, Pair_Reply, Desktop_Frame, Stream_Alive, Desktop_IDR,
+    Hub_Start = 128, Hub_Ack, Hub_Proof, Hub_Invite, Hub_Accept, Hub_Route,
 }
 
 Record :: struct {
@@ -123,6 +124,7 @@ Link :: struct {
     send_number: u64,
     replay: Replay,
     born, seen: time.Tick,
+    lan_wait, lan_probe: time.Tick,
     verified, closing: bool,
     scope: c.int,
     binding: Binding,
@@ -183,14 +185,16 @@ write_header :: proc(dst: []byte, kind: Packet_Kind, id, nonce: u64) {
     put_u64(dst[16:], nonce)
 }
 
-parse_header :: proc(data: []byte) -> (Record, bool) {
+parse_header :: proc(data: []byte, hub := false) -> (Record, bool) {
     if len(data) <= HEADER_SIZE || len(data) > MAX_PACKET || string(data[:4]) != PROTOCOL_MARKER ||
        data[5] | data[6] | data[7] != 0 {
         return {}, false
     }
     kind := Packet_Kind(data[4])
     id, nonce := get_u64(data[8:]), get_u64(data[16:])
-    if kind < .Hello || kind > .Desktop_IDR || id == 0 {
+    valid := kind >= .Hello && kind <= .Desktop_IDR
+    if hub { valid = kind >= .Hub_Start && kind <= .Hub_Route }
+    if !valid || id == 0 {
         return {}, false
     }
     return {kind, id, nonce}, true
@@ -272,8 +276,10 @@ send_record :: proc(link: ^Link, kind: Packet_Kind, payload: []byte, endpoint: n
 // On a new address, prove return-path reachability before directing stream traffic there.
 handle_path :: proc(link: ^Link, header: Record, from: net.Endpoint, plain: []byte) -> bool {
     if header.kind == .Path_Challenge {
-        if len(plain) == 16 { _ = send_record(link, .Path_Response, plain, from) }
-        return false
+        if len(plain) != 16 { return false }
+        _ = send_record(link, .Path_Response, plain, from)
+        // If both addresses changed, prove the reverse path in the same exchange.
+        if same_endpoint(from, link.remote) { return false }
     }
     if header.kind == .Path_Response {
         if len(plain) == 16 && same_endpoint(from, link.path) && link.challenge_at != {} &&
@@ -286,7 +292,11 @@ handle_path :: proc(link: ^Link, header: Record, from: net.Endpoint, plain: []by
         return false
     }
     if !same_endpoint(from, link.remote) {
-        if !link.verified { return false }
+        if !link.verified {
+            if link.path.port == 0 || !same_endpoint(from, link.path) { return false }
+            link.remote, link.path = from, {}
+            return true
+        }
         if link.challenge_at == {} || time.tick_since(link.challenge_at) >= 250*time.Millisecond {
             random_bytes(link.challenge[:])
             link.challenge_at = time.tick_now()
@@ -298,8 +308,14 @@ handle_path :: proc(link: ^Link, header: Record, from: net.Endpoint, plain: []by
     return true
 }
 
+lan_destination :: proc(endpoint: net.Endpoint) -> net.Endpoint {
+    if family(endpoint) != .IP4 || !net.is_private_use(endpoint.address) { return {} }
+    return {address = net.IP4_Address{255, 255, 255, 255}, port = endpoint.port}
+}
+
 connect_link :: proc(udp: net.UDP_Socket, endpoint: net.Endpoint, own: ^ecdh.Private_Key,
-                     peer: ^ecdh.Public_Key, token: []byte, early_ping: bool, link: ^Link, udp_fd: c.int) -> bool {
+                     peer: ^ecdh.Public_Key, token: []byte, early_ping: bool, link: ^Link,
+                     udp_fd: c.int, lan := net.Endpoint{}, relay: ^Relay_Config = nil) -> bool {
     sid: [8]byte
     random_bytes(sid[:])
     link.id = get_u64(sid[:]) | 1
@@ -320,14 +336,50 @@ connect_link :: proc(udp: net.UDP_Socket, endpoint: net.Endpoint, own: ^ecdh.Pri
     packet: [MAX_PACKET+1]byte
     deadline := time.tick_now()
     retry := time.Tick{}
+    probes := 0
+    rendezvous: Relay_Dial
+    defer relay_clear(&rendezvous)
+    enabled := relay != nil && relay.endpoint.port != 0
+    only := enabled && relay.only
+    via_relay := false
     for time.tick_since(deadline) < 4*time.Second && eco_stopping() == 0 {
         if retry == {} || time.tick_since(retry) >= 100*time.Millisecond {
-            _, _ = net.send_udp(udp, link.client_hello[:link.hello_len], endpoint)
+            bytes := link.client_hello[:link.hello_len]
+            if !only { _, _ = net.send_udp(udp, bytes, endpoint) }
+            if enabled && (only || time.tick_since(deadline) >= 500*time.Millisecond) {
+                if rendezvous.link.id == 0 &&
+                   !relay_begin(&rendezvous, relay, udp, own, peer, link.id) { return false }
+                relay_send(&rendezvous, 300*time.Millisecond)
+                if rendezvous.ready != {} {
+                    if !only && rendezvous.direct.port != 0 {
+                        _, _ = net.send_udp(udp, bytes, rendezvous.direct)
+                    }
+                    if only || time.tick_since(rendezvous.ready) >= 500*time.Millisecond {
+                        _, _ = net.send_udp(udp, bytes, relay.endpoint)
+                        via_relay = true
+                    }
+                }
+            }
+            // Only the pinned peer can complete this Noise IK handshake.
+            if lan.port != 0 && probes < 2 &&
+               time.tick_since(deadline) >= time.Duration(400+1000*probes)*time.Millisecond {
+                _, _ = net.send_udp(udp, link.client_hello[:link.hello_len], lan)
+                probes += 1
+            }
             retry = time.tick_now()
         }
         if eco_wait(udp_fd, 100) == 0 { continue }
         n, from, err := net.recv_udp(udp, packet[:])
-        if err != nil || !same_endpoint(from, endpoint) { continue }
+        if err != nil { continue }
+        if enabled && same_endpoint(from, relay.endpoint) {
+            if n >= HEADER_SIZE && packet[4] >= 128 {
+                relay_input(&rendezvous, packet[:n])
+                continue
+            }
+            if !via_relay { continue }
+        } else if only || (!same_endpoint(from, endpoint) &&
+           !same_endpoint(from, rendezvous.direct) &&
+           (probes == 0 || from.port != lan.port || !net.is_private_use(from.address))) { continue }
         header, ok := parse_header(packet[:n])
         if !ok || header.kind != .Welcome || header.id != link.id || header.nonce != 0 || n != HEADER_SIZE+49 {
             continue
@@ -341,7 +393,8 @@ connect_link :: proc(udp: net.UDP_Socket, endpoint: net.Endpoint, own: ^ecdh.Pri
             noise.handshake_reset(&candidate)
             link.born = time.tick_now()
             link.seen, link.verified = link.born, true
-            _ = send_record(link, .Close if early_ping else .Confirm, []byte{0}, endpoint)
+            link.remote = from
+            _ = send_record(link, .Close if early_ping else .Confirm, []byte{0}, from)
             return true
         }
         noise.handshake_reset(&candidate)
@@ -349,8 +402,9 @@ connect_link :: proc(udp: net.UDP_Socket, endpoint: net.Endpoint, own: ^ecdh.Pri
     return false
 }
 
-accept_link :: proc(server: ^Server, from: net.Endpoint, packet: []byte, header: Record) -> ^Link {
-    udp, own := server.udp, &server.own
+accept_link :: proc(server: ^Server, udp: net.UDP_Socket, from: net.Endpoint,
+                    packet: []byte, header: Record) -> ^Link {
+    own := &server.own
     if header.nonce != 0 || len(packet) < HELLO_MIN || len(packet) > HELLO_MAX { return nil }
     handshake: noise.Handshake_State
     defer noise.handshake_reset(&handshake)
@@ -466,10 +520,18 @@ valid_segments :: proc(data: []byte) -> bool {
     return len(data) >= KCP_OVERHEAD && len(remaining) == 0
 }
 
-receive_record :: proc(link: ^Link, header: Record, from: net.Endpoint, packet, buffer: []byte, accept_new: bool) -> []byte {
+receive_record :: proc(link: ^Link, header: Record, from: net.Endpoint, packet, buffer: []byte,
+                       accept_new: bool, udp: net.UDP_Socket) -> []byte {
     if header.kind < .Data { return nil }
     plain, ok := unseal(link, header, packet, buffer[:])
-    if !ok || !handle_path(link, header, from, plain) { return nil }
+    if !ok { return nil }
+    // Answer path challenges on the receiving socket. Switch the active socket only
+    // when the corresponding remote endpoint has been authenticated and validated.
+    previous := link.udp
+    link.udp = udp
+    deliver := handle_path(link, header, from, plain)
+    if !same_endpoint(link.remote, from) { link.udp = previous }
+    if !deliver { return nil }
     link.seen = time.tick_now()
     link.verified = true
     if header.kind == .Close { link.closing = true; return nil }

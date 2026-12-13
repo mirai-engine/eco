@@ -58,7 +58,11 @@ def test_terminal(env):
             assert watch.stdout.readline().startswith(b"file\t7\t")
         finally:
             watch.terminate()
-            watch.wait(timeout=3)
+            try:
+                assert watch.wait(timeout=3) == 130
+            finally:
+                if watch.poll() is None:
+                    watch.kill()
 
     master, slave = pty.openpty()
     try:
@@ -351,6 +355,32 @@ def test_faults(base, server_port, client_secret, server_key, env):
             assert proxy.changed.is_set()
             assert cloned.read_bytes() == payload
             assert proxy.dropped and proxy.duplicated and proxy.reordered and proxy.tampered
+            # Lose the return path just after the read request is acknowledged. Drain the
+            # client's last acknowledgments before rebinding so only a new probe can recover.
+            paused = threading.Event()
+            replies = 0
+
+            def interrupt_download(packet):
+                nonlocal replies
+                if packet[4] != 3:
+                    return True
+                replies += 1
+                if replies > 4:
+                    paused.set()
+                    return False
+                return True
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                proxy.forward_response = interrupt_download
+                download = pool.submit(cli, "get", "migration-test", cloned, env=env, timeout=6)
+                assert paused.wait(2)
+                time.sleep(0.2)
+                proxy.changed.clear()
+                proxy.rebind.set()
+                assert proxy.changed.wait(2)
+                proxy.forward_response = None
+                download.result(timeout=5)
+            assert cloned.read_bytes() == payload
             command = "printf once >> side-effects"
             cli("run", "--", "/bin/sh", "-c", command, env=env, timeout=16)
             assert cli("read", "side-effects", env=env).stdout == b"once"
@@ -396,7 +426,7 @@ def test_capabilities(base, root, server_secret, server_key, client_secret, clie
         with background("client", local, endpoint(port), client_secret, server_key, env=scoped) as client:
             wait_ready(local, client)
             operation = cli("run", "--", "/bin/sh", "-c", "printf built > generated; cat generated", env=scoped, check=False)
-            if sys.platform != "linux":
+            if sys.platform not in ("linux", "darwin"):
                 assert operation.returncode != 0 and b"cannot enforce" in operation.stderr, operation
             else:
                 assert (operation.returncode, operation.stdout) == (0, b"built"), operation
@@ -404,15 +434,19 @@ def test_capabilities(base, root, server_secret, server_key, client_secret, clie
                              env=scoped, check=False)
                 assert denied.returncode != 0 and denied.stdout == b""
                 assert (root / "outside").read_bytes() == b"disallowed"
-                denied = cli("run", "--", "/usr/bin/python3", "-c", "import socket; socket.socket()", env=scoped, check=False)
-                assert denied.returncode != 0 and b"PermissionError" in denied.stderr, denied
+                if sys.platform == "linux":
+                    denied = cli("run", "--", "/usr/bin/python3", "-c",
+                                 "import socket; socket.socket()", env=scoped, check=False)
+                    assert denied.returncode != 0 and b"PermissionError" in denied.stderr, denied
                 denied = cli("run", "--", "/bin/sh", "-c", 'test -z "$ECO_TEST_SECRET"', env=scoped, check=False)
                 assert denied.returncode == 0
                 job_id = cli("start", "--", "/bin/sh", "-c", "cat generated; cat ../outside",
                              env=scoped).stdout.decode().strip()
                 job = cli("attach", job_id, env=scoped, check=False)
                 assert job.returncode != 0 and job.stdout == b"built"
-                assert b"Permission denied" in job.stderr
+                error = (b"Operation not permitted" if sys.platform == "darwin"
+                         else b"Permission denied")
+                assert error in job.stderr
     print("scoped process enforcement passed", flush=True)
 
 

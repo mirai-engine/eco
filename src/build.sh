@@ -3,6 +3,11 @@ set -eu
 cd "$(dirname "$0")/.."
 mkdir -p .eco-deps bin
 
+if [ "${1:-}" = app ]; then
+    [ "$(uname -s)" = Darwin ] || { echo "Eco.app requires macOS" >&2; exit 1; }
+    exec python3 -B src/macos_app.py
+fi
+
 dependency() {
     name=$1 url=$2 revision=$3
     dir=".eco-deps/$name"
