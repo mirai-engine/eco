@@ -116,10 +116,14 @@ trust_encode :: proc(entries: []Trust_Entry) -> []byte {
 
 trust_save :: proc(path: string, entries: []Trust_Entry) -> bool {
     if len(entries) > TRUST_ENTRIES_MAX { return false }
+    return save_private(path, trust_encode(entries))
+}
+
+save_private :: proc(path: string, data: []byte) -> bool {
     random: [8]byte
     random_bytes(random[:])
     temp := fmt.tprintf("%s.tmp-%s", path, string(hex.encode(random[:], context.temp_allocator)))
-    if !create_seed(temp, trust_encode(entries)) { return false }
+    if !create_seed(temp, data) { return false }
     if os.rename(temp, path) != nil {
         _ = os.remove(temp)
         return false

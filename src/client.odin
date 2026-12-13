@@ -5,6 +5,7 @@ import "core:crypto/ecdh"
 import "core:net"
 import "core:strings"
 import "core:time"
+import dw "desktop_wire"
 
 when ODIN_OS == .Windows {
     foreign import platform "../.eco-deps/eco_platform.lib"
@@ -25,7 +26,7 @@ Local_Call :: struct {
     fd: c.int,
     stream: ^Stream,
     video: ^Video_Receiver,
-    input, output: [MESSAGE_MAX+2]byte,
+    input, output: [FRAME_MAX]byte,
     used, out_len, out_pos: int,
     complete, disconnecting, batch: bool,
     query_id: u32,
@@ -61,7 +62,7 @@ local_size :: proc(packet: []byte) -> int {
 
 send_local :: proc(fd: c.int, op: Op, payload: []byte = nil) -> bool {
     if len(payload) >= MESSAGE_MAX { return false }
-    packet: [MESSAGE_MAX+2]byte
+    packet: [FRAME_MAX]byte
     size := 1+len(payload)
     packet[0], packet[1], packet[2] = byte(size), byte(size >> 8), byte(op)
     copy(packet[3:], payload)
@@ -139,19 +140,25 @@ tick_keepalives :: proc(bridge: ^Bridge, now: time.Tick) {
 }
 
 read_call_input :: proc(call: ^Local_Call) -> ([]byte, bool) {
+    return read_frame(call.fd, call.input[:], &call.used)
+}
+
+// Reads one length-prefixed message from a nonblocking descriptor into a buffer of FRAME_MAX bytes.
+// Returns nil until the message is complete, and false at end of stream or on a malformed length.
+read_frame :: proc(fd: c.int, buffer: []byte, used: ^int, limit := MESSAGE_MAX) -> ([]byte, bool) {
     for _ in 0..<2 {
         needed := 2
-        if call.used >= 2 {
-            size := local_size(call.input[:2])
-            if size <= 0 || size > MESSAGE_MAX { return nil, false }
+        if used^ >= 2 {
+            size := local_size(buffer[:2])
+            if size <= 0 || size > min(limit, len(buffer)-2) { return nil, false }
             needed += size
         }
-        n := eco_read(call.fd, &call.input[call.used], c.int(needed-call.used))
+        n := eco_read(fd, &buffer[used^], c.int(needed-used^))
         if n <= 0 { return nil, n == -2 }
-        call.used += int(n)
-        if call.used == needed && needed > 2 {
-            call.used = 0
-            return call.input[2:needed], true
+        used^ += int(n)
+        if used^ == needed && needed > 2 {
+            used^ = 0
+            return buffer[2:needed], true
         }
     }
     return nil, true
@@ -168,6 +175,8 @@ disconnect_local :: proc(call: ^Local_Call) {
 }
 
 forward_local :: proc(bridge: ^Bridge, call: ^Local_Call) -> bool {
+    if (call.query_id != 0 && call.query_link.closing) ||
+       (call.stream != nil && call.stream.link.closing && !call.complete) { return false }
     if call.out_pos < call.out_len && call.fd >= 0 {
         body := call.output[call.out_pos:call.out_len]
         n := eco_write(call.fd, raw_data(body), c.int(len(body)))
@@ -224,8 +233,11 @@ forward_local :: proc(bridge: ^Bridge, call: ^Local_Call) -> bool {
                     local_failure(call, "no remote stream available")
                     return true
                 }
-                call.stream.bulk = op == .Read || op == .Write || op == .Desktop_Capture
-                if op == .Desktop_Stream { call.video = new(Video_Receiver) }
+                call.stream.bulk = op == .Read || op == .Write || op == .Desktop_Capture || op == .Desktop_Query
+                if op == .Desktop_Stream {
+                    call.video = new(Video_Receiver)
+                    call.video.codec = dw.stream_codec(message[1:])
+                }
             }
             if !send_message(call.stream, message[0], message[1:]) {
                 local_failure(call, "cannot queue request")

@@ -1,8 +1,13 @@
 #!/bin/sh
-# Produce a Windows x64 PE using the LLVM-MinGW UCRT toolchain and Odin.
+# Produce Windows x64 PEs using the LLVM-MinGW UCRT toolchain and Odin: bin/eco.exe, or
+# bin/eco-desktop.exe with `desktop`, bin/eco-tray.exe with `tray`.
 set -eu
-if [ "$#" -ne 1 ]; then printf 'usage: %s /absolute/path/to/llvm-mingw/bin\n' "$0" >&2; exit 2; fi
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && [ "$2" != desktop ] && [ "$2" != tray ]; }; then
+    printf 'usage: %s /absolute/path/to/llvm-mingw/bin [desktop|tray]\n' "$0" >&2
+    exit 2
+fi
 toolchain=$(cd "$1" && pwd)
+mode=${2:-}
 cd "$(dirname "$0")/.."
 ./src/build.sh deps
 target=.eco-deps/windows_amd64
@@ -17,11 +22,34 @@ done
     "$target/platform_windows_io.obj" "$target/platform_windows_fs.obj" \
     "$target/platform_windows_process.obj" "$target/ikcp.obj"
 cp "$target/eco_platform.lib" .eco-deps/eco_platform.lib
-"${ODIN:-odin}" build odin -target:windows_amd64 -build-mode:obj -out:"$target/eco.obj" \
-    "-collection:deps=$PWD/.eco-deps" -o:speed
+program=eco
+if [ "$mode" = desktop ]; then
+    : "${FFMPEG_ROOT:?set FFMPEG_ROOT to the Windows FFmpeg SDK (include and lib)}"
+    ./src/build.sh desktop-deps
+    for source in desktop_encoder desktop_dxgi; do
+        "$compiler" -O2 -std=c11 -Wall -Wextra -Werror -isystem "$FFMPEG_ROOT/include" \
+            -c "src/$source.c" -o "$target/$source.obj"
+    done
+    "$compiler" -O2 -Wall -Wextra -Werror -isystem .eco-deps/stb -c src/desktop_image.c \
+        -o "$target/desktop_image.obj"
+    "$toolchain/llvm-ar" rcs .eco-deps/eco_desktop.lib "$target/desktop_image.obj" \
+        "$target/desktop_encoder.obj" "$target/desktop_dxgi.obj" \
+        "$target/platform_windows_io.obj" "$target/platform_windows_fs.obj" "$target/platform_windows_process.obj"
+    program=eco-desktop
+    "${ODIN:-odin}" build src/desktop_helper -target:windows_amd64 -build-mode:obj -out:"$target/$program.obj" \
+        -o:speed
+elif [ "$mode" = tray ]; then
+    : "${SDL3_ROOT:?set SDL3_ROOT to the Windows SDL3 and SDL3_ttf SDK (lib)}"
+    program=eco-tray
+    "${ODIN:-odin}" build src/tray -target:windows_amd64 -build-mode:obj -out:"$target/$program.obj" \
+        "-collection:deps=$PWD/.eco-deps" -o:speed
+else
+    "${ODIN:-odin}" build src -target:windows_amd64 -build-mode:obj -out:"$target/$program.obj" \
+        "-collection:deps=$PWD/.eco-deps" -o:speed
+fi
 # Arguments must arrive as UTF-16 and reach os.args as UTF-8: an Odin whose Windows entry point is
 # `main` gets them in the ANSI code page, which mangles every non-ASCII path.
-if ! "$toolchain/llvm-nm" "$target/eco.obj" | grep -q ' T wmain$'; then
+if ! "$toolchain/llvm-nm" "$target/$program.obj" | grep -q ' T wmain$'; then
     printf '%s: this Odin has no wmain entry point; use Odin dev-2026-11 or newer\n' "$0" >&2
     exit 1
 fi
@@ -32,5 +60,18 @@ int _fltused = 0x9875;
 #pragma comment(linker, "/alternatename:__chkstk=___chkstk_ms")
 SRC
 "$compiler" -fms-extensions -c "$target/cross_crt.c" -o "$target/cross_crt.obj"
-"$compiler" -municode -Wl,--subsystem,console -o bin/eco.exe "$target/eco.obj" \
-    "$target/cross_crt.obj" "$target/eco_platform.lib" -lws2_32 -ladvapi32 -lbcrypt -liphlpapi -luserenv -lole32 -lntdll
+libraries="-lws2_32 -ladvapi32 -lbcrypt -liphlpapi -luserenv -lole32 -lntdll"
+if [ "$mode" = desktop ]; then
+    # The helper runs in the user's session without a console window; MinGW's GUI startup still
+    # calls wmain.
+    "$compiler" -municode -Wl,--subsystem,windows -o bin/eco-desktop.exe "$target/eco-desktop.obj" \
+        "$target/cross_crt.obj" .eco-deps/eco_desktop.lib -luser32 -lgdi32 -lshcore -ldxgi -ldxguid -ld3d11 \
+        -L"$FFMPEG_ROOT/lib" -lavcodec -lavutil -lswscale $libraries
+elif [ "$mode" = tray ]; then
+    "$compiler" -municode -Wl,--subsystem,windows -o bin/eco-tray.exe "$target/eco-tray.obj" \
+        "$target/cross_crt.obj" "$target/eco_platform.lib" -L"$SDL3_ROOT/lib" -lSDL3_ttf -lSDL3 \
+        -luser32 -lshell32 $libraries
+else
+    "$compiler" -municode -Wl,--subsystem,console -o bin/eco.exe "$target/eco.obj" \
+        "$target/cross_crt.obj" "$target/eco_platform.lib" $libraries
+fi

@@ -1,52 +1,354 @@
+import AppKit
+import Carbon.HIToolbox
 import CoreGraphics
 import Darwin
 import Foundation
 import ImageIO
 import ScreenCaptureKit
+import VideoToolbox
 import UniformTypeIdentifiers
 
-private let maximumJPEGBytes = 256 * 1024
-private let maximumRequestBytes = 1135
+// Desktop protocol v2; constants come from desktop_ipc.h and the math matches desktop_wire.
+private let protocolVersion = UInt8(DESKTOP_VERSION)
+private let requestMax = Int(DESKTOP_REQUEST_MAX)
+private let errorMax = Int(DESKTOP_ERROR_MAX)
+private let dimMax = Int(DESKTOP_DIM_MAX)
+private let monitorsMax = Int(DESKTOP_MONITORS_MAX)
+private let dragSteps = Int(DESKTOP_DRAG_STEPS)
 
-private enum DesktopError: LocalizedError {
-    case invalidRequest, displayUnavailable, imageTooLarge, inputUnavailable
-    case screenPermission, inputPermission
+private struct DesktopError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
 
-    var errorDescription: String? {
-        switch self {
-        case .invalidRequest: return "invalid desktop helper request"
-        case .displayUnavailable: return "the main display is unavailable"
-        case .imageTooLarge: return "could not encode a JPEG within the desktop frame limit"
-        case .inputUnavailable: return "could not create a desktop input event"
-        case .screenPermission: return "enable Screen Recording for the desktop helper"
-        case .inputPermission: return "enable Accessibility for the desktop helper"
-        }
-    }
+    static let invalid = DesktopError("invalid desktop helper request")
+    static let inputUnavailable = DesktopError("could not create a desktop input event")
+    static let screenPermission = DesktopError("enable Screen Recording for the desktop helper")
+    static let inputPermission = DesktopError("enable Accessibility for the desktop helper")
+    static let layoutChanged = DesktopError("desktop layout changed; capture again")
 }
 
 private enum Action: UInt8 {
-    case capture = 1, click, move, type, key, scroll
+    case capture = 1, info, move, mouseDown, mouseUp, click, drag, scroll, type, key, clipboardGet, clipboardSet
+    case video, control, keyDown, keyUp, release
 }
 
-private struct DisplayGeometry {
-    let bounds: CGRect
-    let width: Int
-    let height: Int
+private func get16(_ b: [UInt8], _ i: Int) -> Int { Int(b[i]) | Int(b[i + 1]) << 8 }
+private func get32(_ b: [UInt8], _ i: Int) -> UInt32 {
+    UInt32(b[i]) | UInt32(b[i + 1]) << 8 | UInt32(b[i + 2]) << 16 | UInt32(b[i + 3]) << 24
+}
+private func put16(_ out: inout [UInt8], _ value: Int) {
+    out.append(UInt8(value & 0xff))
+    out.append(UInt8((value >> 8) & 0xff))
+}
+private func put32(_ out: inout [UInt8], _ value: UInt32) {
+    for shift in stride(from: 0, to: 32, by: 8) { out.append(UInt8((value >> UInt32(shift)) & 0xff)) }
+}
 
-    init(display: CGDirectDisplayID) throws {
-        bounds = CGDisplayBounds(display)
-        guard bounds.width >= 1, bounds.height >= 1 else { throw DesktopError.displayUnavailable }
-        let scale = min(1, 960 / max(bounds.width, bounds.height))
-        width = max(1, Int((bounds.width * scale).rounded()))
-        height = max(1, Int((bounds.height * scale).rounded()))
+// AppKit and Text Input Sources run on the main thread, which only serves the main queue.
+private func onMain(_ body: () -> Void) {
+    if Thread.isMainThread { body() } else { DispatchQueue.main.sync(execute: body) }
+}
+
+// Hands a result from a Swift task back to the GCD worker waiting for it.
+private final class ResultBox: @unchecked Sendable {
+    var value: Result<[UInt8], Error> = .failure(DesktopError("desktop helper failed"))
+}
+
+private func fit(_ width: Int, _ height: Int, _ maxDim: Int) -> (Int, Int) {
+    let longest = max(width, height)
+    if maxDim == 0 || longest <= maxDim { return (width, height) }
+    return (max(1, (width * maxDim + longest / 2) / longest), max(1, (height * maxDim + longest / 2) / longest))
+}
+private func imageToPixel(_ value: Int, _ image: Int, _ pixel: Int) -> Int { ((2 * value + 1) * pixel) / (2 * image) }
+
+private struct Monitor {
+    var id = 0
+    var primary = false
+    let display: CGDirectDisplayID
+    let pixelWidth: Int, pixelHeight: Int
+    let x: Int, y: Int, width: Int, height: Int
+    let name: String
+
+    // Global CG points of the center of an image pixel.
+    func point(x ix: Int, y iy: Int, maxDim: Int) throws -> CGPoint {
+        let (w, h) = fit(pixelWidth, pixelHeight, maxDim)
+        guard ix >= 0, iy >= 0, ix < w, iy < h else {
+            throw DesktopError("point \(ix),\(iy) is outside the \(w)x\(h) image")
+        }
+        let px = imageToPixel(ix, w, pixelWidth), py = imageToPixel(iy, h, pixelHeight)
+        return CGPoint(x: Double(x) + (Double(px) + 0.5) * Double(width) / Double(pixelWidth),
+                       y: Double(y) + (Double(py) + 0.5) * Double(height) / Double(pixelHeight))
+    }
+}
+
+private struct Layout {
+    var monitors: [Monitor] = []
+    var serial: UInt32 = 0
+
+    static func current() throws -> Layout {
+        var count: UInt32 = 0
+        var ids = [CGDirectDisplayID](repeating: 0, count: monitorsMax)
+        guard CGGetActiveDisplayList(UInt32(monitorsMax), &ids, &count) == .success, count > 0 else {
+            throw DesktopError("no desktop monitor found")
+        }
+        var names: [CGDirectDisplayID: String] = [:]
+        onMain {
+            for screen in NSScreen.screens {
+                if let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                    names[CGDirectDisplayID(number.uint32Value)] = screen.localizedName
+                }
+            }
+        }
+        var monitors: [Monitor] = []
+        let main = CGMainDisplayID()
+        for id in ids.prefix(Int(count)) {
+            let bounds = CGDisplayBounds(id)
+            guard let mode = CGDisplayCopyDisplayMode(id) else { continue }
+            let width = Int(bounds.width.rounded()), height = Int(bounds.height.rounded())
+            guard width >= 1, height >= 1, width <= 65535, height <= 65535,
+                  mode.pixelWidth >= 1, mode.pixelHeight >= 1,
+                  mode.pixelWidth <= dimMax, mode.pixelHeight <= dimMax else { continue }
+            var monitor = Monitor(display: id, pixelWidth: mode.pixelWidth, pixelHeight: mode.pixelHeight,
+                                  x: Int(bounds.minX.rounded()), y: Int(bounds.minY.rounded()),
+                                  width: width, height: height, name: names[id] ?? "Display \(id)")
+            monitor.primary = id == main
+            monitors.append(monitor)
+        }
+        guard !monitors.isEmpty else { throw DesktopError("no desktop monitor found") }
+        monitors.sort { $0.x != $1.x ? $0.x < $1.x : $0.y < $1.y }
+        if !monitors.contains(where: { $0.primary }) { monitors[0].primary = true }
+        var hash: UInt32 = 2166136261
+        for i in monitors.indices {
+            monitors[i].id = i + 1
+            var record: [UInt8] = [UInt8(i + 1), monitors[i].primary ? 1 : 0]
+            put16(&record, monitors[i].pixelWidth)
+            put16(&record, monitors[i].pixelHeight)
+            put32(&record, UInt32(bitPattern: Int32(monitors[i].x)))
+            put32(&record, UInt32(bitPattern: Int32(monitors[i].y)))
+            put16(&record, monitors[i].width)
+            put16(&record, monitors[i].height)
+            for byte in record {
+                hash ^= UInt32(byte)
+                hash = hash &* 16777619
+            }
+        }
+        return Layout(monitors: monitors, serial: hash == 0 ? 1 : hash)
     }
 
-    func point(x: Int, y: Int) throws -> CGPoint {
-        guard x < width, y < height else { throw DesktopError.invalidRequest }
-        return CGPoint(
-            x: bounds.minX + (Double(x) + 0.5) * bounds.width / Double(width),
-            y: bounds.minY + (Double(y) + 0.5) * bounds.height / Double(height)
-        )
+    func monitor(_ id: Int) throws -> Monitor {
+        if id == 0, let primary = monitors.first(where: { $0.primary }) { return primary }
+        guard id >= 1, id <= monitors.count else { throw DesktopError("no such desktop monitor; see desktop info") }
+        return monitors[id - 1]
+    }
+
+    func encodeInfo() -> [UInt8] {
+        var pointerMonitor = 0, pointerX = 0, pointerY = 0
+        if let location = CGEvent(source: nil)?.location {
+            for monitor in monitors {
+                let dx = Double(location.x) - Double(monitor.x), dy = Double(location.y) - Double(monitor.y)
+                if dx >= 0, dy >= 0, dx < Double(monitor.width), dy < Double(monitor.height) {
+                    pointerMonitor = monitor.id
+                    pointerX = min(monitor.pixelWidth - 1, Int(dx * Double(monitor.pixelWidth) / Double(monitor.width)))
+                    pointerY = min(monitor.pixelHeight - 1, Int(dy * Double(monitor.pixelHeight) / Double(monitor.height)))
+                    break
+                }
+            }
+        }
+        var out: [UInt8] = []
+        put32(&out, serial)
+        out += [1, UInt8(monitors.count), UInt8(pointerMonitor), 0]
+        put16(&out, pointerX)
+        put16(&out, pointerY)
+        for monitor in monitors {
+            out += [UInt8(monitor.id), monitor.primary ? 1 : 0]
+            put16(&out, monitor.pixelWidth)
+            put16(&out, monitor.pixelHeight)
+            put32(&out, UInt32(bitPattern: Int32(monitor.x)))
+            put32(&out, UInt32(bitPattern: Int32(monitor.y)))
+            put16(&out, monitor.width)
+            put16(&out, monitor.height)
+            var name = Array(monitor.name.utf8)
+            if name.count > Int(DESKTOP_NAME_MAX) {
+                var end = Int(DESKTOP_NAME_MAX)
+                while end > 0 && name[end] & 0xc0 == 0x80 { end -= 1 }
+                name = Array(name[0..<end])
+            }
+            out.append(UInt8(name.count))
+            out += name
+        }
+        return out
+    }
+}
+
+// ScreenCaptureKit may stop producing samples while the screen is idle. Keep the latest
+// complete surface so the peer can still request a new IDR, including on a static desktop.
+private final class VideoFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    private var stream: SCStream?
+    private var encoder: VTCompressionSession?
+    private var config: [UInt8] = []
+    private let lock = NSCondition()
+    private var latest: CVPixelBuffer?
+    private var stopped = false
+    private var sequence: Int64 = 0
+    private var codec: UInt8 = 0
+    private let output = DispatchSemaphore(value: 0)
+    private var result: [UInt8]?
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        lock.lock()
+        stopped = true
+        lock.broadcast()
+        lock.unlock()
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
+                of type: SCStreamOutputType) {
+        guard type == .screen, sampleBuffer.isValid, let image = sampleBuffer.imageBuffer,
+              let items = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
+                  as? [[SCStreamFrameInfo: Any]],
+              let status = items.first?[.status] as? Int, status == SCFrameStatus.complete.rawValue else { return }
+        lock.lock()
+        latest = image
+        lock.signal()
+        lock.unlock()
+    }
+
+    func close() {
+        if let stream { stream.stopCapture(completionHandler: nil) }
+        stream = nil
+        if let encoder { VTCompressionSessionInvalidate(encoder) }
+        encoder = nil
+    }
+
+    private func start(_ r: [UInt8]) async throws {
+        guard CGPreflightScreenCaptureAccess() else { throw DesktopError.screenPermission }
+        let monitor = try Layout.current().monitor(Int(r[6]))
+        let (iw, ih) = fit(monitor.pixelWidth, monitor.pixelHeight, get16(r, 2))
+        let w = iw & ~1, h = ih & ~1
+        guard w >= 16, h >= 16 else { throw DesktopError.invalid }
+        let available = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let display = available.displays.first(where: { $0.displayID == monitor.display }) else {
+            throw DesktopError.layoutChanged
+        }
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let settings = SCStreamConfiguration()
+        settings.width = w
+        settings.height = h
+        settings.showsCursor = r[7] != 0
+        settings.minimumFrameInterval = CMTime(value: 1, timescale: Int32(r[5]))
+        settings.queueDepth = 3
+        settings.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        let capture = SCStream(filter: filter, configuration: settings, delegate: self)
+        try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: DispatchQueue(label: "eco.frames"))
+        stream = capture
+        try await capture.startCapture()
+
+        codec = r[4]
+        let spec = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true] as CFDictionary
+        let status = VTCompressionSessionCreate(allocator: nil, width: Int32(w), height: Int32(h),
+            codecType: codec == 2 ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC,
+            encoderSpecification: spec, imageBufferAttributes: nil, compressedDataAllocator: nil,
+            outputCallback: { ref, _, status, _, sample in
+                guard let ref else { return }
+                let feed = Unmanaged<VideoFeed>.fromOpaque(ref).takeUnretainedValue()
+                defer { feed.output.signal() }
+                if status == noErr, let sample { feed.result = feed.annexB(sample) }
+            }, refcon: Unmanaged.passUnretained(self).toOpaque(), compressionSessionOut: &encoder)
+        guard status == noErr, let encoder else { throw DesktopError("VideoToolbox hardware encoder unavailable") }
+        let properties: [CFString: Any] = [
+            kVTCompressionPropertyKey_RealTime: true,
+            kVTCompressionPropertyKey_AllowFrameReordering: false,
+            kVTCompressionPropertyKey_ExpectedFrameRate: Int(r[5]),
+            kVTCompressionPropertyKey_MaxKeyFrameInterval: 2 * Int(r[5]),
+            kVTCompressionPropertyKey_AverageBitRate: Int(get32(r, 8)) * 1000,
+        ]
+        guard VTSessionSetProperties(encoder, propertyDictionary: properties as CFDictionary) == noErr,
+              VTCompressionSessionPrepareToEncodeFrames(encoder) == noErr else {
+            throw DesktopError("cannot configure low-latency VideoToolbox")
+        }
+        config = Array(r.prefix(12))
+    }
+
+    private func annexB(_ sample: CMSampleBuffer) -> [UInt8]? {
+        guard let format = sample.formatDescription, let block = sample.dataBuffer else { return nil }
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+            as? [[CFString: Any]]
+        let key = (attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) != true
+        let prefix: [UInt8] = [0, 0, 0, 1]
+        var bytes: [UInt8] = [codec, key ? 1 : 0]
+        var lengthSize: Int32 = 0
+        var count = 0, index = 0
+        repeat {
+            var pointer: UnsafePointer<UInt8>?
+            var length = 0
+            let status = codec == 2 ?
+                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex: index,
+                    parameterSetPointerOut: &pointer, parameterSetSizeOut: &length, parameterSetCountOut: &count,
+                    nalUnitHeaderLengthOut: &lengthSize) :
+                CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, parameterSetIndex: index,
+                    parameterSetPointerOut: &pointer, parameterSetSizeOut: &length, parameterSetCountOut: &count,
+                    nalUnitHeaderLengthOut: &lengthSize)
+            guard status == noErr, let pointer, (1...4).contains(lengthSize) else { return nil }
+            if key {
+                bytes += prefix
+                bytes.append(contentsOf: UnsafeBufferPointer(start: pointer, count: length))
+            }
+            index += 1
+        } while key && index < count
+        let size = CMBlockBufferGetDataLength(block)
+        guard size > 0, size <= 4 * 1024 * 1024 else { return nil }
+        var raw = [UInt8](repeating: 0, count: size)
+        guard raw.withUnsafeMutableBytes({ dest in
+            CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: size, destination: dest.baseAddress!)
+        }) == noErr else { return nil }
+        var pos = 0
+        while pos < size {
+            guard size - pos >= Int(lengthSize) else { return nil }
+            var length = 0
+            for _ in 0..<Int(lengthSize) { length = length * 256 + Int(raw[pos]); pos += 1 }
+            guard length > 0, length <= size - pos else { return nil }
+            bytes += prefix
+            bytes += raw[pos..<(pos + length)]
+            pos += length
+        }
+        return bytes.count <= 4 * 1024 * 1024 + 2 ? bytes : nil
+    }
+
+    func frame(_ r: [UInt8]) throws -> [UInt8] {
+        guard r.count == 14, get16(r, 2) <= dimMax, (2...3).contains(r[4]), (1...60).contains(r[5]),
+              Int(r[6]) <= monitorsMax, r[7] <= 1, (100...200000).contains(get32(r, 8)), r[12] <= 1,
+              (1...100).contains(r[13]) else { throw DesktopError.invalid }
+        if stream == nil {
+            let ready = DispatchSemaphore(value: 0)
+            let box = ResultBox()
+            Task.detached {
+                defer { ready.signal() }
+                do { try await self.start(r); box.value = .success([]) }
+                catch { box.value = .failure(error) }
+            }
+            ready.wait()
+            _ = try box.value.get()
+        }
+        guard config == Array(r.prefix(12)), let encoder else { throw DesktopError.invalid }
+        lock.lock()
+        let deadline = Date(timeIntervalSinceNow: 3)
+        while latest == nil && !stopped && lock.wait(until: deadline) {}
+        let image = stopped ? nil : latest
+        lock.unlock()
+        guard let image else { throw DesktopError("no ScreenCaptureKit frame") }
+        let props = [kVTEncodeFrameOptionKey_ForceKeyFrame: r[12] != 0] as CFDictionary
+        let pts = CMTime(value: sequence, timescale: Int32(r[5]))
+        sequence += 1
+        result = nil
+        guard VTCompressionSessionEncodeFrame(encoder, imageBuffer: image, presentationTimeStamp: pts,
+              duration: CMTime(value: 1, timescale: pts.timescale), frameProperties: props,
+              sourceFrameRefcon: nil, infoFlagsOut: nil) == noErr,
+              VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: pts) == noErr,
+              output.wait(timeout: .now() + 3) == .success, let result else {
+            throw DesktopError("VideoToolbox failed to produce a frame")
+        }
+        return result
     }
 }
 
@@ -55,133 +357,385 @@ private actor Screen {
     private var cachedBounds: CGRect?
     private var cachedFilter: SCContentFilter?
 
-    func capture() async throws -> Data {
+    func capture(_ request: [UInt8]) async throws -> [UInt8] {
+        guard request.count == Int(DESKTOP_CAPTURE_SIZE) else { throw DesktopError.invalid }
+        let maxDim = get16(request, 2), format = request[4], quality = Int(request[5])
+        let monitorID = Int(request[6]), flags = request[7], maxBytes = Int(get32(request, 8))
+        guard maxDim <= dimMax, format == 1 || format == 2, (1...100).contains(quality), monitorID <= monitorsMax,
+              flags & ~1 == 0, (1...Int(DESKTOP_CAPTURE_MAX)).contains(maxBytes) else {
+            throw DesktopError.invalid
+        }
         guard CGPreflightScreenCaptureAccess() else { throw DesktopError.screenPermission }
+        let layout = try Layout.current()
+        let monitor = try layout.monitor(monitorID)
+        let (width, height) = fit(monitor.pixelWidth, monitor.pixelHeight, maxDim)
+        let image: CGImage
         do {
-            return try await captureMainDisplay()
+            image = try await grab(monitor, width: width, height: height, cursor: flags & 1 != 0)
         } catch {
             // The WindowServer can invalidate filters when the display configuration changes.
             cachedFilter = nil
             throw error
         }
+        let encoded = try encode(image, png: format == 2, quality: quality, maxBytes: maxBytes)
+        var out: [UInt8] = []
+        put32(&out, layout.serial)
+        out += [UInt8(monitor.id), format]
+        put16(&out, maxDim)
+        put16(&out, monitor.pixelWidth)
+        put16(&out, monitor.pixelHeight)
+        put16(&out, width)
+        put16(&out, height)
+        put32(&out, UInt32(bitPattern: Int32(monitor.x)))
+        put32(&out, UInt32(bitPattern: Int32(monitor.y)))
+        put16(&out, monitor.width)
+        put16(&out, monitor.height)
+        return out + encoded
     }
 
-    private func captureMainDisplay() async throws -> Data {
-        let displayID = CGMainDisplayID()
-        let geometry = try DisplayGeometry(display: displayID)
+    private func grab(_ monitor: Monitor, width: Int, height: Int, cursor: Bool) async throws -> CGImage {
+        let bounds = CGDisplayBounds(monitor.display)
         let filter: SCContentFilter
-        if cachedDisplay == displayID, cachedBounds == geometry.bounds, let cachedFilter {
+        if cachedDisplay == monitor.display, cachedBounds == bounds, let cachedFilter {
             filter = cachedFilter
         } else {
             let available = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard let display = available.displays.first(where: { $0.displayID == displayID }) else {
-                throw DesktopError.displayUnavailable
+            guard let display = available.displays.first(where: { $0.displayID == monitor.display }) else {
+                throw DesktopError("the display is unavailable")
             }
             filter = SCContentFilter(display: display, excludingWindows: [])
-            cachedDisplay = displayID
-            cachedBounds = geometry.bounds
+            cachedDisplay = monitor.display
+            cachedBounds = bounds
             cachedFilter = filter
         }
-
         let configuration = SCStreamConfiguration()
-        configuration.width = geometry.width
-        configuration.height = geometry.height
-        configuration.showsCursor = true
+        configuration.width = width
+        configuration.height = height
+        configuration.showsCursor = cursor
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
-        for quality in [0.65, 0.40, 0.20] {
+        if image.width == width, image.height == height { return image }
+        // Keep the image exactly the size that input coordinates refer to.
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+            throw DesktopError("cannot scale the desktop image")
+        }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let scaled = context.makeImage() else { throw DesktopError("cannot scale the desktop image") }
+        return scaled
+    }
+
+    private func encode(_ image: CGImage, png: Bool, quality: Int, maxBytes: Int) throws -> [UInt8] {
+        let qualities = png ? [quality] : [quality, max(1, quality * 6 / 10), max(1, quality * 3 / 10)]
+        for step in qualities {
             let output = NSMutableData()
-            let settings = [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
-            guard let jpeg = CGImageDestinationCreateWithData(output, UTType.jpeg.identifier as CFString, 1, nil) else {
+            let type = (png ? UTType.png : UTType.jpeg).identifier as CFString
+            guard let destination = CGImageDestinationCreateWithData(output, type, 1, nil) else { continue }
+            let settings = [kCGImageDestinationLossyCompressionQuality: Double(step) / 100] as CFDictionary
+            CGImageDestinationAddImage(destination, image, png ? nil : settings)
+            if CGImageDestinationFinalize(destination), output.length <= maxBytes {
+                return [UInt8](output as Data)
+            }
+        }
+        throw DesktopError("image exceeds \(maxBytes) bytes; lower --max-dim or --quality")
+    }
+}
+
+// Virtual key codes of the named keys in desktop_wire's order; nil keys do not exist on a Mac.
+// Insert is Help, Num_Lock is Clear, and Print, Scroll_Lock and Pause are F13, F14 and F15.
+private let namedKeys: [UInt16?] = [
+    nil, 0x24, 0x35, 0x30, 0x31, 0x33, 0x75, 0x72, 0x73, 0x77, 0x74, 0x79,
+    0x7B, 0x7C, 0x7E, 0x7D,
+    0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F,
+    0x69, 0x6B, 0x71, 0x6A, 0x40, 0x4F, 0x50, 0x5A, nil, nil, nil, nil,
+    0x39, 0x47, 0x6B, 0x69, 0x71, 0x6E, 0x38, 0x3B, 0x3A, 0x37,
+    0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5B, 0x5C,
+    0x41, 0x45, 0x4E, 0x43, 0x4B, 0x4C, 0x51,
+]
+
+// US ANSI positions, used when the current layout cannot be read.
+private let usANSI: [Character: UInt16] = [
+    "a": 0x00, "s": 0x01, "d": 0x02, "f": 0x03, "h": 0x04, "g": 0x05, "z": 0x06, "x": 0x07, "c": 0x08,
+    "v": 0x09, "b": 0x0B, "q": 0x0C, "w": 0x0D, "e": 0x0E, "r": 0x0F, "y": 0x10, "t": 0x11, "1": 0x12,
+    "2": 0x13, "3": 0x14, "4": 0x15, "6": 0x16, "5": 0x17, "=": 0x18, "9": 0x19, "7": 0x1A, "-": 0x1B,
+    "8": 0x1C, "0": 0x1D, "]": 0x1E, "o": 0x1F, "u": 0x20, "[": 0x21, "i": 0x22, "p": 0x23, "l": 0x25,
+    "j": 0x26, "'": 0x27, "k": 0x28, ";": 0x29, "\\": 0x2A, ",": 0x2B, "/": 0x2C, "n": 0x2D, "m": 0x2E,
+    ".": 0x2F, "`": 0x32, " ": 0x31,
+]
+
+private struct ResolvedKey {
+    let code: UInt16
+    let shift: Bool
+}
+
+// Character to key code for the current input source, rebuilt when the source changes.
+private final class KeyboardLayout: @unchecked Sendable {
+    private var sourceID = ""
+    private var table: [UInt32: ResolvedKey] = [:]
+
+    func resolve(_ scalar: UInt32) -> ResolvedKey? {
+        // Text Input Sources must be read on the main thread.
+        onMain { refresh() }
+        if let key = table[scalar] { return key }
+        if let char = Unicode.Scalar(scalar), let code = usANSI[Character(char)] { return ResolvedKey(code: code, shift: false) }
+        return nil
+    }
+
+    private func refresh() {
+        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue() else { return }
+        var id = ""
+        if let raw = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) {
+            id = Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
+        }
+        if id == sourceID && !table.isEmpty { return }
+        sourceID = id
+        table = [:]
+        guard let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return }
+        let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue()
+        guard let bytes = CFDataGetBytePtr(data) else { return }
+        let layout = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
+        let keyboardType = UInt32(LMGetKbdType())
+        for shift in [false, true] {
+            let modifiers = shift ? UInt32((shiftKey >> 8) & 0xff) : 0
+            for code in 0..<128 {
+                var deadKeys: UInt32 = 0
+                var length = 0
+                var chars = [UniChar](repeating: 0, count: 4)
+                let status = UCKeyTranslate(layout, UInt16(code), UInt16(kUCKeyActionDown), modifiers, keyboardType,
+                                            OptionBits(kUCKeyTranslateNoDeadKeysMask), &deadKeys, chars.count,
+                                            &length, &chars)
+                guard status == noErr, length == 1 else { continue }
+                let scalar = UInt32(chars[0])
+                if table[scalar] == nil { table[scalar] = ResolvedKey(code: UInt16(code), shift: shift) }
+            }
+        }
+    }
+}
+
+private let modifierCodes: [(UInt8, UInt16, CGEventFlags)] = [
+    (1, 0x38, .maskShift), (2, 0x3B, .maskControl), (4, 0x3A, .maskAlternate), (8, 0x37, .maskCommand),
+]
+
+private func flags(_ mods: UInt8) -> CGEventFlags {
+    var result: CGEventFlags = []
+    for (bit, _, flag) in modifierCodes where mods & bit != 0 { result.insert(flag) }
+    return result
+}
+
+// Input state; only touched on the input queue.
+private final class Input: @unchecked Sendable {
+    let keyboard = KeyboardLayout()
+    var heldButtons: Set<UInt8> = []
+    var heldMods: UInt8 = 0
+    var heldKeys: [UInt64: UInt16] = [:]
+
+    func post(_ event: CGEvent?, mods: UInt8) throws {
+        guard let event else { throw DesktopError.inputUnavailable }
+        event.flags = flags(mods | heldMods)
+        event.post(tap: .cghidEventTap)
+    }
+
+    func setMods(_ mods: UInt8, down: Bool) throws {
+        let order = down ? modifierCodes : Array(modifierCodes.reversed())
+        for (bit, code, _) in order where mods & bit != 0 {
+            if down { heldMods |= bit } else { heldMods &= ~bit }
+            try post(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down), mods: heldMods)
+        }
+    }
+
+    func mouse(_ button: UInt8, down: Bool, at point: CGPoint, clicks: Int = 1, mods: UInt8) throws {
+        let types: [(CGEventType, CGEventType, CGMouseButton)] = [
+            (.leftMouseDown, .leftMouseUp, .left), (.rightMouseDown, .rightMouseUp, .right),
+            (.otherMouseDown, .otherMouseUp, .center),
+        ]
+        let (downType, upType, cgButton) = types[Int(button)]
+        let event = CGEvent(mouseEventSource: nil, mouseType: down ? downType : upType,
+                            mouseCursorPosition: point, mouseButton: cgButton)
+        event?.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
+        try post(event, mods: mods)
+        if down { heldButtons.insert(button) } else { heldButtons.remove(button) }
+    }
+
+    func move(to point: CGPoint, dragging button: UInt8?, mods: UInt8) throws {
+        let dragTypes: [(CGEventType, CGMouseButton)] = [(.leftMouseDragged, .left), (.rightMouseDragged, .right),
+                                                          (.otherMouseDragged, .center)]
+        let (type, cgButton) = button.map { dragTypes[Int($0)] } ?? (CGEventType.mouseMoved, CGMouseButton.left)
+        try post(CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: cgButton),
+                 mods: mods)
+    }
+
+    func pointer(_ action: Action, _ r: [UInt8]) throws {
+        guard r.count == Int(DESKTOP_POINTER_SIZE), r[21] == 0, r[22] == 0, r[23] == 0, r[7] & ~1 == 0,
+              Int(r[6]) <= monitorsMax, get16(r, 8) <= dimMax, r[18] <= 2, r[20] <= 15 else {
+            throw DesktopError.invalid
+        }
+        let layoutSerial = get32(r, 2), hasPoint = r[7] & 1 != 0, maxDim = get16(r, 8)
+        let button = r[18], count = Int(r[19]), mods = r[20]
+        let dx = Int(Int16(bitPattern: UInt16(get16(r, 14)))), dy = Int(Int16(bitPattern: UInt16(get16(r, 16))))
+        guard (action == .click) == (1...3).contains(count), action == .click || count == 0,
+              hasPoint || (action != .move && action != .drag),
+              action != .scroll || (abs(dx) <= 100 && abs(dy) <= 100 && (dx != 0 || dy != 0)) else {
+            throw DesktopError.invalid
+        }
+        var point = CGEvent(source: nil)?.location ?? .zero
+        var end = point
+        if hasPoint || layoutSerial != 0 {
+            let layout = try Layout.current()
+            if layoutSerial != 0 && layoutSerial != layout.serial { throw DesktopError.layoutChanged }
+            let monitor = try layout.monitor(Int(r[6]))
+            if hasPoint { point = try monitor.point(x: get16(r, 10), y: get16(r, 12), maxDim: maxDim) }
+            if action == .drag { end = try monitor.point(x: get16(r, 14), y: get16(r, 16), maxDim: maxDim) }
+        }
+        if hasPoint { try move(to: point, dragging: heldButtons.first, mods: 0) }
+        try setMods(mods, down: true)
+        defer { try? setMods(mods, down: false) }
+        switch action {
+        case .mouseDown: try mouse(button, down: true, at: point, mods: mods)
+        case .mouseUp: try mouse(button, down: false, at: point, mods: mods)
+        case .click:
+            for click in 1...count {
+                try mouse(button, down: true, at: point, clicks: click, mods: mods)
+                try mouse(button, down: false, at: point, clicks: click, mods: mods)
+            }
+        case .drag:
+            try mouse(button, down: true, at: point, mods: mods)
+            for step in 1...dragSteps {
+                usleep(useconds_t(150_000 / dragSteps))
+                let t = Double(step) / Double(dragSteps)
+                try move(to: CGPoint(x: point.x + (end.x - point.x) * t, y: point.y + (end.y - point.y) * t),
+                         dragging: button, mods: mods)
+            }
+            try mouse(button, down: false, at: end, mods: mods)
+        case .scroll:
+            try post(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: Int32(-dy),
+                             wheel2: Int32(-dx), wheel3: 0), mods: mods)
+        default:
+            break
+        }
+    }
+
+    func resolve(mods: UInt8, named: UInt8, char: UInt32) throws -> (UInt16, UInt8) {
+        if named != 0 {
+            guard Int(named) < namedKeys.count else { throw DesktopError.invalid }
+            guard let code = namedKeys[Int(named)] else {
+                throw DesktopError("key 'F\(Int(named) - 15)' is not available on macOS")
+            }
+            return (code, mods)
+        }
+        guard let key = keyboard.resolve(char) else {
+            let text = Unicode.Scalar(char).map { String(Character($0)) } ?? "?"
+            throw DesktopError("key '\(text)' is not on the current keyboard layout")
+        }
+        return (key.code, key.shift ? mods | 1 : mods)
+    }
+
+    func keys(_ r: [UInt8]) throws {
+        guard r.count >= 3, (1...Int(DESKTOP_KEYS_MAX)).contains(Int(r[2])),
+              r.count == 3 + Int(r[2]) * Int(DESKTOP_KEY_SIZE) else { throw DesktopError.invalid }
+        var resolved: [(UInt16, UInt8)] = []
+        for i in 0..<Int(r[2]) {
+            let base = 3 + i * Int(DESKTOP_KEY_SIZE)
+            let mods = r[base], named = r[base + 1], char = get32(r, base + 2)
+            guard mods <= 15, (named == 0) != (char == 0) else { throw DesktopError.invalid }
+            resolved.append(try resolve(mods: mods, named: named, char: char))
+        }
+        for (code, mods) in resolved {
+            try setMods(mods, down: true)
+            defer { try? setMods(mods, down: false) }
+            try post(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true), mods: mods)
+            try post(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false), mods: mods)
+        }
+    }
+
+    func type(_ text: String) throws {
+        let scalars = Array(text.unicodeScalars)
+        for (i, scalar) in scalars.enumerated() {
+            if scalar == "\r" && i + 1 < scalars.count && scalars[i + 1] == "\n" { continue }
+            if scalar == "\n" || scalar == "\r" || scalar == "\t" {
+                let code: UInt16 = scalar == "\t" ? 0x30 : 0x24
+                try post(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true), mods: 0)
+                try post(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false), mods: 0)
                 continue
             }
-            CGImageDestinationAddImage(jpeg, image, settings)
-            if CGImageDestinationFinalize(jpeg), output.length <= maximumJPEGBytes {
-                return output as Data
+            let units = Array(String(scalar).utf16)
+            for down in [true, false] {
+                guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down) else {
+                    throw DesktopError.inputUnavailable
+                }
+                units.withUnsafeBufferPointer {
+                    event.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress)
+                }
+                event.post(tap: .cghidEventTap)
             }
         }
-        throw DesktopError.imageTooLarge
     }
-}
 
-private func littleEndian16(_ bytes: Data, at i: Int) -> UInt16 {
-    UInt16(bytes[i]) | UInt16(bytes[i + 1]) << 8
-}
-
-private func postKey(_ code: UInt16, unicode: [UInt16] = []) throws {
-    guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
-          let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
-        throw DesktopError.inputUnavailable
-    }
-    if !unicode.isEmpty {
-        unicode.withUnsafeBufferPointer {
-            down.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress)
-            up.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress)
-        }
-    }
-    down.post(tap: .cghidEventTap)
-    up.post(tap: .cghidEventTap)
-}
-
-private func postInput(_ action: Action, _ request: Data) throws {
-    guard CGPreflightPostEventAccess() else { throw DesktopError.inputPermission }
-    switch action {
-    case .click, .move:
-        let click = action == .click
-        guard request.count == (click ? 6 : 5), !click || request[5] <= 1 else {
-            throw DesktopError.invalidRequest
-        }
-        let geometry = try DisplayGeometry(display: CGMainDisplayID())
-        let point = try geometry.point(x: Int(littleEndian16(request, at: 1)), y: Int(littleEndian16(request, at: 3)))
-        if click {
-            let right = request[5] == 1
-            let button: CGMouseButton = right ? .right : .left
-            guard let down = CGEvent(mouseEventSource: nil, mouseType: right ? .rightMouseDown : .leftMouseDown,
-                                     mouseCursorPosition: point, mouseButton: button),
-                  let up = CGEvent(mouseEventSource: nil, mouseType: right ? .rightMouseUp : .leftMouseUp,
-                                   mouseCursorPosition: point, mouseButton: button) else {
-                throw DesktopError.inputUnavailable
-            }
-            down.setIntegerValueField(.mouseEventClickState, value: 1)
-            up.setIntegerValueField(.mouseEventClickState, value: 1)
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
+    func transition(_ r: [UInt8], down: Bool) throws {
+        guard r.count == 9, r[2] == 1, r[3] == 0 else { throw DesktopError.invalid }
+        let named = r[4], char = get32(r, 5)
+        guard (named == 0) != (char == 0) else { throw DesktopError.invalid }
+        let id = (UInt64(named) << 32) | UInt64(char)
+        let code: UInt16
+        if down {
+            if heldKeys[id] != nil { return }
+            guard heldKeys.count < 64 else { throw DesktopError.invalid }
+            code = try resolve(mods: 0, named: named, char: char).0
+            heldKeys[id] = code
         } else {
-            guard let event = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
-                                      mouseCursorPosition: point, mouseButton: .left) else {
-                throw DesktopError.inputUnavailable
-            }
-            event.post(tap: .cghidEventTap)
+            guard let saved = heldKeys.removeValue(forKey: id) else { return }
+            code = saved
         }
-    case .type:
-        guard request.count > 1, let text = String(bytes: request.dropFirst(), encoding: .utf8) else {
-            throw DesktopError.invalidRequest
+        if let bit = modifierCodes.first(where: { $0.1 == code })?.0 {
+            try setMods(bit, down: down)
+        } else {
+            try post(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down), mods: heldMods)
         }
-        for scalar in text.unicodeScalars {
-            try postKey(0, unicode: Array(String(scalar).utf16))
+    }
+
+    func releaseAll() {
+        for code in heldKeys.values where !modifierCodes.contains(where: { $0.1 == code }) {
+            try? post(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false), mods: heldMods)
         }
-    case .key:
-        guard request.count == 3 else { throw DesktopError.invalidRequest }
-        let key = littleEndian16(request, at: 1)
-        guard key <= 127 else { throw DesktopError.invalidRequest }
-        try postKey(key)
-    case .scroll:
-        guard request.count == 5 else { throw DesktopError.invalidRequest }
-        let dx = Int32(Int16(bitPattern: littleEndian16(request, at: 1)))
-        let dy = Int32(Int16(bitPattern: littleEndian16(request, at: 3)))
-        guard let scroll = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
-                                   wheel1: dy, wheel2: dx, wheel3: 0) else {
-            throw DesktopError.inputUnavailable
-        }
-        scroll.post(tap: .cghidEventTap)
-    case .capture:
-        throw DesktopError.invalidRequest
+        heldKeys.removeAll()
+        let point = CGEvent(source: nil)?.location ?? .zero
+        for button in heldButtons { try? mouse(button, down: false, at: point, mods: 0) }
+        try? setMods(heldMods, down: false)
     }
 }
 
-private func readExactly(_ fd: Int32, length: Int) -> Data? {
-    var data = Data(count: length)
-    return data.withUnsafeMutableBytes { buffer -> Bool in
-        guard let base = buffer.baseAddress else { return false }
+private func validText(_ bytes: ArraySlice<UInt8>, typing: Bool) -> String? {
+    guard let text = String(bytes: bytes, encoding: .utf8), !bytes.contains(0) else { return nil }
+    if typing {
+        guard !bytes.isEmpty, bytes.count <= Int(DESKTOP_TYPE_MAX) else { return nil }
+        for scalar in text.unicodeScalars where scalar.value < 0x20 || (0x7f...0x9f).contains(scalar.value) {
+            if scalar != "\t" && scalar != "\n" && scalar != "\r" { return nil }
+        }
+    } else if bytes.count > Int(DESKTOP_CLIPBOARD_SET_MAX) {
+        return nil
+    }
+    return text
+}
+
+private func clipboard(get: Bool, text: String = "") throws -> [UInt8] {
+    var result: [UInt8] = []
+    onMain {
+        let board = NSPasteboard.general
+        if get {
+            result = Array((board.string(forType: .string) ?? "").utf8)
+        } else {
+            board.clearContents()
+            if !text.isEmpty { board.setString(text, forType: .string) }
+        }
+    }
+    if result.count > Int(DESKTOP_CLIPBOARD_GET_MAX) { throw DesktopError("the clipboard holds more than 1 MiB of text") }
+    return result
+}
+
+private func readExactly(_ fd: Int32, length: Int) -> [UInt8]? {
+    var data = [UInt8](repeating: 0, count: length)
+    let ok = data.withUnsafeMutableBytes { buffer -> Bool in
+        guard let base = buffer.baseAddress else { return length == 0 }
         var offset = 0
         while offset < length {
             let count = Darwin.read(fd, base + offset, length - offset)
@@ -189,10 +743,11 @@ private func readExactly(_ fd: Int32, length: Int) -> Data? {
             offset += count
         }
         return true
-    } ? data : nil
+    }
+    return ok ? data : nil
 }
 
-private func writeAll(_ fd: Int32, _ data: Data) -> Bool {
+private func writeAll(_ fd: Int32, _ data: [UInt8]) -> Bool {
     data.withUnsafeBytes { buffer in
         guard let base = buffer.baseAddress else { return true }
         var offset = 0
@@ -205,43 +760,105 @@ private func writeAll(_ fd: Int32, _ data: Data) -> Bool {
     }
 }
 
-private func writeResponse(_ fd: Int32, ok: Bool, payload: Data = Data()) -> Bool {
-    var length = UInt32(1 + payload.count).littleEndian
-    var header = withUnsafeBytes(of: &length) { Data($0) }
+private func writeResponse(_ fd: Int32, ok: Bool, payload: [UInt8] = []) -> Bool {
+    var header: [UInt8] = []
+    put32(&header, UInt32(1 + payload.count))
     header.append(ok ? 0 : 1)
     return writeAll(fd, header) && writeAll(fd, payload)
 }
 
-private func servePeer(_ fd: Int32, screen: Screen, inputQueue: DispatchQueue) {
-    defer { Darwin.close(fd) }
-    while let header = readExactly(fd, length: 4) {
-        let size = header.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self))) }
-        guard (1...maximumRequestBytes).contains(size), let request = readExactly(fd, length: size) else { return }
-        do {
-            guard let action = Action(rawValue: request[0]) else { throw DesktopError.invalidRequest }
-            if action == .capture {
-                guard request.count == 1 else { throw DesktopError.invalidRequest }
-                // Keep the blocking socket on a GCD worker and ScreenCaptureKit on Swift's executor.
-                let done = DispatchSemaphore(value: 0)
-                Task.detached {
-                    defer { done.signal() }
-                    do {
-                        let jpeg = try await screen.capture()
-                        _ = writeResponse(fd, ok: true, payload: jpeg)
-                    } catch {
-                        _ = writeResponse(fd, ok: false, payload: Data(error.localizedDescription.utf8.prefix(512)))
-                    }
-                }
-                done.wait()
-            } else {
-                try inputQueue.sync { try postInput(action, request) }
-                if !writeResponse(fd, ok: true) { return }
-            }
-        } catch {
-            if !writeResponse(fd, ok: false, payload: Data(error.localizedDescription.utf8.prefix(512))) {
-                return
+private func errorPayload(_ error: Error) -> [UInt8] {
+    var message = Array(error.localizedDescription.utf8)
+    if message.count > errorMax {
+        var end = errorMax
+        while end > 0 && message[end] & 0xc0 == 0x80 { end -= 1 }
+        message = Array(message[0..<end])
+    }
+    return message
+}
+
+private func handle(_ request: [UInt8], screen: Screen, input: Input, inputQueue: DispatchQueue) throws -> [UInt8] {
+    guard request.count >= 2, request[0] == protocolVersion else {
+        throw DesktopError("eco-desktop speaks v2; rebuild it with this eco")
+    }
+    guard let action = Action(rawValue: request[1]) else { throw DesktopError("unknown desktop action") }
+    switch action {
+    case .video, .control: throw DesktopError.invalid
+    case .keyDown, .keyUp, .release:
+        guard CGPreflightPostEventAccess() else { throw DesktopError.inputPermission }
+        try inputQueue.sync {
+            if action == .release { input.releaseAll() }
+            else { try input.transition(request, down: action == .keyDown) }
+        }
+        return []
+    case .capture:
+        // Keep the blocking socket on a GCD worker and ScreenCaptureKit on Swift's executor.
+        let result = ResultBox()
+        let done = DispatchSemaphore(value: 0)
+        Task.detached {
+            defer { done.signal() }
+            do { result.value = .success(try await screen.capture(request)) } catch { result.value = .failure(error) }
+        }
+        done.wait()
+        return try result.value.get()
+    case .info:
+        guard request.count == 2 else { throw DesktopError.invalid }
+        return try Layout.current().encodeInfo()
+    case .clipboardGet:
+        guard request.count == 2 else { throw DesktopError.invalid }
+        return try clipboard(get: true)
+    case .clipboardSet:
+        guard let text = validText(request[2...], typing: false) else { throw DesktopError.invalid }
+        _ = try clipboard(get: false, text: text)
+        return []
+    case .type, .key, .move, .mouseDown, .mouseUp, .click, .drag, .scroll:
+        guard CGPreflightPostEventAccess() else { throw DesktopError.inputPermission }
+        try inputQueue.sync {
+            switch action {
+            case .type:
+                guard let text = validText(request[2...], typing: true) else { throw DesktopError.invalid }
+                try input.type(text)
+            case .key:
+                try input.keys(request)
+            default:
+                try input.pointer(action, request)
             }
         }
+        return []
+    }
+}
+
+private func servePeer(_ fd: Int32, screen: Screen, input: Input, inputQueue: DispatchQueue) {
+    let feed = VideoFeed()
+    var controller: Input?
+    defer {
+        feed.close()
+        if let controller { inputQueue.sync { controller.releaseAll() } }
+        Darwin.close(fd)
+    }
+    while let header = readExactly(fd, length: 4) {
+        let size = Int(get32(header, 0))
+        guard (2...requestMax).contains(size), let request = readExactly(fd, length: size) else { return }
+        let written: Bool
+        do {
+            let action = Action(rawValue: request[1])
+            let payload: [UInt8]
+            if request[0] == protocolVersion && action == .video {
+                payload = try feed.frame(request)
+            } else if request == [protocolVersion, Action.control.rawValue] && controller == nil {
+                controller = Input()
+                payload = []
+            } else {
+                if controller == nil && (action == .keyDown || action == .keyUp || action == .release) {
+                    throw DesktopError.invalid
+                }
+                payload = try handle(request, screen: screen, input: controller ?? input, inputQueue: inputQueue)
+            }
+            written = writeResponse(fd, ok: true, payload: payload)
+        } catch {
+            written = writeResponse(fd, ok: false, payload: errorPayload(error))
+        }
+        if !written { return }
     }
 }
 
@@ -263,37 +880,43 @@ private struct DesktopHelper {
         }
         let lock = eco_lock_local(path + ".lock")
         guard lock >= 0 else { fail("another process owns the desktop socket") }
-        defer { Darwin.close(lock) }
         guard eco_prepare_socket(path) == 0 else { fail("cannot prepare the desktop socket") }
         let listener = eco_listen_local(path)
         guard listener >= 0 else { fail("cannot listen on the desktop socket") }
-        defer {
-            Darwin.close(listener)
-            unlink(path)
-        }
 
         let screen = Screen()
+        let input = Input()
         let workers = DispatchQueue.global(qos: .userInitiated)
         let inputQueue = DispatchQueue(label: "eco.desktop.input", qos: .userInteractive)
         let slots = DispatchSemaphore(value: 8)
-        while eco_stopping() == 0 {
-            guard eco_wait(listener, 250) != 0 else { continue }
-            let fd = eco_accept_local(listener)
-            guard fd >= 0 else { continue }
-            var uid: uid_t = 0
-            var gid: gid_t = 0
-            let flags = fcntl(fd, F_GETFL)
-            guard getpeereid(fd, &uid, &gid) == 0, uid == geteuid(),
-                  flags >= 0, fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0,
-                  slots.wait(timeout: .now()) == .success else {
-                Darwin.close(fd)
-                continue
+        // The main thread serves the main queue (Text Input Sources and the pasteboard); a worker
+        // thread accepts connections.
+        Thread.detachNewThread {
+            while eco_stopping() == 0 {
+                guard eco_wait(listener, 250) != 0 else { continue }
+                let fd = eco_accept_local(listener)
+                guard fd >= 0 else { continue }
+                var uid: uid_t = 0
+                var gid: gid_t = 0
+                let flags = fcntl(fd, F_GETFL)
+                guard getpeereid(fd, &uid, &gid) == 0, uid == geteuid(),
+                      flags >= 0, fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0,
+                      slots.wait(timeout: .now()) == .success else {
+                    Darwin.close(fd)
+                    continue
+                }
+                workers.async {
+                    defer { slots.signal() }
+                    servePeer(fd, screen: screen, input: input, inputQueue: inputQueue)
+                }
             }
-            workers.async {
-                defer { slots.signal() }
-                servePeer(fd, screen: screen, inputQueue: inputQueue)
-            }
+            inputQueue.sync { input.releaseAll() }
+            Darwin.close(listener)
+            unlink(path)
+            Darwin.close(lock)
+            exit(0)
         }
+        dispatchMain()
     }
 
     static func fail(_ message: String) -> Never {

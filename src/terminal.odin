@@ -1,6 +1,8 @@
 package eco
 
 import "core:c"
+import "core:fmt"
+import "core:strings"
 
 encode_size :: proc(dst: []byte, rows, cols: u16) {
     dst[0], dst[1] = u8(rows), u8(rows >> 8)
@@ -14,8 +16,12 @@ queue_terminal :: proc(packet: []byte, op: Op, data: []byte = nil) -> int {
     return 2+size
 }
 
-run_interactive :: proc(fd: c.int, tty: bool, rows, cols: u16) -> int {
+DETACH_KEY :: 0x1D
+
+// With a job id, Ctrl-] or the end of local input detaches and leaves the job running.
+run_interactive :: proc(fd: c.int, tty: bool, rows, cols: u16, job := "") -> int {
     rows, cols := rows, cols
+    detaching := false
     if eco_fd_setup(fd, 1) < 0 { return error_exit("cannot configure local session") }
     if tty && eco_terminal_raw(0) != 0 { return error_exit("cannot configure local terminal") }
     defer if tty { eco_terminal_restore() }
@@ -25,6 +31,7 @@ run_interactive :: proc(fd: c.int, tty: bool, rows, cols: u16) -> int {
     offset, pending: int
     input_open := true
     for eco_stopping() == 0 {
+        if detaching && offset == pending { return detach(job) }
         if tty && offset == pending {
             new_rows, new_cols: u16
             if eco_terminal_size(0, &new_rows, &new_cols) == 0 && (new_rows != rows || new_cols != cols) {
@@ -37,7 +44,7 @@ run_interactive :: proc(fd: c.int, tty: bool, rows, cols: u16) -> int {
         fds := [2]c.int{fd, 0}
         events := [2]c.int{POLL_READ, POLL_READ}
         if offset < pending { events[0] |= POLL_WRITE }
-        count: c.int = 2 if input_open && offset == pending else 1
+        count: c.int = 2 if input_open && !detaching && offset == pending else 1
         if eco_poll(raw_data(fds[:]), raw_data(events[:]), count, 50) <= 0 { continue }
 
         if events[0] & (POLL_READ | POLL_CLOSED) != 0 {
@@ -70,10 +77,17 @@ run_interactive :: proc(fd: c.int, tty: bool, rows, cols: u16) -> int {
         }
         if count == 2 && events[1] & (POLL_READ | POLL_CLOSED) != 0 {
             size := eco_read(0, &packet[3], MESSAGE_MAX-1)
+            if size > 0 && job != "" {
+                if key := strings.index_byte(string(packet[3:3+size]), DETACH_KEY); key >= 0 {
+                    if key == 0 { return detach(job) }
+                    size, detaching = c.int(key), true
+                }
+            }
             if size > 0 {
                 offset, pending = 0, queue_terminal(packet[:], .Input, packet[3:3+size])
             } else if size == 0 {
                 input_open = false
+                if job != "" { return detach(job) }
                 if tty { return 130 }
                 offset, pending = 0, queue_terminal(packet[:], .Input_End)
             } else if size != -2 {
@@ -82,4 +96,11 @@ run_interactive :: proc(fd: c.int, tty: bool, rows, cols: u16) -> int {
         }
     }
     return 130
+}
+
+detach :: proc(job: string) -> int {
+    _ = write_fd(1, transmute([]byte)string("\x1b[0m\x1b[?25h\r\n"))
+    message := fmt.tprintf("eco: detached; job %s keeps running\r\n", job)
+    _ = write_fd(2, transmute([]byte)message)
+    return 0
 }

@@ -38,7 +38,7 @@ PAIR_LINGER :: 10*time.Second
 PAIR_FAILURES :: 5
 PAIR_COOLDOWN :: 10*time.Minute
 
-Pair_Status :: enum u8 { Pending, Approved, Denied }
+Pair_Status :: enum u8 { Pending, Approved, Denied, Both }
 
 Pair_Answer :: enum i64 { None, Yes, No, Other }
 
@@ -325,7 +325,7 @@ receive_pair :: proc(server: ^Server, packet: []byte, header: Record, from: net.
     p.label_len = label_len
     sync.atomic_store(&p.serial, p.serial+1)
     p.title_len = len(fmt.bprintf(p.title[:], "eco pairing %s", string(p.code[:])))
-    if !start_pair_approval(p) { p.status, p.resolved = .Denied, time.tick_now() }
+    if !server.controlled && !start_pair_approval(p) { p.status, p.resolved = .Denied, time.tick_now() }
     send_pair_status(server.udp, p)
 }
 
@@ -343,8 +343,13 @@ tick_pair :: proc(server: ^Server) {
     posted := sync.atomic_exchange(&p.answer, 0)
     answer := Pair_Answer(posted & 0xff) if posted >> 8 == p.serial else .None
     switch {
+    case time.tick_since(p.started) >= PAIR_WAIT:
+        pair_failed(p)
+        when ODIN_OS != .Linux { if !server.controlled { close_pair_approval(string(p.title[:p.title_len])) } }
+        fmt.println("eco: pairing request timed out")
     case answer == .Yes:
         label := string(p.label[:p.label_len])
+        if return_port(label) != 0 { label = strings.split_n(label,":",3,context.temp_allocator)[2] }
         p.resolved = time.tick_now()
         if trust_put(server.clients, trust_entry(p.client[:], label), false) {
             p.status, p.failures = .Approved, 0
@@ -358,14 +363,66 @@ tick_pair :: proc(server: ^Server) {
         fmt.println("eco: pairing denied")
     case answer == .Other:
         fmt.println("eco: answer y or n")
-    case time.tick_since(p.started) >= PAIR_WAIT:
-        pair_failed(p)
-        when ODIN_OS != .Linux { close_pair_approval(string(p.title[:p.title_len])) }
-        fmt.println("eco: pairing request timed out")
     }
 }
 
-pair_client :: proc(address: string, name: string) -> int {
+// The IP comes from the authenticated pairing, never from a peer-supplied host string.
+return_port :: proc(label: string) -> int {
+    if !strings.has_prefix(label,"both:") { return 0 }
+    parts := strings.split_n(label,":",3,context.temp_allocator)
+    if len(parts) != 3 { return 0 }
+    port,ok := decimal_seconds(parts[1])
+    return int(port) if ok && port <= 65535 else 0
+}
+
+remember_return_host :: proc(p: ^Pairing, own: ^ecdh.Private_Key, port: int) -> bool {
+    home := eco_home()
+    path := fmt.tprintf("%s/server.key",home)
+    device: ecdh.Private_Key
+    defer ecdh.private_key_clear(&device)
+    if !load_private(path,&device) { return false }
+    a,b: [32]byte
+    ecdh.private_key_public_bytes(&device,a[:])
+    ecdh.private_key_public_bytes(own,b[:])
+    if a != b || a == p.client { return false }
+    ep := p.remote
+    ep.port = port
+    addr := net.endpoint_to_string(ep,context.temp_allocator)
+    if len(addr)>TRUST_LABEL_MAX { return false }
+    pin: [32]byte
+    known := servers_path()
+    if trust_find_label(known,addr,pin[:]) && pin != p.client { return false }
+    alias := strings.split_n(string(p.label[:p.label_len]),":",3,context.temp_allocator)[2]
+    fallback := fmt.tprintf("pc-%s",hex_key(p.client)[:12])
+    if !valid_name(alias) || alias=="peer" { alias = fallback }
+    hosts,ok := load_hosts(fmt.tprintf("%s/hosts.conf",home))
+    if !ok { return false }
+    for host in hosts {
+        if host.name==alias && host.address!=addr { alias = fallback }
+    }
+    for host in hosts {
+        if host.name==alias && host.address!=addr { return false }
+        if host.address==addr && host.key==path && pin==p.client { return true }
+    }
+    if !trust_put(known,trust_entry(p.client[:],addr),true) { return false }
+    return host_cli({"add",alias,addr,path}) == 0
+}
+
+remember_guest :: proc(key: [32]byte, label: string) -> bool {
+    key := key
+    path := policy_path()
+    lock := config_lock(path)
+    if lock < 0 { return false }
+    defer close_fd(&lock)
+    policy,ok := load_policy(path)
+    if !ok { return false }
+    clients := fmt.tprintf("%s/clients",eco_home())
+    if peer_index(&policy,key) >= 0 && trust_permits(clients,key[:]) { return true }
+    set_peer(&policy,key,false)
+    return save_policy(path,&policy) && trust_put(clients,trust_entry(key[:],label),false)
+}
+
+pair_client :: proc(address: string, name: string, port := 0) -> int {
     endpoint, ok := net.parse_endpoint(address)
     if !ok || endpoint.port <= 0 || endpoint.port > 65535 { return error_exit("expected a numeric IP:port") }
     own: ecdh.Private_Key
@@ -422,7 +479,12 @@ pair_client :: proc(address: string, name: string) -> int {
 
     final: [PAIR_FINAL_MAX]byte
     write_header(final[:], .Pair, id, 1)
-    message, status := pair_write_nonce(&handshake, n_i[:], transmute([]byte)name, final[HEADER_SIZE:])
+    label := name
+    if port != 0 {
+        local := machine_name()
+        label = fmt.tprintf("both:%d:%s",port,local if valid_name(local) else "peer")
+    }
+    message, status := pair_write_nonce(&handshake, n_i[:], transmute([]byte)label, final[HEADER_SIZE:])
     if status != .Handshake_Complete { return error_exit("pairing handshake failed") }
     final_len := HEADER_SIZE+len(message)
     cipher: noise.Cipher_States
@@ -455,7 +517,13 @@ pair_client :: proc(address: string, name: string) -> int {
         last = header.nonce
         switch Pair_Status(plain[0]) {
         case .Pending:
-        case .Approved:
+        case .Approved, .Both:
+            if (port != 0) != (Pair_Status(plain[0]) == .Both) {
+                return error_exit("pairing directions did not match")
+            }
+            if port != 0 && !remember_guest(server_key,name) {
+                return error_exit("cannot save return device")
+            }
             if !trust_put(known, trust_entry(server_key[:], address), true) {
                 return error_exit("cannot store the server in", known)
             }

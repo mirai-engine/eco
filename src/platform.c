@@ -8,6 +8,7 @@
 #include <sys/ioctl.h>
 #if defined(__APPLE__)
 #include <sys/event.h>
+#include <limits.h>
 #include <util.h>
 #else
 #include <pty.h>
@@ -31,7 +32,11 @@ extern char **environ;
 int eco_ring_setup(void);
 void eco_ring_forget(int fd);
 int eco_ring_poll(int *fds, int *events, int count, int timeout);
-int eco_restrict_scope(int scope);
+#if defined(__APPLE__)
+int eco_scope_supported(void) { return access("/usr/bin/sandbox-exec", X_OK) == 0; }
+#else
+int eco_restrict_scope(int scope, int allow_gpu, int writable);
+#endif
 
 static volatile sig_atomic_t stopping;
 static void handle_signal(int sig) { (void)sig; stopping = 1; }
@@ -218,9 +223,84 @@ static int connect_local(const char *name, int nonblock) {
 int eco_connect_local(const char *name) { return connect_local(name, 0); }
 int eco_try_connect_local(const char *name) { return connect_local(name, 1); }
 
+// A job's control socket lives in its private directory, whose path can exceed sun_path.
+static int job_socket(const char *dir, const char *name, int listening) {
+    int directory = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (directory < 0) return -1;
+    struct sockaddr_un address;
+    char path[sizeof(address.sun_path)];
+    int length = snprintf(path, sizeof(path), "%s/%s", dir, name), relative = 0;
+    if (length < 0 || (size_t)length >= sizeof(path)) {
+#if defined(__APPLE__)
+        length = snprintf(path, sizeof(path), "%s", name);
+        relative = 1;
+#else
+        length = snprintf(path, sizeof(path), "/proc/self/fd/%d/%s", directory, name);
+#endif
+    }
+    struct stat st;
+    int fd = -1;
+    if (length < 0 || (size_t)length >= sizeof(path) || unix_address(&address, path) < 0) goto done;
+    if (listening && fstatat(directory, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISSOCK(st.st_mode) || st.st_uid != geteuid() || unlinkat(directory, name, 0) < 0) goto done;
+    }
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) goto done;
+    int result = eco_fd_setup(fd, 1);
+    if (result == 0 && listening) {
+        mode_t previous = umask(0077);
+#if defined(__APPLE__)
+        result = relative ? bindat(directory, fd, (struct sockaddr *)&address, sizeof(address))
+                          : bind(fd, (struct sockaddr *)&address, sizeof(address));
+#else
+        result = bind(fd, (struct sockaddr *)&address, sizeof(address));
+#endif
+        umask(previous);
+        if (result == 0) result = listen(fd, 8);
+    } else if (result == 0) {
+#if defined(__APPLE__)
+        result = relative ? connectat(directory, fd, (struct sockaddr *)&address, sizeof(address))
+                          : connect(fd, (struct sockaddr *)&address, sizeof(address));
+#else
+        result = connect(fd, (struct sockaddr *)&address, sizeof(address));
+#endif
+    }
+    (void)relative;
+    if (result < 0) {
+        close(fd);
+        fd = -1;
+    }
+done:
+    close(directory);
+    return fd;
+}
+
+int eco_listen_job(const char *dir, const char *name) { return job_socket(dir, name, 1); }
+int eco_connect_job(const char *dir, const char *name) { return job_socket(dir, name, 0); }
+
+int eco_unlink_job(const char *dir, const char *name) {
+    int directory = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (directory < 0) return -1;
+    struct stat st;
+    int result = fstatat(directory, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISSOCK(st.st_mode)
+                 ? unlinkat(directory, name, 0) : -1;
+    close(directory);
+    return result;
+}
+
 int eco_accept_local(int listener) {
     int fd = accept(listener, NULL, NULL);
     if (fd < 0) return -1;
+#if defined(__linux__)
+    struct ucred credentials;
+    socklen_t length = sizeof(credentials);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &credentials, &length) < 0 ||
+        length != sizeof(credentials) || credentials.uid != geteuid()) { close(fd); return -1; }
+#elif defined(__APPLE__)
+    uid_t uid;
+    gid_t gid;
+    if (getpeereid(fd, &uid, &gid) < 0 || uid != geteuid()) { close(fd); return -1; }
+#endif
     if (eco_fd_setup(fd, 1) < 0) { close(fd); return -1; }
     return fd;
 }
@@ -349,7 +429,42 @@ static void scope_failed(void) {
     _exit(126);
 }
 
-int eco_spawn(char *const args[], int fds[2], int workdir, int *to_child, int scope) {
+static void scoped_exec(char *const args[], int scope, int allow_gpu, int writable) {
+#if defined(__APPLE__)
+    // Use a parameter rather than interpolating an owner-supplied path into Scheme.
+    char root[PATH_MAX + 6] = "ROOT=";
+    if (fcntl(scope, F_GETPATH, root + 5) < 0) scope_failed();
+    char profile[2048];
+    int n = snprintf(profile, sizeof(profile),
+        "(version 1)(deny default)"
+        "(allow process-exec process-fork sysctl-read signal (target self))"
+        "(allow file-read* file-map-executable (subpath (param \"ROOT\"))"
+        " (subpath \"/System\") (subpath \"/usr\") (subpath \"/bin\") (subpath \"/sbin\")"
+        " (subpath \"/Library/Developer\") (subpath \"/Applications/Xcode.app\")"
+        " (subpath \"/private/var/db/dyld\") (literal \"/dev/urandom\" \"/dev/random\"))"
+        "(allow file-read* file-write* (literal \"/dev/null\"))"
+        "(allow mach-lookup (global-name \"com.apple.system.logger\"))"
+        "%s%s",
+        writable ? "(allow file-write* (subpath (param \"ROOT\")))" : "",
+        allow_gpu ? "(allow iokit-open iokit-get-properties)"
+                    "(allow mach-lookup (global-name \"com.apple.MTLCompilerService\")"
+                    " (global-name \"com.apple.MetalCompilerService\")"
+                    " (global-name \"com.apple.IOSurfaceRoot\"))" : "");
+    if (n < 0 || (size_t)n >= sizeof(profile)) scope_failed();
+    char *command[80] = {"/usr/bin/sandbox-exec", "-D", root, "-p", profile, "--"};
+    for (size_t i = 0; args[i]; ++i) {
+        if (i >= 73) scope_failed();
+        command[i+6] = args[i];
+    }
+    char *clean[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=.", "TMPDIR=.", NULL};
+    execve(command[0], command, clean);
+#else
+    if (eco_restrict_scope(scope, allow_gpu, writable) == 0) execvp(args[0], args);
+#endif
+    scope_failed();
+}
+
+int eco_spawn(char *const args[], int fds[2], int workdir, int *to_child, int scope, int allow_gpu, int writable) {
     int out[2], err[2], input[2] = {-1, -1};
     if (to_child != NULL) {
         if (pipe(input) < 0) return -1;
@@ -377,9 +492,8 @@ int eco_spawn(char *const args[], int fds[2], int workdir, int *to_child, int sc
             int in = to_child ? input[0] : open("/dev/null", O_RDONLY | O_CLOEXEC);
             if (dup2(out[1], STDOUT_FILENO) < 0 || dup2(err[1], STDERR_FILENO) < 0 ||
                 in < 0 || dup2(in, STDIN_FILENO) < 0 || setpgid(0, 0) < 0 ||
-                fchdir(workdir) < 0 || eco_restrict_scope(scope) < 0) scope_failed();
-            execvp(args[0], args);
-            scope_failed();
+                fchdir(workdir) < 0) scope_failed();
+            scoped_exec(args, scope, allow_gpu, writable);
         }
         if (child > 0) (void)setpgid(child, child);
         close(out[1]);
@@ -509,7 +623,7 @@ int eco_start_daemon(char *const args[]) {
     _exit(125);
 }
 
-int eco_spawn_pty(char *const args[], int *master, int workdir, unsigned short rows, unsigned short cols, int scope) {
+int eco_spawn_pty(char *const args[], int *master, int workdir, unsigned short rows, unsigned short cols, int scope, int allow_gpu, int writable) {
     struct winsize size = { .ws_row = rows, .ws_col = cols };
     int fd;
     pid_t pid = forkpty(&fd, NULL, NULL, &size);
@@ -518,7 +632,8 @@ int eco_spawn_pty(char *const args[], int *master, int workdir, unsigned short r
         signal(SIGINT, SIG_DFL);
         signal(SIGTERM, SIG_DFL);
         signal(SIGPIPE, SIG_DFL);
-        if (fchdir(workdir) < 0 || (scope >= 0 && eco_restrict_scope(scope) < 0)) scope_failed();
+        if (fchdir(workdir) < 0) scope_failed();
+        if (scope >= 0) scoped_exec(args, scope, allow_gpu, writable);
         execvp(args[0], args);
         _exit(errno == ENOENT ? 127 : 126);
     }

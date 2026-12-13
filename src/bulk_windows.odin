@@ -16,6 +16,7 @@ Windows_Bulk_Transfer :: struct {
     rights: u8,
     access: Access,
     expiry: u64,
+    binding: Binding,
     transcript, seed: [32]byte,
 }
 
@@ -30,7 +31,7 @@ windows_bulk_worker :: proc "c" (data: rawptr) {
     cipher: Bulk_Cipher
     bulk_cipher_init(&cipher, transfer.transcript[:], transfer.seed[:], false)
     defer bulk_cipher_free(&cipher)
-    _ = bulk_server_transfer(transfer.fd, transfer.scope, transfer.rights, transfer.access, &cipher, transfer.expiry)
+    _ = bulk_server_transfer(transfer.fd, transfer.scope, transfer.rights, transfer.access, &cipher, transfer.expiry, &transfer.binding)
 }
 
 start_windows_bulk :: proc(pending: ^Bulk_Pending, access: Access) -> c.int {
@@ -38,7 +39,7 @@ start_windows_bulk :: proc(pending: ^Bulk_Pending, access: Access) -> c.int {
     scope := eco_dup_file(pending.scope)
     if scope < 0 { return -1 }
     transfer := new(Windows_Bulk_Transfer)
-    transfer^ = {pending.fd, scope, pending.rights, access, pending.expiry, pending.transcript, pending.seed}
+    transfer^ = {pending.fd, scope, pending.rights, access, pending.expiry, pending.binding, pending.transcript, pending.seed}
     worker := eco_bulk_thread(windows_bulk_worker, transfer, pending.fd)
     if worker < 0 {
         crypto.zero_explicit(&transfer.seed, len(transfer.seed))

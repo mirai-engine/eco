@@ -5,6 +5,7 @@ import "core:c"
 foreign import platform "../.eco-deps/eco_platform.lib"
 
 foreign platform {
+    eco_worker_scope :: proc "c" () -> c.int ---
     eco_default_pipe :: proc "c" (buffer: rawptr, capacity: c.int) -> c.int ---
     eco_make_private :: proc "c" (name: cstring, buffer: rawptr, length: c.int) -> c.int ---
 }

@@ -56,6 +56,11 @@ job_file :: proc(path, part: string) -> string {
     return fmt.aprintf("%s/%s", path, part)
 }
 
+execution_rights :: proc(link: ^Link) -> u8 {
+    // Version 1 signed execution grants include build output in the granted directory.
+    return link.rights if link.binding.length != 0 else CAP_WRITE
+}
+
 launch_worker :: proc(path, root: string, link: ^Link) -> bool {
     executable, err := os.get_executable_path(context.allocator)
     if err != nil { return false }
@@ -63,8 +68,11 @@ launch_worker :: proc(path, root: string, link: ^Link) -> bool {
     expiry := fmt.aprintf("%d", link.grant_expiry)
     defer delete(expiry)
     mode := "scope" if link.confined else "path"
-    arguments := []string{executable, "job-worker", path, mode, root, expiry}
-    args: [7]cstring
+    b := &link.binding
+    rights := fmt.tprintf("%d", execution_rights(link))
+    arguments := []string{executable, "job-worker", path, mode, root, expiry, rights, b.policy,
+                          b.clients, hex_key(b.key), binding_name(b), hex_key(b.fingerprint)}
+    args: [13]cstring
     defer for arg in args { if arg != nil { delete(arg) } }
     for arg, i in arguments { args[i] = strings.clone_to_cstring(arg) }
     return eco_start_worker(raw_data(args[:]), link.scope if link.confined else -1) == 0
@@ -145,6 +153,10 @@ open_job :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body: []b
             fail_call(stream, call, "background jobs require a command without stdin")
             return
         }
+        if _, _, sized := valid_terminal_size(body[5:9]); body[4] & RUN_TTY != 0 && !sized {
+            fail_call(stream, call, "invalid job terminal size")
+            return
+        }
         _ = os.mkdir(call.job_path, {.Read_User, .Write_User, .Execute_User})
         if !job_spec(call.job_path, body) {
             fail_call(stream, call, "cannot save job or id already has different arguments")
@@ -157,14 +169,34 @@ open_job :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body: []b
         reply(stream, .Entry, encoded)
         finish_call(stream, call, 0)
     case .Attach:
-        if len(body) != 16 || !job_exists(call.job_path, "request") {
+        // Four more bytes ask for an interactive attach of this terminal size when the job has one.
+        if (len(body) != 16 && len(body) != 20) || !job_exists(call.job_path, "request") {
             fail_call(stream, call, "job does not exist")
             return
         }
         call.size, call.stamp = get_u64(body[:8]), get_u64(body[8:])
         if call.size > JOB_OUTPUT_MAX || call.stamp > JOB_OUTPUT_MAX {
             fail_call(stream, call, "job offset out of range")
+            return
         }
+        if len(body) == 20 && job_is_terminal(call.job_path) {
+            if _, _, sized := valid_terminal_size(body[16:]); !sized {
+                fail_call(stream, call, "invalid terminal size")
+                return
+            }
+            copy(call.terminal[:], body[16:])
+            call.relay = .Waiting
+        }
+    case .Snapshot:
+        if len(body) != 0 || !job_exists(call.job_path, "request") {
+            fail_call(stream, call, "job does not exist")
+            return
+        }
+        if !job_is_terminal(call.job_path) {
+            fail_call(stream, call, "job has no terminal; start it with --tty")
+            return
+        }
+        call.relay = .Waiting
     case .Kill:
         if len(body) != 0 || !job_exists(call.job_path, "request") {
             fail_call(stream, call, "job does not exist")
@@ -268,7 +300,14 @@ worker_lock :: proc(path: string) -> c.int {
     return eco_lock_local(name)
 }
 
-job_worker :: proc(path, root, expiry_text: string, confined: bool) -> int {
+job_worker :: proc(args: []string) -> int {
+    if len(args) != 11 || (args[2] != "path" && args[2] != "scope") { return 125 }
+    path, root, expiry_text, confined := args[1], args[3], args[4], args[2] == "scope"
+    binding := Binding{policy = args[6], clients = args[7]}
+    rights, parsed := strconv.parse_u64(args[5], 10)
+    if !parsed || rights > u64(SHARE_ALL) || !decode_key(args[8], binding.key[:]) ||
+       !decode_key(args[10], binding.fingerprint[:]) || len(args[9]) > NAME_MAX { return 125 }
+    binding.length = copy(binding.name[:], args[9])
     expiry, valid := strconv.parse_u64(expiry_text, 10)
     if !valid { return 125 }
     lock := worker_lock(path)
@@ -287,7 +326,11 @@ job_worker :: proc(path, root, expiry_text: string, confined: bool) -> int {
 
     root_name := strings.clone_to_cstring(root)
     defer delete(root_name)
-    fd := c.int(3) if confined else eco_root(root_name)
+    fd := c.int(-1)
+    if confined {
+        when ODIN_OS == .Windows { fd = eco_worker_scope() }
+        else { fd = 3 }
+    } else { fd = eco_root(root_name) }
     if fd < 0 || (confined && (eco_scope_supported() != 1 || eco_fd_setup(fd, 0) < 0)) { return 125 }
     defer _ = eco_close(fd)
     request := job_file(path, "request")
@@ -318,16 +361,45 @@ job_worker :: proc(path, root, expiry_text: string, confined: bool) -> int {
     }
     if job_exists(path, "cancel") { code = 130; return int(code) }
     if expiry != 0 && u64(time.to_unix_seconds(time.now())) >= expiry { code = 124; return int(code) }
-    if explanation := start_process(fd, &call, spec[:n], confined); explanation != "" {
+    terminal: ^Job_Terminal
+    defer if terminal != nil {
+        if terminal.vt.cells != nil { _ = persist_screen(path, &terminal.vt, code) }
+        farewell_clients(terminal, code)
+        close_fd(&terminal.listener)
+        job_control_remove(path)
+        vt_destroy(&terminal.vt)
+        free(terminal)
+    }
+    if spec[4] & RUN_TTY != 0 {
+        terminal = new(Job_Terminal)
+        if terminal == nil { return 125 }
+        terminal.master, terminal.listener = -1, -1
+        rows, cols, sized := valid_terminal_size(spec[5:9])
+        if !sized || !vt_init(&terminal.vt, int(rows), int(cols)) {
+            _, _ = os.write_string(outputs[1], "eco: invalid job terminal size\n")
+            return 125
+        }
+        terminal.listener = job_control_listen(path)
+        if terminal.listener < 0 {
+            _, _ = os.write_string(outputs[1], "eco: cannot open the job control endpoint\n")
+            return 125
+        }
+    }
+    if !binding_valid(&binding) { return 125 }
+    if explanation := start_process(fd, &call, spec[:n], confined, true, u8(rights)); explanation != "" {
         _, _ = os.write_strings(outputs[1], explanation, "\n")
         return 125
+    }
+    if terminal != nil {
+        code = run_job_terminal(path, &call, terminal, outputs, children, expiry, &binding)
+        return int(code)
     }
 
     bytes: [16*1024]byte
     counts: [2]int
     for {
         if eco_stopping() != 0 || job_exists(path, "cancel") { code = 130; return int(code) }
-        if time.tick_since(call.deadline) >= 0 ||
+        if !binding_valid(&binding) || time.tick_since(call.deadline) >= 0 ||
            (expiry != 0 && u64(time.to_unix_seconds(time.now())) >= expiry) {
             code = 124
             return int(code)

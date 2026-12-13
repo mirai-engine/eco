@@ -5,7 +5,23 @@ authenticated session open for commands, terminals, native file operations, and 
 Detached jobs can be reattached after a connection drops.
 
 ECO uses a binary protocol over UDP with Noise authentication and encryption. Builds are documented
-for macOS arm64, Linux arm64, and Windows x64.
+for macOS arm64, Linux x64 and arm64, and Windows x64.
+
+## Desktop release
+
+Download the [latest release](https://github.com/mirai-engine/eco/releases/latest) and extract
+the archive into a dedicated folder. Keep the binaries together. Start `eco-tray` to pair devices,
+manage shared folders and approve requests. See the [tray guide](src/README.md#eco-tray-and-login)
+for setup and [Devices](src/README.md#devices) for the difference between viewing and controlling.
+
+- On macOS, install the Homebrew libraries with `brew install sdl3 sdl3_ttf ffmpeg`.
+- On Windows, run the included `install-media.ps1` from PowerShell for desktop streaming. It
+  downloads the matching FFmpeg build, verifies its SHA-256 and installs the four shared libraries
+  next to Eco. The CLI and tray work without this download.
+- On Linux, see the release notes for the shared libraries required by the binaries.
+
+Upgrade both computers together and restart Eco. A saved desktop grant now permits viewing only.
+Controlling the screen requires Full PC access.
 
 ## Get started
 

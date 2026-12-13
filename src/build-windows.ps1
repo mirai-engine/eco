@@ -1,6 +1,6 @@
 # Run in an x64 Native Tools Command Prompt or Developer PowerShell for Visual Studio.
 [CmdletBinding()]
-param([switch]$Test)
+param([switch]$Test, [switch]$Desktop, [switch]$Viewer, [switch]$Tray)
 
 $ErrorActionPreference = 'Stop'
 function Invoke-Checked([string] $Program, [string[]] $Arguments) {
@@ -28,6 +28,13 @@ try {
         throw 'Run this build in an x64 Visual Studio developer shell.'
     }
     $null = New-Item -ItemType Directory -Force -Path '.eco-deps', '.eco-deps/windows_amd64', 'bin'
+    if ($Viewer) {
+        Invoke-Checked cl.exe @('/nologo', '/O2', '/MD', '/std:c11', '/LD', 'src/desktop_viewer.c',
+                                '/Fo.eco-deps/windows_amd64/desktop_viewer.obj', '/Febin/eco-viewer.dll',
+                                '/link', 'SDL3.lib', 'avcodec.lib', 'avutil.lib', 'swscale.lib',
+                                '/IMPLIB:.eco-deps/windows_amd64/eco-viewer.lib')
+        return
+    }
     Get-Dependency blake3 'https://github.com/mirai-engine/odin-blake3.git' 'd937acf940a85fa26b2ec207df51b9bda04f6c20'
     Get-Dependency kcp 'https://github.com/skywind3000/kcp.git' 'b1a7a2101dcbb96017681a500d6b82bbe5a88766'
     $Objects = @()
@@ -41,7 +48,39 @@ try {
     }
     Invoke-Checked lib.exe (@('/nologo', '/out:.eco-deps/eco_platform.lib') + $Objects)
     $Compiler = if ($env:ODIN) { $env:ODIN } else { 'odin' }
+    if ($Desktop) {
+        # stb_image_write for the helper; build.sh pins the same revision.
+        Get-Dependency stb 'https://github.com/nothings/stb.git' '6b5799bae8a1fe3792691ef4b72ae26434c3e799'
+        $Image = '.eco-deps/windows_amd64/desktop_image.obj'
+        Invoke-Checked cl.exe @('/nologo', '/O2', '/MT', '/std:c11', '/D_CRT_SECURE_NO_WARNINGS',
+                                '/external:I', '.eco-deps/stb', '/external:W0', '/c', 'src/desktop_image.c',
+                                "/Fo$Image")
+        foreach ($Name in @('desktop_encoder', 'desktop_dxgi')) {
+            $Object = ".eco-deps/windows_amd64/$Name.obj"
+            Invoke-Checked cl.exe @('/nologo', '/O2', '/MT', '/std:c11', '/D_CRT_SECURE_NO_WARNINGS',
+                                    '/c', "src/$Name.c", "/Fo$Object")
+            $Objects += $Object
+        }
+        $PlatformObjects = $Objects | Where-Object { $_ -notlike '*ikcp*' }
+        Invoke-Checked lib.exe (@('/nologo', '/out:.eco-deps/eco_desktop.lib', $Image) + $PlatformObjects)
+        $DesktopLinker = '-extra-linker-flags:user32.lib gdi32.lib shcore.lib ws2_32.lib advapi32.lib ' +
+                         'bcrypt.lib iphlpapi.lib userenv.lib ole32.lib d3d11.lib dxgi.lib dxguid.lib ' +
+                         'avcodec.lib avutil.lib swscale.lib'
+        Invoke-Checked $Compiler @('build', 'src/desktop_helper', '-target:windows_amd64', '-subsystem:windows',
+                                   $DesktopLinker, '-o:speed', '-out:bin/eco-desktop.exe')
+        return
+    }
     $Linker = '-extra-linker-flags:ws2_32.lib advapi32.lib bcrypt.lib iphlpapi.lib userenv.lib ole32.lib'
+    if ($Tray) {
+        $Options = @('src/tray', '-target:windows_amd64', "-collection:deps=$((Get-Location).Path)/.eco-deps",
+                     "$Linker SDL3.lib SDL3_ttf.lib")
+        if ($Test) {
+            Invoke-Checked $Compiler (@('test') + $Options + @('-out:bin/eco-tray-tests.exe'))
+        } else {
+            Invoke-Checked $Compiler (@('build') + $Options + @('-subsystem:windows', '-o:speed', '-out:bin/eco-tray.exe'))
+        }
+        return
+    }
     $Options = @('src', '-target:windows_amd64', "-collection:deps=$((Get-Location).Path)/.eco-deps", $Linker)
     if ($Test) {
         Invoke-Checked $Compiler (@('test') + $Options + @('-out:bin/eco-windows-tests.exe'))

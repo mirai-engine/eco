@@ -54,7 +54,7 @@ whose opening does not match before it shows a code. The code hashes both epheme
 static keys and both nonces, and nothing a sender can choose after seeing the other side's nonce,
 such as the names either side shows. A machine in the middle must fix its half of each code before
 it learns the nonce that completes it, so it matches the two screens with probability 10⁻⁸ per
-attempt. A running server always accepts requests and asks its operator: on
+attempt. By default the server asks its operator. On
 Windows and macOS a dialog in the operator's session shows the client's name, address and code,
 with No as the default; on Linux the server's terminal asks `y` or `n`. A request expires after
 five minutes. On approval the server adds the client to `CLIENTS` and the client stores the
@@ -79,6 +79,336 @@ eco trust add clients CLIENT_PUBLIC laptop        # optional lifetime in seconds
 eco trust revoke clients CLIENT_PUBLIC
 eco trust list clients                            # key, label, added, expiry, state
 ```
+
+## Named shares and access
+
+One listener can expose several independent directories. Use a private `ECO_HOME` on the server,
+outside all shares. The commands below use the same account and environment as `serve`.
+Substitute the client's 64-character public key for each key variable.
+
+```sh
+eco share add alpha /srv/projects/alpha
+eco share add beta /srv/projects/beta
+eco share list
+eco access set "$OWNER_KEY" trusted
+eco access set "$GUEST_KEY" guest
+eco access grant "$GUEST_KEY" alpha rwxg 3600
+eco access grant "$GUEST_KEY" beta r
+eco access list "$GUEST_KEY"
+eco serve 192.0.2.10:8443 server.key clients /srv/private-root run
+```
+
+Pair clients or add them to `clients` with `eco trust add`. Both trust and policy must permit the
+operation. A trusted peer can select any share or use the ordinary server root with no selection.
+The latter allows unconfined execution in `run` mode. A guest without a selected share can ping
+and list grants. A paired key missing from an enabled policy has the same discovery-only access.
+A named selection confines commands even for a trusted peer. The listener mode still limits all
+operations. An issuer-required listener uses signed grants and rejects named selections.
+
+`eco shares` prints only authorized names, rights and whole seconds remaining, separated by tabs.
+Zero means no expiry. It never sends directory paths. The name travels in the encrypted handshake.
+Native file operations reject absolute paths, parent traversal, symlinks and Windows reparse points.
+A share name or host alias uses 1–64 ASCII letters, digits, dots, underscores or hyphens. A single
+dot, consecutive dots and an initial double hyphen are reserved.
+
+| Right | Effect |
+| --- | --- |
+| `r` | Read files, metadata and directory listings |
+| `w` | Replace files and enable writes by scoped commands |
+| `x` | Run commands, terminals and jobs, including reading the project as a process |
+| `t` | Forward connections from the server account, independent of the command sandbox |
+| `g` | Allow GPU interfaces for scoped execution with `x` |
+
+Forwarding extends beyond the folder. Keep server keys, policy,
+job storage and control sockets outside writable shares. Use separate, non-overlapping project
+trees. A command can print its working directory. Discovery hides paths, execution does not.
+
+```sh
+eco access list
+eco access revoke "$GUEST_KEY" beta
+eco share remove beta
+```
+
+A grant replaces the existing rights and TTL for that key and share. Omit the positive TTL in
+seconds for permanent access. Setting a peer's role clears that peer's grants. Removing a share
+clears its grants too. The server checks changes on new operations and periodically revalidates
+active sessions and jobs. Expiry and revocation terminate affected sessions. Reconnect after a
+change. Jobs are separated by client and scope.
+
+`ECO_HOME/policy.conf` starts with `eco-policy-v1` and contains tab-separated share, peer and
+grant records. `eco access list` shows absolute Unix expiry seconds. The CLI locks updates and
+atomically replaces the file. With no policy file, ordinary trust-store access applies. Creating
+the first policy enables explicit access for all peers. Set `ECO_POLICY` to a dedicated file to
+require it at startup. An invalid policy, or removal of a policy already loaded by a running
+server, fails closed.
+
+### Requesting a named share
+
+The owner adds a folder and chooses the permissions applied on approval. The tray asks the
+owner to choose one connection or permanent access. The folder itself never expires.
+**Allow once** applies to the requesting authenticated connection only. The local client
+daemon can reuse the connection between commands and exits after two idle minutes. Reconnecting
+requires approval again. Persistent jobs and separate TCP transfers require persistent or timed
+grants. Use the foreground terminal and regular UDP transfers for a session-only approval.
+The CLI default is read access for one hour. A preset can last 3600, 21600 or 86400 seconds,
+or 0 for no expiry.
+The preset is stored as optional rights and duration columns on the share record. It does not
+change existing grants. The listener's access mode still limits operations.
+
+```sh
+eco share add mirai /srv/projects/mirai
+eco share preset mirai rw 3600
+```
+
+Pair as a guest and ask for a name provided by the owner. On the requesting machine run
+
+```sh
+eco --host studio request mirai
+eco --host studio --share mirai list .
+```
+
+The request waits on the authenticated connection for up to five minutes. Canceling or
+disconnecting drops the outstanding request when the server observes the cancellation or
+stream timeout. Each device key can have one outstanding request. The owner sees the oldest
+one first. The tray and local control endpoint can approve or deny it. The server checks the
+ticket, folder, preset and guest identity at approval. A missing share cannot be approved.
+Use a separate paired key per agent if they must have independent grants. A host alias, a
+display label and a selected model do not identify separate security principals.
+
+### Scoped execution and GPU access
+
+Scoped processes receive a minimal environment. Linux uses Landlock ABI 3 or newer for file access
+and seccomp to deny new network sockets. With `g`, available DRM and NVIDIA device nodes and
+driver metadata are added to the allowlist. This requires host device permissions. On macOS,
+`sandbox-exec` receives the share path as a Seatbelt parameter. The GPU option enables IOKit
+and selected Metal services. These interfaces expose more of the host driver stack.
+
+Windows creates a fresh [AppContainer](https://learn.microsoft.com/windows/win32/secauthz/appcontainer-isolation)
+for each scoped command. It grants that SID an inheritable share ACL and requests no network or
+owner-profile capabilities. The server needs permission to update the directory ACL. Normal
+cleanup removes the grant and profile. Without `g`, the process also requests the
+[Win32k system call restriction](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute).
+This can exclude GUI programs. It is not a hardware GPU isolation guarantee. With `g`, Windows
+can use normal AppContainer graphics access. Scoped job trees cannot request breakaway.
+A sandbox setup failure rejects execution. None of these options reserves GPU time or memory.
+
+## Host aliases and selection
+
+`eco pair ADDRESS NAME` also saves NAME as a host alias on success. Add or update aliases
+directly with a numeric endpoint, an optional private key path and an optional default share.
+
+```sh
+eco host add lab 192.0.2.10:8443 "$HOME/client.key"
+eco host add build 192.0.2.10:8443 "$HOME/client.key" alpha
+eco host list
+eco --host lab shares
+eval "$(eco use lab/alpha)"
+eco status
+eco --share beta list .
+eco --host build whoami
+eval "$(eco use --clear)"
+eco use --default lab/alpha
+eco use --default --clear
+eco host remove build
+```
+
+`ECO_HOME/hosts.conf` stores one tab-separated row per alias with name, address, absolute key
+path and share. Empty trailing fields are significant. A blank key uses `ECO_KEY`. The paired
+server pin still comes from the address in `servers` or an explicit `ECO_PEER`.
+`eco use` prints quoted POSIX shell exports. Its `--clear` form unsets those five variables in
+the current shell when evaluated. The `--default` forms write or remove `ECO_HOME/current`
+without modifying the calling shell. Use them on systems without a POSIX shell.
+
+An explicit `--host` selects that alias and its own default share. `--share` overrides the share
+for one invocation. Otherwise the shell selection wins over the saved default. A direct
+`ECO_ADDR` or `ECO_SOCKET` also bypasses the saved default. Named and scoped clients derive
+separate local endpoints for different targets, identities, pins and grants. `eco status` and
+`eco whoami` show this local selection, socket and public keys without connecting.
+
+## Eco tray and login
+
+Build the CLI and tray together and keep them in the same directory. Linux and macOS use the
+SDL 3.4+ and SDL3_ttf development packages (`sdl3` and `sdl3-ttf` in pkg-config). Linux additionally
+needs GIO and libdbusmenu-glib (`gio-2.0`, `dbusmenu-glib-0.4`). The tray uses a system font.
+Set `ECO_TRAY_FONT` to a readable font file to override it.
+
+SDL 3.4 loads the embedded PNG artwork on all platforms. To export it after editing the SVG,
+run these commands from `src/tray` with librsvg installed.
+
+```sh
+rsvg-convert -z 2 eco.svg -o eco.png
+rsvg-convert --export-id=stag -w 26 --page-width 32 --page-height 32 \
+    --top 4 --left 3 eco.svg -o stag.png
+```
+
+```sh
+./src/build.sh
+./src/build.sh tray
+bin/eco-tray                  # open Eco Control
+bin/eco autostart enable      # launch the tray hidden at the next graphical login
+bin/eco autostart status      # enabled or disabled
+bin/eco autostart disable
+```
+
+Build `./src/build.sh desktop` to host desktop access and `./src/build.sh viewer` to display a
+remote desktop. Each is optional. On Windows, use the x64 developer shell and run
+`./src/build-windows.ps1` then `./src/build-windows.ps1 -Tray` with SDL3.lib and SDL3_ttf.lib
+on the library path. Put their DLLs and runtime dependencies beside the executables.
+For LLVM-MinGW, put both import libraries in `$SDL3_ROOT/lib` and run
+`./src/build-windows-cross.sh "$LLVM_MINGW_BIN" tray`.
+
+**Start on login** manages only the current user's registration. It uses
+`$XDG_CONFIG_HOME/autostart/eco-tray.desktop` (default `~/.config/autostart` on Linux),
+`~/Library/LaunchAgents/com.eco.tray.plist` on macOS and the `EcoTray` value under
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows. Status checks the saved
+command for this installation. Re-enable after moving the binaries. The login session supplies
+the environment, so set any custom `ECO_HOME` there as well.
+
+On Plasma 6, the tray exports `org.kde.StatusNotifierItem` on the session bus and registers
+with `org.kde.StatusNotifierWatcher` whenever it appears. Primary activation toggles the
+window. The desktop reads the context menu from `/Menu`. Windows and macOS use SDL's native
+tray menus with Show/Hide as the first action. Gray means stopped, green means running and
+amber means a device is waiting for approval. Esc leaves the current field or detail view,
+then hides the window. Closing the window also hides it. Use Ctrl+Q or the tray menu to quit.
+Launching the tray again for the same Eco home brings it back. Quit stops the managed
+server and helper. It leaves an external server, independent viewers, terminals and
+persistent remote jobs running.
+
+### Server and permissions
+
+The first launch writes `ECO_HOME/tray.conf` with one `key=value` per line. Changes are
+atomically replaced. Restart the tray after editing this file directly.
+
+| Setting | Default and behavior |
+| --- | --- |
+| `listen_addr` | `0.0.0.0:8443` on all IPv4 interfaces. Use `127.0.0.1:8443` for local tests. |
+| `root_path` | Absolute home directory. Choose a narrower root before enabling access. |
+| `access_mode` | `read`. Other modes are `write`, `tunnel` and `run`. |
+| `auto_start_server` | `false`. Start the server when the tray starts. |
+| `agent_command` | One executable name only. GPT uses `codex`, Gemini uses `gemini`, Claude uses `claude` (default). |
+| `terminal_command` | An installed Linux terminal such as `konsole -e`, `Terminal.app` on macOS or `wt.exe` on Windows. Quote an executable path containing spaces with double quotes. Extra flags are space-separated. |
+
+**Remote agent access** starts or restarts the managed server in `run` mode. Turning it off
+returns to `read`. Changing access mode restarts the managed server. In Run mode the tray starts
+the desktop helper automatically. On Linux the helper opens its capture backend on first use.
+Trusted devices with `run` can execute commands as your account. Keep credentials, policy,
+and jobs outside the directories you share. The tray uses a private `ECO_HOME` (0700 on Unix),
+`server.key`, `clients`, `policy.conf` and `control` there. It creates a missing default server
+identity and empty policy on first start. An explicit `ECO_POLICY` must exist. Set
+`ECO_CONTROL_SOCKET` to override the endpoint. On Windows, the default pipe is the per-user
+Eco pipe with `-control` appended. An external server can be monitored using that endpoint.
+One server owns `ECO_HOME/server.lock` for its lifetime, across all listen addresses.
+Use a separate temporary `ECO_HOME` for isolated test servers.
+To manage its peers and jobs use the same trust store, policy and jobs directory.
+
+Compare the eight digits on both screens before approving. Each decision includes the displayed
+code and handshake ticket. Trusted devices have the listener's permissions. Guests need explicit
+grants. In **Folders**, choose **Add folder**, enter a name and browse for a folder.
+Open a folder row to set permissions for future approvals. Choose **Read only**,
+**Read & write** or **Custom** for individual permissions. To run a program with GPU access,
+enable **Run** and **GPU** under **Custom** and use the server's Run mode.
+When the amber indicator signals a request, check the device key, name, path and permissions.
+Choose **Allow once**, **Always allow** or **Deny**. In **Devices** open the peer's local
+permissions to end session access, revoke viewing, or edit a folder grant. Full PC
+approval gives the peer trusted access, including commands as your account and desktop control.
+Changing roles clears old folder grants.
+Revoke a grant or the peer itself to withdraw access. The local job list spans active workers
+in all peer and share namespaces under `ECO_JOBS` (default `ECO_HOME/jobs`). Select a row to
+inspect its owner and directory. **Stop job** requests cancellation using the same marker as
+`eco kill`.
+
+### Devices
+
+With both managed servers running, choose **Pair computer** and enter an alias and numeric
+IP:port. Compare the code and choose **Pair both ways**. Each PC uses its server identity in
+both directions and saves the other as a guest. The return address uses the observed IP and
+advertised listening port. Both addresses must be reachable. A two-way row matches paired
+public keys. Its **Access to this computer** section controls what the other PC can do here.
+Older one-way pairings stay separate. Pair both ways to add the missing direction.
+With the local server stopped, pairing only connects out using `ECO_KEY` or a local client key.
+
+**Request access** asks for a folder or the full computer. Folder permissions never grant
+screen access. Both desktop actions ask the owner for approval when needed.
+
+- **View only** permits monitor information, screenshots and live video. The viewer ignores
+  keyboard and mouse input, even when the device already has Full PC access.
+- **Control desktop** requires **Full PC**, including file access, commands as the server user,
+  keyboard, mouse and clipboard. The operating system can require additional consent.
+
+**Allow once** lasts for the authenticated connection. Ending a desktop stream closes a
+one-time desktop or Full PC connection, including other calls on that connection.
+**Always allow** stores the decision for this device key. Old desktop grants now permit
+viewing only and are written as `view` on the next policy update.
+
+For the CLI, request the intended permission first. The `--pc` selector uses the device link
+without changing the saved folder or granting additional permissions.
+
+```sh
+eco --host studio request --view && eco --host studio --pc desktop view
+eco --host studio request --pc && eco --host studio --pc desktop control
+eco access view "$GUEST_KEY" revoke
+```
+
+Open a computer row to see its connection options. **Set default** uses
+`eco use --default`. **Request access** lists authorized names, rights and remaining seconds. Type a
+known folder name and select **Request access**. Once approved, **Use folder** saves that scope
+for the alias (`eco host scope NAME SHARE`). **Clear selection** removes the saved scope
+(`eco host scope NAME`). This affects future calls using that alias. For per-shell selection
+use `eco use NAME/SHARE`. Desktop requests HEVC at 60 FPS. Remote shell opens an interactive shell.
+The agent terminal uses a foreground TTY for one connection and a persistent job otherwise.
+**Open agent terminal** opens the terminal with
+`attach ID`. The tray receives the job ID and never records the conversation. Eco's PTY
+history stays on the remote machine. Your terminal can retain scrollback or logs independently.
+Use Ctrl+] to detach and `eco --host NAME attach ID` to resume.
+
+Run `./src/build.sh test` for the Odin tests. On Linux, `python3 -B src/tray_test.py` needs
+Xvfb, XTest, dbus-daemon, Python GObject bindings and the built CLI, tray and helper. It uses
+a private session bus and temporary home, exercises the SDL window with real input and checks
+process ownership on Quit.
+
+## Owner control endpoint
+
+Set `ECO_CONTROL_SOCKET` for both `serve` and the local operator CLI. Use an absolute socket
+path in an owner-only directory on Unix or a private `\\.\pipe\eco-control` on Windows.
+The endpoint is optional and local. Enabling it replaces terminal and dialog approval.
+
+```sh
+export ECO_CONTROL_SOCKET="$HOME/.eco/control"
+eco control status
+eco control sessions
+eco control pending
+eco control approve 0346-9283 guest
+eco control deny 8123-4567
+eco control allow-share TICKET once
+eco control end-once CLIENT_PUB
+eco control allow-share TICKET always
+eco control reject-share TICKET
+eco control reload
+```
+
+Compare the eight digits on both machines before approval. The server accepts the displayed
+code with or without the hyphen, only for the current unexpired pending request. Choose `guest`
+for explicit grants or `trusted` for full access under the server mode. A denial, timeout or
+completed decision invalidates that request. Reload validates policy and schedules immediate
+session revalidation.
+
+For local UI clients, send one frame per connection. A two-byte little-endian length counts the
+opcode byte 23 followed by the command and tab-separated arguments, without a newline. The reply
+has a two-byte length and UTF-8 text without an opcode. Mutations return `ok` or an `error` row.
+Status includes the running mode and a row per active session with key, share, rights, expiry
+and remote endpoint. A pending row contains `pending`, code, peer key, label, address and a
+handshake ticket. UI clients should send `approve CODE@TICKET guest` or `deny CODE@TICKET` using
+the ticket captured when displaying the request. This protects delayed actions even if another
+request draws the same eight digits. The filtered queries return `none` when empty. An incomplete
+request times out after two seconds.
+
+A share request row contains `request`, ticket, peer key, device label, share name, rights,
+preset duration in seconds and local directory. Use the displayed ticket with
+`allow-share TICKET [once|always]` or `reject-share TICKET`. Omitting the duration uses the
+folder's CLI preset. View only and Full PC requests require an explicit choice.
+These decisions are separate from device pairing.
+
+## Client daemon and local queries
 
 The client starts its daemon on demand and exits it after two minutes without local calls.
 Alternatively, run `eco client SOCKET UDP KEY PEER` in the foreground. Use a separate
@@ -115,6 +445,10 @@ eco jobs
 eco attach "$job"
 eco attach "$job" 128 0  # resume at these stdout and stderr byte offsets
 eco kill "$job"
+
+shell=$(eco start --tty --rows 40 --cols 120 -- /bin/bash)
+eco attach "$shell"      # interactive from a terminal; Ctrl-] detaches
+eco snapshot "$shell"    # the current screen as plain text
 ```
 
 `run`, `tty` and `start` accept command arguments and a working directory totaling up to
@@ -155,6 +489,44 @@ does not rerun it. When `serve ... run` starts without `ECO_JOBS` set, Eco uses 
 Jobs retain at most 64 MiB per output stream and remain on disk until the operator removes them.
 A machine reboot can terminate the workers themselves.
 
+### Terminal jobs
+
+`start --tty` runs the job's program on a pseudo-terminal that its worker keeps: a PTY on macOS
+and Linux, ConPTY on Windows. `--rows` and `--cols` set its size, at most 500 by 1000; each
+defaults to the local terminal or to 24 by 80. The default timeout of a terminal job is 24 hours
+instead of one hour. The worker spools the raw terminal output to the job's stdout, feeds it to a
+screen model and serves a control endpoint in the job directory: a Unix socket on macOS and Linux
+and a private named pipe on Windows. The server relays attaches and snapshots to that endpoint, so
+they work across restarts of the server and of the client daemon.
+
+`attach ID` without offsets is interactive when its stdin and stdout are terminals and the job has
+a terminal. The local terminal enters raw mode, the job's terminal takes the local size and the
+attach repaints the current screen as plain text, without colors, before it streams live output.
+Keystrokes and resizes are forwarded. `Ctrl-]` or the end of local input detaches, and so does a
+lost connection; none of them stop the job. When the program exits, the attach exits with its
+status. Several attaches may share a job; the last resize wins. An attach that cannot keep up skips
+ahead to a repaint of the screen instead of slowing the program down. With offsets, or without a
+local terminal, `attach` replays the raw output as it does for other jobs.
+
+`snapshot ID` prints one line of metadata and then every row of the screen as plain UTF-8 with
+trailing blanks removed and no escape sequences:
+
+```text
+rows=24 cols=80 cursor=5,0 cursor_visible=yes screen=main state=running
+```
+
+`cursor` is the zero-based row and column, which match the line index below the header. `screen`
+is `alternate` while a full-screen program uses the alternate buffer, and `state` is `running` or
+`exited code=N`. After the job ends, the worker publishes its final screen with its status.
+
+The screen model handles C0 controls, cursor movement and positioning, erasing, insertion and
+deletion of characters and lines, scrolling and scroll regions, origin mode, autowrap, saved
+cursors, cursor visibility, the alternate screen (`?47`, `?1047`, `?1049`), resize, and double-width
+and combining characters. It discards SGR attributes, OSC, DCS and other strings and modes it does
+not model. Malformed UTF-8 becomes U+FFFD, and parameters, sequences and the screen size are
+bounded. Queries such as cursor position reports go unanswered unless an attached terminal answers
+them.
+
 ## Adapters for agents and tools
 
 First-party tools use the ECO CLI or binary IPC for native operations. To try a third-party ACP
@@ -165,8 +537,71 @@ at the local endpoint.
 
 ## Desktop control
 
-The desktop host needs macOS 14 or later. Run the helper and the ECO server as the same logged-in
-user. After building ECO, build and start the helper from that user's graphical session.
+`eco desktop` lets an agent see and drive a desktop: list monitors, capture one, move and click
+the mouse, type, press keys and use the clipboard. A helper, `eco-desktop`, runs in the user's
+graphical session as the same user as `eco serve` and owns the private endpoint that the server
+connects to. Desktop calls require `run` mode and an unscoped link. View only permits monitor
+information, captures and streaming. Full PC is required for input and clipboard reads and writes.
+When a signed grant is required, only an unscoped grant with all four rights (`rwxt`) for a
+trusted device permits desktop access.
+
+| Host | Helper | Notes |
+| --- | --- | --- |
+| Linux X11 | XShm/XTest/RandR/XFixes | Also Xvfb |
+| Linux Wayland | RemoteDesktop + ScreenCast, PipeWire, libei | One monitor approved in the portal |
+| Windows 10/11 | Odin, per-monitor DPI, `SendInput`, DXGI/GDI | Runs in the interactive session |
+| macOS 14+ | Swift, ScreenCaptureKit, VideoToolbox, CGEvent | Needs Screen Recording and Accessibility |
+
+### Start the helper
+
+On Linux, install the X11 development packages listed below plus pkg-config, FFmpeg
+(libavcodec, libavutil and libswscale), libportal with ConnectToEIS, PipeWire 0.3, libei
+1.1+ and xkbcommon. For X11 or Xvfb, run
+
+```sh
+./src/build.sh desktop                      # needs libX11, libXext, libXtst, libXrandr, libXfixes
+mkdir -p -m 700 "$HOME/.eco-desktop"
+DISPLAY=:0 bin/eco-desktop --backend x11 "$HOME/.eco-desktop/helper.sock"
+# Headless: Xvfb :99 -screen 0 1920x1080x24 & DISPLAY=:99 bin/eco-desktop --backend x11 "$HOME/.eco-desktop/helper.sock"
+```
+
+For KWin 6, start PipeWire and WirePlumber in the user session and install
+`xdg-desktop-portal`, `xdg-desktop-portal-kde` and `wl-clipboard`. Run the helper from a
+terminal in that session so it inherits the session bus, runtime directory and Wayland display.
+
+```sh
+bin/eco-desktop --backend portal "$HOME/.eco-desktop/helper.sock"
+```
+
+Select one monitor and grant screen, pointer and keyboard access. The helper opens its private
+socket after approval. It uses the portal's PipeWire remote and mapped RGB/BGR buffers. The shared
+monitor is ID 1 (also primary, ID 0), with coordinates relative to the shared output. Its cursor
+is embedded by the compositor even for `--no-cursor`. The pointer location may be unknown.
+Input uses libei, or RemoteDesktop notifications on portals without ConnectToEIS. Keys on libei
+must exist in the supplied keyboard map. Text clipboard operations use `wl-copy` and `wl-paste`.
+Restart the helper to select another display or after ending screen sharing.
+
+With no backend flag, `WAYLAND_DISPLAY` selects the portal, otherwise the helper uses X11.
+Explicit `--backend x11` under Wayland reaches Xwayland clients only. An X11 autostart or user
+unit needs `DISPLAY` and possibly `XAUTHORITY`. The helper owns text set on X11 until it exits
+or another application replaces the clipboard.
+
+Windows desktop builds need an x64 FFmpeg SDK. Put the SDK include and import library directories
+on `INCLUDE` and `LIB` for MSVC, or set `FFMPEG_ROOT` to the Windows SDK prefix for LLVM-MinGW.
+Keep the matching FFmpeg DLLs next to the executable or on `PATH`.
+
+Windows, built with `.\src\build-windows.ps1 -Desktop` or `./src/build-windows-cross.sh
+LLVM_MINGW_BIN desktop`, runs without a console window. Register it to start at logon as the
+user that runs `eco serve`, because the pipe admits only its owner:
+
+```powershell
+schtasks /Create /TN eco-desktop /SC ONLOGON /RL LIMITED /TR "C:\eco\bin\eco-desktop.exe \\.\pipe\eco-desktop"
+```
+
+The helper cannot drive windows of elevated processes (UIPI), and the lock screen and secure
+desktop cannot be captured.
+
+macOS:
 
 ```sh
 ./src/build.sh desktop
@@ -175,43 +610,140 @@ bin/eco-desktop --request-permissions
 bin/eco-desktop "$HOME/.eco-desktop/helper.sock"
 ```
 
-macOS controls Screen Recording and Accessibility. Enable both for the helper or its launching app
-as indicated by macOS, then relaunch the helper if prompted. Start the ECO server in its own shell.
+Enable Screen Recording and Accessibility for the helper or its launching app as macOS asks, then
+relaunch the helper if prompted. Then start the server with the helper endpoint:
 
 ```sh
 ECO_DESKTOP_SOCKET="$HOME/.eco-desktop/helper.sock" \
   bin/eco serve SERVER_IP:8443 server.key clients /path/to/repo run
+# Windows: set ECO_DESKTOP_SOCKET=\\.\pipe\eco-desktop
 ```
 
-After [pairing](#build-and-pair), use the normal client CLI on the controlling machine.
+### Commands
+
+After [pairing](#build-and-pair), use the client CLI on the controlling machine:
 
 ```sh
-bin/eco desktop capture > screen.jpg
-bin/eco desktop click 150 80
-bin/eco desktop type 'Hello'
+bin/eco desktop info --max-dim 1280                  # JSON: monitors, pointer, layout serial
+bin/eco desktop capture --monitor 2 --format png --meta > screen.png 2> meta.json
+bin/eco desktop click 640 360 --double
+bin/eco desktop click 10 20 right --mods Ctrl+Shift
+bin/eco desktop drag 100 100 400 300
+bin/eco desktop scroll 0 3                           # +DY scrolls down, in wheel notches
+bin/eco desktop type 'Hello, wörld'
+bin/eco desktop key Ctrl+Shift+t Return
+bin/eco desktop clipboard set < notes.txt
+bin/eco desktop clipboard get
 bin/eco desktop stream 4 | ffplay -f mjpeg -i -
 ```
 
-`move X Y` and `click X Y [left|right]` use pixels in the returned image, with origin at the
-top left. The helper captures the main display and scales the longest side to at most 960 pixels.
-`key CODE` presses and releases a macOS virtual key. `scroll DX DY` takes signed pixel deltas.
-Clicks and keys send paired down/up events. Use Mirai's API for scene operations and viewport
-capture.
+| Command | Arguments |
+| --- | --- |
+| `info` | `[--max-dim N]` |
+| `capture` | `[--monitor ID] [--max-dim N] [--format jpeg\|png] [--quality Q] [--no-cursor] [--meta]` |
+| `stream [FPS]` | `[--monitor ID] [--max-dim N] [--quality Q] [--no-cursor]`; JPEG, 1..10 FPS, default 4 |
+| `view`, `control`, `stream --fps N` | `[--codec h264\|hevc\|mjpeg] [--bitrate KBPS] [--monitor ID] [--max-dim N] [--no-cursor]` |
+| `move X Y` | pointer flags |
+| `click X Y [left\|right\|middle]` | `[--count 1\|2\|3]`, `--double`, `--triple`, `[--mods MODS]`, pointer flags |
+| `mouse-down`, `mouse-up` | `[X Y] [BUTTON]`, pointer flags; without a point they act where the pointer is |
+| `drag X1 Y1 X2 Y2 [BUTTON]` | `[--mods MODS]`, pointer flags |
+| `scroll [X Y] DX DY` | notches, \|DX\|, \|DY\| <= 100; `[--mods MODS]`, pointer flags |
+| `type TEXT` | up to 4096 bytes of UTF-8; newline is Return and tab is Tab |
+| `key SPEC...` | up to 16 specs pressed in order |
+| `clipboard get`, `clipboard set [TEXT]` | text only; `set` reads stdin without TEXT, up to 128 KiB |
 
-The daemon talks to the helper over an owner-only Unix socket using a 32-bit little-endian length
-followed by a binary request or response. Desktop calls require unconfined execution in the existing
-`run` mode. Snapshots and input travel on reliable ECO streams. The stream command yields
-concatenated JPEGs, defaults to 4 FPS, and accepts a capture rate from 1 to 10 FPS. One video stream
-may run per host and Ctrl-C cancels it. Video is paced at up to four datagrams per 10 ms after
-reliable traffic has been serviced.
+Pointer flags are `--monitor ID` (default 0, the primary monitor), `--max-dim N` (default 1280; 0
+is native pixels) and `--layout SERIAL`. Flags may follow positional arguments, `--` ends flags,
+and a token such as `-3` is always a number. Errors exit with 125.
 
-A video datagram is an authenticated ECO3 record in the existing Noise session. Its plaintext
-starts with the stream ID (`u32`), frame ID (`u32`), zero-based chunk index (`u16`) and chunk count
-(`u16`), all little-endian. Each chunk holds up to 1,148 bytes of a JPEG, for at most 1,200 bytes of
-UDP payload including ECO and Noise overhead. The JPEG is capped at 256 KiB. The receiver accepts
-out-of-order chunks within a frame, discards incomplete frames when a newer frame starts, and
-rejects fragments for frames older than one second from their first chunk. JPEGs are independent, so
-the next complete image can be displayed immediately after loss.
+**Coordinates.** X and Y are pixels of the image that `capture` returns for the same `--monitor`
+and `--max-dim`, origin top left; no state is kept between calls. Images never upscale: the longest
+side is scaled to `--max-dim`, so mapping an image pixel to the monitor and back is exact. Monitor
+IDs number the monitors from left to right (then top to bottom) by their position. `info` and
+`capture --meta` report a layout serial; pass it as `--layout` and input fails with `desktop layout
+changed; capture again` once monitors were added, removed or moved. `info` reports, per monitor,
+its physical `pixels`, its `bounds` in the OS input space (X11 and Windows: pixels; macOS: points),
+`scale` and the `image` size at `--max-dim`, and the pointer in image coordinates.
+
+**Keys.** A SPEC is `MOD+MOD+KEY`, case-insensitive. Modifiers are `Shift`, `Ctrl`/`Control`,
+`Alt`/`Option`/`Opt` and `Meta`/`Super`/`Win`/`Cmd`/`Command` (Command on macOS, the Windows key,
+Super on Linux). KEY is a named key — `Return` (`Enter`), `Escape`, `Tab`, `Space`, `Backspace`,
+`Delete`, `Insert`, `Home`, `End`, `Page_Up`, `Page_Down`, the arrows `Left`/`Right`/`Up`/`Down`,
+`F1`..`F24` (`F21`..`F24` are missing on macOS), `Caps_Lock`, `Num_Lock`, `Scroll_Lock`, `Print`,
+`Pause`, `Menu`, `KP_0`..`KP_9`, `KP_Decimal`, `KP_Add`, `KP_Subtract`, `KP_Multiply`, `KP_Divide`,
+`KP_Enter`, `KP_Equal`, xdotool aliases such as `Prior` and `Next`, or a lone modifier — or one
+character, looked up on the host's current keyboard layout, so `Ctrl+v` pastes on AZERTY too.
+`X++` and `plus` are the plus key; `minus`, `comma`, `period`, `slash`, `backslash`, `semicolon`,
+`apostrophe`, `grave`, `bracketleft` and `bracketright` name punctuation. Letters fold to lowercase
+and never add Shift: use `Shift+a`, or `type` for text. A symbol that the layout reaches only with
+Shift or AltGr gets those modifiers (Windows, macOS), or a spare keycode (X11).
+
+### Interactive video
+
+Build the regular CLI and the optional viewer library on the viewing computer. The viewer
+needs SDL3 and FFmpeg development files. On macOS and Linux both must be visible to pkg-config.
+On Windows add SDL3 to the SDK paths described above, run `src\build-windows.ps1 -Viewer`
+and put SDL3.dll beside the FFmpeg DLLs. Keep `eco-viewer.so`, `.dylib` or `.dll` beside `eco`.
+Use matching versions of the CLI, client daemon, server and helper.
+
+```sh
+./src/build.sh
+./src/build.sh viewer
+bin/eco desktop view
+bin/eco desktop control --codec hevc --fps 60 --bitrate 18000 --max-dim 1920 --monitor 1
+bin/eco desktop stream --codec h264 --fps 60 --bitrate 8000 > desktop.h264
+bin/eco desktop stream --codec hevc --fps 60 | ffplay -fflags nobuffer -flags low_delay -f hevc -
+bin/eco desktop stream --codec mjpeg --fps 20 --quality 75 | ffplay -f mjpeg -
+```
+
+The `view` window opens without an input channel. The `control` window starts with input grabbed.
+In that window **F12** releases or grabs keyboard and mouse. Losing focus
+releases input. **F8** sends the local text clipboard to the remote clipboard (128 KiB maximum).
+Then use the remote paste shortcut. Close the window to disconnect. One stream can run per host.
+Input events use a dedicated reliable KCP stream and one helper connection. Keys and mouse buttons
+held by that connection are released when it closes.
+
+`view`, `control` and `stream` with a video option (`--fps`, `--codec` or `--bitrate`) default to H.264,
+60 FPS, 12000 kbps and a longest side of 1280 pixels. FPS is a target from 1 through 60.
+H.264 and HEVC take 100 to 200000 kbps and round image dimensions down to even numbers.
+`--max-dim 0` requests native resolution. Choose a lower bitrate or resolution on slower links.
+`stream` without video options retains concatenated JPEGs at 4 FPS, or 1 through 10 with positional
+FPS. Use `--codec mjpeg` to fall back to JPEG explicitly. Only JPEG takes `--quality`.
+
+Linux tries NVENC, VAAPI render nodes, then libx264 or libx265 in zero-latency mode. Windows
+uses Desktop Duplication with BitBlt fallback and tries NVENC, Media Foundation hardware and
+software encoders in that order. To force one encoder for diagnostics, set `ECO_VIDEO_ENCODER`
+on the helper to its FFmpeg name, for example `libx264` or `hevc_nvenc`. macOS uses continuous
+ScreenCaptureKit and hardware VideoToolbox. Video uses zero B frames and a two-second keyframe
+interval. The viewer tries CUDA or VAAPI on Linux, D3D11VA or CUDA on Windows and VideoToolbox
+on macOS. Set `ECO_VIDEO_DECODER=software` on the viewer to force CPU decoding.
+
+### Protocol
+
+The server validates every request before it reaches the helper, and the helper validates again.
+Between them each message is a 32-bit little-endian length and a body; requests start with the
+protocol version (2) and an action, replies with a status byte. A helper and an eco of different
+versions fail with `desktop request version mismatch; update eco and eco-desktop`. A capture
+reply holds 28 bytes of metadata (layout, monitor, format, sizes, bounds) and the image, at most
+16 MiB; captures, `info` and `clipboard get` travel as bulk ECO streams, and long `type` and
+`clipboard set` bodies use the command-argument path. `src/desktop_ipc.h` lists the limits, and
+`src/desktop_wire` holds the codecs, the coordinate math and the command line.
+
+Video travels outside KCP as authenticated ECO3 `Desktop_Frame` datagrams. The 18-byte
+little-endian header carries stream and frame IDs (u32 each), chunk index and count (u16 each),
+codec (1 MJPEG, 2 H.264, 3 HEVC), flags (bit 0 marks a keyframe) and monotonic capture time
+in milliseconds (u32). Each chunk carries up to 1142 bytes, keeping the UDP payload at or below
+1200 bytes including ECO and Noise overhead. An access unit can be up to 4 MiB. Legacy JPEG
+requests keep their 256 KiB limit. The bridge accepts out-of-order chunks in one frame, ignores
+duplicates and discards incomplete frames when a newer one starts. On loss it suppresses dependent
+frames and requests an IDR over authenticated UDP on the owning link. The first frame is forced
+to be a keyframe. H.264 and HEVC stdout is raw Annex B with repeated parameter sets at keyframes.
+
+`Desktop_Control` opens with version 2 and action 14. Each subsequent `Input` message carries one
+validated pointer, wheel, key-down, key-up, release or clipboard action. Large clipboard messages
+can prefix the final `Input` with `Arguments` fragments. The server serializes helper requests
+without waiting for a remote round trip per event. The server checks Full PC access before
+opening the control channel or accepting input, including fragmented clipboard writes.
 
 ## Capability grants
 
@@ -230,6 +762,11 @@ A grant binds the server and client identities, expiry, operations and directory
 `r` for file reads and metadata, `w` for writes, `x` for processes and jobs, and `t` for forwarding.
 The server mode and grant both apply. Forwarding grants use the full-root scope `.`, and targets
 are reachable wherever the daemon account can connect.
+
+For file-only collaboration, use a `write` listener with a required issuer and an `rw` grant for
+the project subdirectory. This permits native file operations there without granting commands,
+jobs or forwarding. Both transports check the grant after syncing the temporary upload and before
+replacing its destination. An expired upload leaves the destination untouched.
 
 On Linux with Landlock ABI 3 or newer, an `x` grant can target a subdirectory. Run, PTY and
 detached jobs inherit that directory boundary. They can read system tool directories, write
@@ -262,11 +799,11 @@ The current implementation uses bounded copies in the framing and retransmission
 The Windows backend targets x64 Windows 10 version 1809 or newer, including Windows 11.
 Named Pipes use IOCP for asynchronous reads, writes and accepts. Winsock notifications wake
 the same completion loop. Windows uses ConPTY for terminal sessions and Job Objects to
-cancel process trees. A process created with `CREATE_BREAKAWAY_FROM_JOB`, such as a detached
+cancel process trees. An unconfined process created with `CREATE_BREAKAWAY_FROM_JOB`, such as a detached
 server or editor that a command starts, leaves the tree and outlives the command; the client
 daemon and job workers break away from a job that Eco itself runs in when that job allows it.
 Project-relative native file operations reject NTFS reparse points.
-Windows rejects execution grants scoped to a subdirectory. Landlock confinement is Linux-only.
+For scoped execution see [Scoped execution and GPU access](#scoped-execution-and-gpu-access).
 
 ### Build and run on Windows
 
@@ -284,8 +821,9 @@ Cross-compile on macOS or Linux with a matching LLVM-MinGW UCRT toolchain.
 ./src/build-windows-cross.sh /absolute/path/to/llvm-mingw/bin
 ```
 
-Both builds produce `bin/eco.exe`. The cross build refuses an Odin whose Windows entry point is
-`main`, which receives arguments in the ANSI code page and mangles non-ASCII paths.
+Both builds produce `bin/eco.exe`; `-Desktop` and the cross build's `desktop` argument produce
+the desktop helper `bin/eco-desktop.exe` instead. The cross build refuses an Odin whose Windows
+entry point is `main`, which receives arguments in the ANSI code page and mangles non-ASCII paths.
 
 ECO on Windows requires [Git for Windows](https://git-scm.com/download/win). `serve ... run`
 refuses to start without it, and `--sh` scripts run with its Git Bash (`Git\bin\bash.exe`, found
@@ -321,15 +859,30 @@ detached job, and pairing through the approval dialog with denial, approval and 
 ./src/build.sh
 ./src/build.sh test
 python3 -B src/smoke.py
+python3 -B src/shares_test.py
 python3 -B src/extended_test.py
+python3 -B src/pty_job_test.py
 python3 -B src/desktop_test.py
+python3 -B src/desktop_x11_test.py   # needs Xvfb and ./src/build.sh desktop
+./src/build.sh viewer
+python3 -B src/desktop_stream_test.py  # Xvfb, FFmpeg and ffprobe
+ECO_VIDEO_ENCODER=libx264 ECO_VIDEO_DECODER=software python3 -B src/desktop_stream_test.py
 python3 -B src/bench.py --bulk-mib 8
 python3 -B src/compare.py
 ```
 
+The shares test covers pairing, control framing, concurrent selections, expiry and Linux DRM access.
 The loopback tests cover binary files, verified atomic replacement, concurrent streams, terminal
 resize, stdin, both types of forwarding, signed scopes, replay and corruption handling, source-port
 migration, scoped builds on Linux, encrypted bulk transfers and job recovery after restarting
-both daemons. The comparison interleaves ECO and a local OpenSSH instance with
+both daemons. `src/pty_job_test.py` covers terminal jobs: interactive input, resize, detaching,
+reattaching after restarting both daemons, and plain-text snapshots of running and finished jobs.
+`src/desktop_test.py` drives every desktop command through eco to a fake helper and checks the
+exact helper requests, metadata, hostile helper replies and video under loss;
+`src/desktop_x11_test.py` runs the real Linux helper under Xvfb with two RandR monitors and checks
+capture pixels, pointer mapping, clicks, drags, scrolling, keys, typing, clipboard and the layout
+serial against an X11 probe window. The streaming test drops a video datagram, checks authenticated
+IDR feedback, parses NAL types, counts decoded frames and verifies persistent input and clipboard.
+With the viewer built it checks pixels and input on a second Xvfb server. The comparison interleaves ECO and a local OpenSSH instance with
 temporary credentials. It reports CLI launch separately from warm requests and validates each
 download independently.

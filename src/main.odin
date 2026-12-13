@@ -12,12 +12,26 @@ import "core:strconv"
 import "core:strings"
 import "core:time"
 import "deps:blake3"
+import dw "desktop_wire"
 
-USAGE :: `usage: eco COMMAND
+USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
+  autostart enable|disable|status    manage eco-tray at login
+  host add NAME ADDR [KEY [SHARE]] | host remove NAME | host list
+  host scope NAME [SHARE]            set or clear the share for this alias
+  use [--default] HOST[/SHARE] | use [--default] --clear | status | whoami
+  share add NAME PATH | share remove NAME | share list
+  share preset NAME RIGHTS TTL_SECONDS
+  access set CLIENT_PUB trusted|guest | access grant CLIENT_PUB SHARE RIGHTS [TTL_SECONDS]
+  access revoke CLIENT_PUB SHARE | access list [CLIENT_PUB]
+  control status | sessions | pending | reload | approve CODE trusted|guest | deny CODE
+  shares                             list authorized share names, rights and seconds left
+  request NAME|--pc|--view           request a folder, Full PC or View only
+  access view CLIENT_PUB revoke
+  control allow-share TICKET [once|always] | reject-share TICKET | end-once CLIENT_PUB
   keygen KEY                         create a 0600 X25519 key and print its public key
   serve UDP KEY CLIENTS ROOT [read|write|run|tunnel] [ISSUER_PUBLIC_KEY]
                                      CLIENTS is the trust store of client keys; approved pairings add to it
-  pair UDP [NAME]                    pair with a server using ECO_KEY; its operator approves
+  pair UDP [NAME [--both PORT]]      pair a client or two devices with a return port
   trust add STORE PUBLIC_KEY [LABEL [TTL_SECONDS]] | revoke STORE PUBLIC_KEY | list STORE
   issuer-keygen KEY
   grant ISSUER_KEY SERVER_KEY CLIENT_KEY RWXT TTL_SECONDS PATH
@@ -32,10 +46,24 @@ USAGE :: `usage: eco COMMAND
   run [--stdin|--no-stdin] [--sh] [--cwd DIR] [--timeout-ms N] -- PROGRAM [ARG...]
                                      --sh runs PROGRAM as a script of the server's POSIX
                                      shell with ARGs as $1...: /bin/sh, or Git Bash on Windows
-  start [--id HEX] [--sh] [--cwd DIR] [--timeout-ms N] -- PROGRAM [ARG...]
+  start [--id HEX] [--tty [--rows R] [--cols C]] [--sh] [--cwd DIR] [--timeout-ms N] -- PROGRAM [ARG...]
+                                     --tty runs PROGRAM on a pseudo-terminal kept by the job
   attach ID [STDOUT_OFFSET STDERR_OFFSET] | jobs | kill ID
-  desktop capture | stream [FPS]     write a JPEG or a stream of JPEGs
-  desktop click X Y [left|right] | move X Y | type TEXT | key CODE | scroll DX DY
+                                     attach from a terminal to a --tty job is interactive;
+                                     Ctrl-] detaches and leaves the job running
+  snapshot ID                        print the screen of a --tty job as plain text
+  desktop info [--max-dim N]         print monitors, pointer and layout as JSON
+  desktop capture [--monitor ID] [--max-dim N] [--format jpeg|png] [--quality Q] [--no-cursor] [--meta]
+  desktop stream [FPS] [--monitor ID] [--max-dim N] [--quality Q] [--no-cursor]
+  desktop stream|view|control [--fps 1..60] [--codec h264|hevc|mjpeg] [--bitrate KBPS] [--monitor ID] [--max-dim N]
+                                     view is passive; control and clipboard require Full PC
+  desktop move X Y | click X Y [left|right|middle] [--count 1|2|3|--double|--triple]
+          mouse-down|mouse-up [X Y] [BUTTON] | drag X1 Y1 X2 Y2 [BUTTON] | scroll [X Y] DX DY
+                                     pointer commands take [--monitor ID] [--max-dim N]
+                                     [--layout SERIAL]; click, drag and scroll take [--mods MODS]
+  desktop type TEXT | key SPEC... | clipboard get | clipboard set [TEXT]
+                                     X Y are pixels of the capture image of the same --monitor
+                                     and --max-dim; SPEC is MOD+MOD+KEY such as Ctrl+Shift+t
   forward|forward-udp LISTEN TARGET
   tty [--sh] [--cwd DIR] [--timeout-ms N] -- PROGRAM [ARG...]
 
@@ -105,12 +133,9 @@ dispatch_platform :: proc(args: []string) -> int {
     }
     token: []byte
     if role != "serve" {
-        if encoded := os.get_env("ECO_CAPABILITY", context.temp_allocator); encoded != "" {
-            valid: bool
-            if len(encoded) > CAP_MAX*2 { return error_exit("invalid capability") }
-            token, valid = hex.decode(transmute([]byte)encoded, context.temp_allocator)
-            if !valid { return error_exit("invalid capability") }
-        }
+        valid: bool
+        token, valid = client_grant()
+        if !valid { return error_exit("invalid capability or share") }
     }
     switch role {
     case "serve":
@@ -208,8 +233,9 @@ dial_local :: proc() -> c.int {
     return -1
 }
 
-run_payload :: proc(args: []string, buf: []byte, tty, default_stdin: bool, rows, cols: u16) -> (result: []byte, error: string) {
-    timeout := 60*60*1000
+run_payload :: proc(args: []string, buf: []byte, tty, default_stdin: bool, rows, cols: u16,
+                    default_timeout := 60*60*1000) -> (result: []byte, error: string) {
+    timeout := default_timeout
     cwd := "."
     with_input := tty || default_stdin
     shell := false
@@ -281,6 +307,29 @@ send_command :: proc(fd: c.int, op: Op, payload: []byte) -> string {
     return ""
 }
 
+// The text of `desktop clipboard set` without TEXT, appended to its request prefix.
+read_clipboard_input :: proc(prefix: []byte) -> ([]byte, string) {
+    out := make([dynamic]byte, 0, len(prefix)+4096)
+    append(&out, ..prefix)
+    buffer: [4096]byte
+    for {
+        n, err := os.read(os.stdin, buffer[:])
+        if err != nil && err != .EOF { delete(out); return nil, "cannot read the clipboard text from stdin" }
+        if n == 0 { break }
+        if len(out)-len(prefix)+n > dw.DESKTOP_CLIPBOARD_SET_MAX {
+            delete(out)
+            return nil, "desktop clipboard text exceeds 131072 bytes"
+        }
+        append(&out, ..buffer[:n])
+    }
+    if !dw.valid_clipboard_text(out[len(prefix):]) {
+        delete(out)
+        return nil, "desktop clipboard text must be UTF-8 without NUL"
+    }
+    delete(prefix)
+    return out[:], ""
+}
+
 perform_upload :: proc(fd: c.int, input: ^os.File) -> bool {
     hasher: blake3.Hasher
     blake3.init(&hasher)
@@ -308,6 +357,21 @@ print_info :: proc(data: []byte) -> bool {
     return true
 }
 
+print_screen_info :: proc(data: []byte) -> bool {
+    if len(data) != VT_INFO_SIZE { return false }
+    flags := data[8]
+    fmt.printf("rows=%d cols=%d cursor=%d,%d cursor_visible=%s screen=%s",
+               get_u16(data), get_u16(data[2:]), get_u16(data[4:]), get_u16(data[6:]),
+               "yes" if flags & VT_INFO_VISIBLE != 0 else "no",
+               "alternate" if flags & VT_INFO_ALTERNATE != 0 else "main")
+    if flags & VT_INFO_EXITED != 0 {
+        fmt.printfln(" state=exited code=%d", get_u32(data[9:]))
+    } else {
+        fmt.println(" state=running")
+    }
+    return true
+}
+
 command_cli :: proc(args: []string) -> int {
     command := args[0]
     op: Op
@@ -316,37 +380,85 @@ command_cli :: proc(args: []string) -> int {
     command_data: []byte
     defer if command_data != nil { delete(command_data) }
     term_rows, term_cols: u16
-    desktop_data: [MESSAGE_MAX-1]byte
+    interactive := false
+    screen_seen := false
+    desktop: dw.Request
     job_data: [MESSAGE_MAX-1]byte
     switch command {
     case "desktop":
-        valid: bool
-        op, payload, valid = desktop_request(args[1:], desktop_data[:])
-        if !valid { return error_exit(USAGE) }
+        error: string
+        desktop, error = dw.parse_cli(args[1:])
+        if error != "" { return error_exit(error) }
+        command_data = desktop.payload
+        if desktop.stdin {
+            text, read_error := read_clipboard_input(command_data)
+            if read_error != "" { return error_exit(read_error) }
+            command_data = text
+        }
+        op, payload = Op(desktop.call), command_data
+    case "request":
+        if len(args) != 2 || !valid_request(args[1]) { return error_exit("expected a folder, --pc or --view") }
+        op, payload = .Request_Share, transmute([]byte)args[1]
+    case "shares":
+        if len(args) != 1 { return error_exit(USAGE) }
+        op = .Shares
     case "ping":
         if len(args) != 1 { return error_exit(USAGE) }
         op = .Ping
     case "start":
         rest := args[1:]
-        if len(rest) >= 2 && rest[0] == "--id" {
-            if !decode_key(rest[1], job_data[:JOB_ID]) { return error_exit("expected a 32-character job id") }
+        identified, tty := false, false
+        rows, cols := -1, -1
+        for len(rest) > 0 && (rest[0] == "--tty" || (len(rest) >= 2 &&
+            (rest[0] == "--id" || rest[0] == "--rows" || rest[0] == "--cols"))) {
+            switch rest[0] {
+            case "--tty":
+                tty = true
+                rest = rest[1:]
+                continue
+            case "--id":
+                if !decode_key(rest[1], job_data[:JOB_ID]) { return error_exit("expected a 32-character job id") }
+                identified = true
+            case:
+                value, valid := strconv.parse_int(rest[1], 10)
+                limit := VT_MAX_ROWS if rest[0] == "--rows" else VT_MAX_COLS
+                if !valid || value <= 0 || value > limit {
+                    return error_exit(fmt.tprintf("%s must be between 1 and %d", rest[0], limit))
+                }
+                if rest[0] == "--rows" { rows = value } else { cols = value }
+            }
             rest = rest[2:]
-        } else {
-            random_bytes(job_data[:JOB_ID])
+        }
+        if !identified { random_bytes(job_data[:JOB_ID]) }
+        if !tty && (rows > 0 || cols > 0) { return error_exit("--rows and --cols require --tty") }
+        if tty && (rows < 0 || cols < 0) {
+            local_rows, local_cols: u16 = 24, 80
+            _ = eco_terminal_size(0, &local_rows, &local_cols)
+            if rows < 0 { rows = min(int(local_rows), VT_MAX_ROWS) }
+            if cols < 0 { cols = min(int(local_cols), VT_MAX_COLS) }
         }
         command_data = make([]byte, COMMAND_SPEC_MAX)
         copy(command_data, job_data[:JOB_ID])
-        run, error := run_payload(rest, command_data[JOB_ID:], false, false, 0, 0)
+        run, error := run_payload(rest, command_data[JOB_ID:], false, false, u16(max(rows, 0)), u16(max(cols, 0)),
+                                  JOB_TTY_TIMEOUT if tty else 60*60*1000)
         if error != "" { return error_exit(error) }
         if run[4] & RUN_STDIN != 0 { return error_exit("background jobs require a command without stdin") }
+        if tty { run[4] |= RUN_TTY }
         payload, op = command_data[:JOB_ID+len(run)], .Start
-    case "attach", "kill":
+    case "attach", "kill", "snapshot":
         attaching := command == "attach"
         if len(args) != 2 && !(attaching && len(args) == 4) { return error_exit(USAGE) }
         if !decode_key(args[1], job_data[:JOB_ID]) { return error_exit("expected a 32-character job id") }
         size := JOB_ID
         if attaching {
             size += 16
+            // Without offsets, a local terminal attaches interactively to a job that has one.
+            if len(args) == 2 && eco_terminal_size(0, &term_rows, &term_cols) == 0 &&
+               eco_terminal_size(1, &term_rows, &term_cols) == 0 {
+                encode_size(job_data[size:], u16(min(int(term_rows), VT_MAX_ROWS)), u16(min(int(term_cols), VT_MAX_COLS)))
+                size += 4
+                interactive = true
+            }
             if len(args) == 4 {
                 for value, i in args[2:] {
                     offset, valid := strconv.parse_int(value, 10)
@@ -355,7 +467,8 @@ command_cli :: proc(args: []string) -> int {
                 }
             }
         }
-        payload, op = job_data[:size], .Attach if attaching else .Kill
+        payload = job_data[:size]
+        op = .Attach if attaching else (.Kill if command == "kill" else .Snapshot)
     case "jobs":
         if len(args) != 1 { return error_exit(USAGE) }
         op = .Jobs
@@ -395,6 +508,9 @@ command_cli :: proc(args: []string) -> int {
     fd := dial_local()
     if fd < 0 { return error_exit("client unavailable; set ECO_ADDR and ECO_KEY, and pair with the server or set ECO_PEER") }
     defer close_fd(&fd)
+    if op == .Desktop_Stream && args[1] != "stream" {
+        return desktop_view(fd, payload, args[1] == "view")
+    }
 
     input := os.stdin
     if op == .Write && local != "" {
@@ -428,8 +544,10 @@ command_cli :: proc(args: []string) -> int {
     buffer: [MESSAGE_MAX]byte
     hasher: blake3.Hasher
     if op == .Read { blake3.init(&hasher) }
+    desktop_reply := make([dynamic]byte, context.temp_allocator)
     verified := false
     for {
+        if op == .Desktop_Stream && eco_stopping() != 0 { return 130 }
         response := read_local(fd, buffer[:])
         if response == nil {
             if eco_stopping() != 0 { return 130 }
@@ -441,6 +559,7 @@ command_cli :: proc(args: []string) -> int {
             return error_exit(string(body))
         case .Done:
             if len(body) != 4 { return error_exit("invalid exit status") }
+            if op == .Snapshot && !screen_seen { return error_exit("job screen unavailable") }
             result := get_u32(body)
             if result != 0 { return process_exit(result) }
             if op == .Read && !verified { return error_exit("missing file digest") }
@@ -454,14 +573,36 @@ command_cli :: proc(args: []string) -> int {
                 temp = ""
             }
             if op == .Ping { fmt.println("pong") }
+            if op == .Request_Share {
+                if valid_name(args[1]) { fmt.printfln("Approved. Use --share %s", args[1]) }
+                else { fmt.println("Approved") }
+            }
+            if op == .Desktop_Query && dw.Action(payload[1]) == .Info {
+                info, valid := dw.parse_info(desktop_reply[:])
+                if !valid { return error_exit("invalid desktop info") }
+                fmt.println(dw.format_info(&info, desktop.max_dim, context.temp_allocator))
+            }
             return 0
         case .Info:
-            if !print_info(body) { return error_exit("invalid metadata") }
+            if op == .Desktop_Stream { continue }
+            if op == .Desktop_Capture {
+                meta, valid := dw.parse_meta(body)
+                if !valid { return error_exit("invalid desktop capture metadata") }
+                if desktop.meta { fmt.eprintln(dw.format_meta(meta, context.temp_allocator)) }
+            } else if op == .Snapshot {
+                if screen_seen || !print_screen_info(body) { return error_exit("invalid screen metadata") }
+                screen_seen = true
+            } else if !print_info(body) { return error_exit("invalid metadata") }
         case .Entry:
-            if op == .Jobs || op == .Start { fmt.println(string(body)) }
+            if op == .Jobs || op == .Start || op == .Shares { fmt.println(string(body)) }
             else { fmt.printfln("%q", string(body)) }
         case .Stdout, .Stderr:
             if op == .Read { blake3.update(&hasher, body) }
+            if op == .Desktop_Query && dw.Action(payload[1]) == .Info {
+                if len(desktop_reply)+len(body) > dw.DESKTOP_CLIPBOARD_GET_MAX { return error_exit("desktop info is too large") }
+                append(&desktop_reply, ..body)
+                continue
+            }
             target := output if Op(response[0]) == .Stdout else os.stderr
             n, err := os.write(target, body)
             if err != nil || n != len(body) { return error_exit("cannot write output") }
@@ -475,6 +616,9 @@ command_cli :: proc(args: []string) -> int {
                 verified = true
             }
         case .Ready:
+            if op == .Attach && interactive {
+                return run_interactive(fd, true, term_rows, term_cols, args[1])
+            }
             if op != .Write || !perform_upload(fd, input) { return error_exit("upload stopped") }
         case:
             return error_exit("unexpected response")
@@ -487,6 +631,32 @@ main :: proc() {
     load_bulk_limit()
     if len(os.args) < 2 { os.exit(error_exit(USAGE)) }
     args := os.args[1:]
+    alias, share: string
+    for len(args) >= 2 && (args[0] == "--host" || args[0] == "--share" || args[0] == REQUEST_PC) {
+        if args[0] == REQUEST_PC { share, args = REQUEST_PC, args[1:]; continue }
+        if !valid_name(args[1]) { os.exit(error_exit("invalid host or share name")) }
+        if args[0] == "--host" { alias = args[1] } else { share = args[1] }
+        args = args[2:]
+    }
+    if len(args) == 0 { os.exit(error_exit(USAGE)) }
+    switch args[0] {
+    case "autostart": os.exit(autostart_cli(args[1:]))
+    case "control": os.exit(control_cli(args[1:]))
+    case "host": os.exit(host_cli(args[1:]))
+    case "use": os.exit(use_cli(args[1:]))
+    case "access", "share": os.exit(policy_cli(args))
+    case "serve", "job-worker", "pair", "trust", "grant", "keygen", "issuer-keygen", "help", "-h", "--help":
+    case "client", "ping-early":
+        if share != "" && os.set_env("ECO_SHARE", share) != nil { os.exit(125) }
+    case:
+        show := args[0] == "whoami" || args[0] == "status"
+        if args[0] == "request" && len(args) == 2 && valid_request(args[1]) {
+            share = args[1] if valid_name(args[1]) else REQUEST_PC
+        }
+        if show && len(args) != 1 { os.exit(error_exit(USAGE)) }
+        if !configure_target(alias, share, show) { os.exit(error_exit("invalid host, share or socket")) }
+        if show { os.exit(0) }
+    }
     switch args[0] {
     case "help", "--help", "-h":
         fmt.print(USAGE)
@@ -499,8 +669,7 @@ main :: proc() {
     case "grant":
         os.exit(issue_capability(args[1:]))
     case "job-worker":
-        if len(args) != 5 || (args[2] != "path" && args[2] != "scope") { os.exit(125) }
-        os.exit(job_worker(args[1], args[3], args[4], args[2] == "scope"))
+        os.exit(job_worker(args))
     case "forward", "forward-udp":
         if len(args) != 3 { os.exit(error_exit(USAGE)) }
         bind, bind_ok := net.parse_endpoint(args[1])
@@ -512,8 +681,23 @@ main :: proc() {
     case "serve", "client", "ping-early":
         os.exit(dispatch_platform(args))
     case "pair":
-        if len(args) != 2 && len(args) != 3 { os.exit(error_exit(USAGE)) }
-        os.exit(pair_client(args[1], args[2] if len(args) == 3 else machine_name()))
+        if len(args) != 2 && len(args) != 3 && len(args) != 5 { os.exit(error_exit(USAGE)) }
+        if len(args) >= 3 && !valid_name(args[2]) { os.exit(error_exit("invalid host alias")) }
+        port := 0
+        if len(args) == 5 {
+            value, valid := decimal_seconds(args[4])
+            path := fmt.tprintf("%s/server.key",eco_home())
+            if args[3] != "--both" || !valid || value == 0 || value > 65535 ||
+               !os.exists(path) || os.set_env("ECO_KEY",path) != nil {
+                os.exit(error_exit("two-way pairing requires a local server and valid return port"))
+            }
+            port = int(value)
+        }
+        result := pair_client(args[1], args[2] if len(args) >= 3 else machine_name(),port)
+        if result == 0 && len(args) >= 3 {
+            result = host_cli([]string{"add", args[2], args[1], env("ECO_KEY")})
+        }
+        os.exit(result)
     case "trust":
         os.exit(trust_cli(args[1:]))
     case:

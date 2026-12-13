@@ -33,6 +33,7 @@ Bulk_Pending :: struct {
     used, sent, welcome_length: int,
     start: time.Tick,
     scope: c.int,
+    binding: Binding,
     rights: u8,
     expiry: u64,
     transcript, seed: [32]byte,
@@ -118,10 +119,11 @@ bulk_fail :: proc(fd: c.int, cipher: ^Bulk_Cipher, buffer: []byte, message: stri
 }
 
 bulk_server_transfer :: proc(fd, scope: c.int, rights: u8, access: Access, cipher: ^Bulk_Cipher,
-                             expiry: u64) -> bool {
+                             expiry: u64, binding: ^Binding) -> bool {
     buffer: [BULK_CAPACITY]byte
     request := bulk_receive(fd, cipher, buffer[:])
     if len(request) < 2 || (request[0] != byte(Op.Read) && request[0] != byte(Op.Write)) { return false }
+    if !binding_valid(binding, true) { return false }
     if expiry != 0 {
         // Periodic checks bound a transfer even when activity keeps the socket timeout from firing.
         if u64(time.to_unix_seconds(time.now())) >= expiry { return false }
@@ -149,7 +151,7 @@ bulk_server_transfer :: proc(fd, scope: c.int, rights: u8, access: Access, ciphe
             return false
         }
         defer _ = eco_close(file)
-        for expiry == 0 || u64(time.to_unix_seconds(time.now())) < expiry {
+        for (expiry == 0 || unix_now() < expiry) && binding_valid(binding) {
             n := eco_read(file, &buffer[3], BULK_DATA)
             if n < 0 { return false }
             if n == 0 {
@@ -178,14 +180,12 @@ bulk_server_transfer :: proc(fd, scope: c.int, rights: u8, access: Access, ciphe
     defer _ = eco_close(file)
     defer _ = eco_remove(parent, tmp)
     if !bulk_send(fd, cipher, buffer[:], .Ready) { return false }
-    for expiry == 0 || u64(time.to_unix_seconds(time.now())) < expiry {
+    for (expiry == 0 || unix_now() < expiry) && binding_valid(binding) {
         frame := bulk_receive(fd, cipher, buffer[:])
         if len(frame) == 0 { return false }
         if frame[0] == byte(Op.Digest) {
             digest := blake3.final(&hasher)
-            if string(frame[1:]) != string(digest[:]) || eco_sync(file) < 0 ||
-               (expiry != 0 && u64(time.to_unix_seconds(time.now())) >= expiry) ||
-               eco_rename(parent, tmp, name) < 0 {
+            if string(frame[1:]) != string(digest[:]) || !binding_valid(binding, true) || !commit_upload(file, parent, tmp, name, expiry) {
                 bulk_fail(fd, cipher, buffer[:], "cannot verify or commit upload")
                 return false
             }
@@ -212,12 +212,8 @@ bulk_accept_hello :: proc(server: ^Server, p: ^Bulk_Pending, hello: []byte) -> b
     token: [CAP_MAX]byte
     payload, status := noise.handshake_read_message(&handshake, hello, token[:])
     if status != .Handshake_Pending { return false }
-    client: [32]byte
-    ecdh.public_key_bytes(&handshake.rs, client[:])
-    if !trust_permits(server.clients, client[:]) { return false }
-    grant, valid := verify_capability(&server.policy, &handshake.rs, payload)
-    if !valid { return false }
-    p.scope = open_scope(server.root, grant)
+    grant: Grant
+    grant, p.scope = authorize(server, &handshake.rs, payload, &p.binding)
     if p.scope < 0 { return false }
     p.rights, p.expiry = grant.mask, grant.expiry
     welcome, result := noise.handshake_write_message(&handshake, nil, p.welcome[2:])
@@ -237,7 +233,7 @@ bulk_serve_worker :: proc(p: ^Bulk_Pending, access: Access) -> ! {
     bulk_cipher_init(&cipher, p.transcript[:], p.seed[:], false)
     crypto.zero_explicit(&p.seed, len(p.seed))
     noise.cipherstates_reset(&p.cipher)
-    _ = bulk_server_transfer(3, 4, p.rights, access, &cipher, p.expiry)
+    _ = bulk_server_transfer(3, 4, p.rights, access, &cipher, p.expiry, &p.binding)
     bulk_cipher_free(&cipher)
     os.exit(0)
 }
@@ -338,13 +334,8 @@ bulk_client :: proc(op: Op, remote, local: string) -> int {
     peer: ecdh.Public_Key
     defer ecdh.private_key_clear(&own)
     if !load_keys(key, peer_text, &own, &peer) { return error_exit("invalid bulk TCP identity") }
-    token: []byte
-    if encoded := os.get_env("ECO_CAPABILITY", context.temp_allocator); encoded != "" {
-        if len(encoded) > CAP_MAX*2 { return error_exit("invalid capability") }
-        token, ok = hex.decode(transmute([]byte)encoded, context.temp_allocator)
-        if !ok { return error_exit("invalid capability") }
-    }
-
+    token, valid := client_grant()
+    if !valid { return error_exit("invalid capability or share") }
     target_c := strings.clone_to_cstring(target, context.temp_allocator)
     connecting: c.int
     fd := eco_net_open(target_c, 0, &connecting)

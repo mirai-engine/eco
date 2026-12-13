@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Loopback integration tests for the Noise/UDP executable."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import os
 from pathlib import Path
 import socket
@@ -44,6 +44,16 @@ def read_message(socket_):
 
 @contextmanager
 def background(*args, env=None):
+    isolate = args[0] == "serve" and (env is None or "ECO_HOME" not in env)
+    with tempfile.TemporaryDirectory(prefix="eco-home-") if isolate else nullcontext() as home:
+        if isolate:
+            env = dict(os.environ if env is None else env, ECO_HOME=home)
+        with managed_process(args, env) as process:
+            yield process
+
+
+@contextmanager
+def managed_process(args, env):
     process = subprocess.Popen(
         [BINARY, *args], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0,
     )

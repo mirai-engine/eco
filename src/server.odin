@@ -1,8 +1,10 @@
 package eco
 
+import "base:runtime"
 import "core:c"
 import "core:crypto/ecdh"
 import "core:encoding/hex"
+import "core:fmt"
 import "core:net"
 import "core:os"
 import "core:strings"
@@ -12,8 +14,10 @@ import "deps:blake3"
 Op :: enum u8 {
     Ping = 1, Stat, List, Read, Write, Hash, Watch, Run, Tty, Tcp, Udp, Start, Attach, Jobs, Kill,
     Upload = 16, Commit, Cancel, Touch, Input, Input_End, Resize, Session,
-    Desktop_Capture = 24, Desktop_Stream, Desktop_Input, Command_Spec, Arguments,
+    Desktop_Capture = 24, Desktop_Stream, Desktop_Input, Command_Spec, Arguments, Snapshot,
+    Desktop_Query = 30, Desktop_Control,
     Stdout = 32, Stderr, Entry, Info, Digest, Done, Failure, Ready, Output_End,
+    Shares = 41, Request_Share,
 }
 
 Access :: enum { Read, Write, Run, Tunnel }
@@ -34,6 +38,8 @@ Server :: struct {
     pairing: ^Pairing,
     access: Access,
     policy: Policy,
+    policy_file: string,
+    policy_required, controlled: bool,
     root: c.int,
     root_path, jobs: string,
     desktop_socket: cstring,
@@ -45,11 +51,13 @@ Server :: struct {
 
 Server_Call :: struct {
     op: Op,
+    request: Share_Request,
     file, parent, pid: c.int,
     output: [2]c.int,
     input: c.int,
     input_used, input_offset: int,
-    input_pending: [MESSAGE_MAX-1]byte,
+    // Room for a framed message when the call relays to a job's control endpoint.
+    input_pending: [FRAME_MAX]byte,
     directory: rawptr,
     leaf, temp: [256]byte,
     hashing: blake3.Hasher,
@@ -63,6 +71,10 @@ Server_Call :: struct {
     desktop: ^Desktop_Call,
     job_path: string,
     job_output: [2]^os.File,
+    relay: Job_Relay,
+    relay_in: [FRAME_MAX]byte,
+    relay_used: int,
+    terminal: [4]byte,
 }
 
 CALL_QUEUE :: 8
@@ -182,7 +194,8 @@ stat_call :: proc(stream: ^Stream, call: ^Server_Call, first: bool) -> bool {
     return true
 }
 
-start_process :: proc(root: c.int, call: ^Server_Call, data: []byte, confined := false) -> string {
+// A job's program may run on a pseudo-terminal of its own; an interactive one always reads input.
+start_process :: proc(root: c.int, call: ^Server_Call, data: []byte, confined := false, job := false, rights := CAP_WRITE) -> string {
     if len(data) < 13 || len(data) > COMMAND_SPEC_MAX || data[len(data)-1] != 0 {
         return "invalid run arguments"
     }
@@ -190,8 +203,11 @@ start_process :: proc(root: c.int, call: ^Server_Call, data: []byte, confined :=
     flags := data[4]
     rows := u16(data[5]) | u16(data[6]) << 8
     cols := u16(data[7]) | u16(data[8]) << 8
+    job_tty := job && flags & RUN_TTY != 0
+    if job_tty { call.op = .Tty }
     tty := call.op == .Tty
-    if flags > RUN_STDIN|RUN_SHELL || (tty && (rows == 0 || cols == 0 || flags & RUN_STDIN == 0)) {
+    if flags & ~u8(RUN_STDIN|RUN_SHELL|RUN_TTY) != 0 || (flags & RUN_TTY != 0 && !job) ||
+       (tty && (rows == 0 || cols == 0 || (flags & RUN_STDIN != 0) == job_tty)) {
         return "invalid terminal options"
     }
     body := data[9:]
@@ -238,11 +254,12 @@ start_process :: proc(root: c.int, call: ^Server_Call, data: []byte, confined :=
     }
     scope := root if confined else -1
     if confined && eco_scope_supported() != 1 { return "OS cannot enforce the execution scope" }
+    gpu, writable := c.int(rights & CAP_GPU != 0), c.int(rights & CAP_WRITE != 0)
     if tty {
-        call.pid = eco_spawn_pty(raw_data(args[:]), &call.output[0], dir, rows, cols, scope)
+        call.pid = eco_spawn_pty(raw_data(args[:]), &call.output[0], dir, rows, cols, scope, gpu, writable)
     } else {
         input := &call.input if flags & RUN_STDIN != 0 else nil
-        call.pid = eco_spawn(raw_data(args[:]), raw_data(call.output[:]), dir, input, scope)
+        call.pid = eco_spawn(raw_data(args[:]), raw_data(call.output[:]), dir, input, scope, gpu, writable)
     }
     if call.pid < 0 {
         return "cannot start executable"
@@ -252,12 +269,17 @@ start_process :: proc(root: c.int, call: ^Server_Call, data: []byte, confined :=
 }
 
 open_run :: proc(stream: ^Stream, call: ^Server_Call, body: []byte) {
-    if error := start_process(stream.link.scope, call, body, stream.link.confined); error != "" {
+    if error := start_process(stream.link.scope, call, body, stream.link.confined, false, execution_rights(stream.link)); error != "" {
         fail_call(stream, call, error)
     }
 }
 
 open_call :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, message: []byte) {
+    if !binding_valid(&stream.link.binding, true) {
+        fail_call(stream, call, "access changed, reconnect")
+        stream.link.binding.checked = {}
+        return
+    }
     call.op = Op(message[0])
     body := message[1:]
     if call.op != .Command_Spec {
@@ -271,23 +293,32 @@ open_call :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, message:
     }
     call.op = Op(body[0])
     size := int(get_u32(body[1:]))
-    if (call.op != .Run && call.op != .Tty && call.op != .Start) ||
+    if (call.op != .Run && call.op != .Tty && call.op != .Start && call.op != .Desktop_Input) ||
        size < MESSAGE_MAX || size > COMMAND_SPEC_MAX {
         fail_call(stream, call, "invalid command type or argument size")
         return
     }
-    if !allow_command(server, stream, call) { return }
+    if call.op == .Desktop_Input {
+        // Long `type` text and clipboard contents arrive like long command lines.
+        if !allow_desktop(server, stream, call) { return }
+    } else if !allow_command(server, stream, call) { return }
     call.command_data = make([]byte, size)
     reply(stream, .Ready)
 }
 
+job_op :: proc(op: Op) -> bool {
+    return (op >= .Start && op <= .Kill) || op == .Snapshot
+}
+
 allow_command :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call) -> bool {
-    job := call.op >= .Start && call.op <= .Kill
+    job := job_op(call.op)
     error: string
     if server.access != .Run || stream.link.rights & CAP_RUN == 0 {
         error = "persistent jobs are disabled" if job else "execution is disabled"
     } else if job {
-        if server.jobs == "" {
+        if stream.link.binding.once != 0 && call.op == .Start {
+            error = "allow once requires a foreground terminal"
+        } else if server.jobs == "" {
             error = "background job storage is not configured. Set ECO_JOBS on the server."
         } else if stream.link.confined && eco_scope_supported() != 1 {
             error = "OS cannot enforce the execution scope"
@@ -299,12 +330,14 @@ allow_command :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call) -> b
 
 open_operation :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body: []byte) {
     stream.bulk = call.op == .Read || call.op == .Write
+    if call.op == .Shares { list_shares(server, stream, call, body); return }
+    if call.op == .Request_Share { request_share(server, stream, call, string(body)); return }
     if call.op == .Ping {
         if len(body) != 0 { fail_call(stream, call, "invalid ping"); return }
         finish_call(stream, call, 0)
         return
     }
-    if call.op >= .Start && call.op <= .Kill {
+    if job_op(call.op) {
         if allow_command(server, stream, call) { open_job(server, stream, call, body) }
         return
     }
@@ -320,7 +353,7 @@ open_operation :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, bod
         if allow_command(server, stream, call) { open_run(stream, call, body) }
         return
     }
-    if call.op >= .Desktop_Capture && call.op <= .Desktop_Input {
+    if desktop_op(call.op) {
         open_desktop(server, stream, call, body)
         return
     }
@@ -392,6 +425,13 @@ write_fd :: proc(fd: c.int, data: []byte) -> bool {
     return true
 }
 
+// A slow sync can cross the grant deadline. Check it at the final rename on both transports.
+commit_upload :: proc(file, parent: c.int, temporary, target: cstring, expiry: u64) -> bool {
+    return eco_sync(file) == 0 &&
+           (expiry == 0 || u64(time.to_unix_seconds(time.now())) < expiry) &&
+           eco_rename(parent, temporary, target) == 0
+}
+
 receive_call :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, message: []byte) {
     op := Op(message[0])
     body := message[1:]
@@ -405,6 +445,7 @@ receive_call :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, messa
         finish_call(stream, call, 130)
         return
     }
+    if call.op == .Desktop_Control { receive_control(stream, call, op, body); return }
     if call.command_data != nil {
         pending := call.command_data[call.command_used:]
         if op != .Arguments || len(body) == 0 || len(body) > len(pending) {
@@ -417,6 +458,10 @@ receive_call :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, messa
             delete(call.command_data)
             call.command_data = nil
         }
+        return
+    }
+    if call.op == .Attach && call.relay != .None {
+        receive_relay(call, message)
         return
     }
     if call.op == .Tcp || call.op == .Udp {
@@ -471,7 +516,9 @@ receive_call :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, messa
             fail_call(stream, call, "BLAKE3 verification failed")
             return
         }
-        if eco_sync(call.file) < 0 || eco_rename(call.parent, cstring(&call.temp[0]), cstring(&call.leaf[0])) < 0 {
+        if !binding_valid(&stream.link.binding, true) ||
+           !commit_upload(call.file, call.parent, cstring(&call.temp[0]), cstring(&call.leaf[0]),
+                          stream.link.grant_expiry) {
             fail_call(stream, call, "cannot replace file")
             return
         }
@@ -516,9 +563,12 @@ pump_run :: proc(stream: ^Stream, call: ^Server_Call, buffer: []byte) -> bool {
 
 pump_call :: proc(stream: ^Stream, call: ^Server_Call, buffer: []byte) -> bool {
     #partial switch call.op {
-    case .Desktop_Capture, .Desktop_Stream, .Desktop_Input:
+    case .Request_Share:
+        if time.tick_since(call.deadline) >= 0 { fail_call(stream, call, "share request expired") }
+    case .Desktop_Capture, .Desktop_Stream, .Desktop_Input, .Desktop_Query, .Desktop_Control:
         return pump_desktop(stream, call)
-    case .Attach:
+    case .Attach, .Snapshot:
+        if call.relay != .None { return pump_relay(stream, call, buffer) }
         return pump_job(stream, call, buffer)
     case .Jobs:
         return pump_job_list(stream, call, buffer)
@@ -583,6 +633,7 @@ process_stream :: proc(server: ^Server, slot: ^^Stream) -> bool {
         }
         for i in 0..<window_for(stream) {
             if call.done { break }
+            if call.op == .Desktop_Control && call.desktop.phase != .Waiting { break }
             if call.input_offset < call.input_used {
                 if !pump_input(call) { break }
             }
@@ -626,7 +677,12 @@ receive_server :: proc(server: ^Server, packet, scratch: []byte, from: net.Endpo
                 return
             }
             if query := receive_record(link, header, from, packet, scratch, true); query != nil {
-                answer_query(link, query)
+                if !binding_valid(&link.binding, true) {
+                    _ = send_record(link, .Close, []byte{0}, link.remote)
+                    link.closing = true
+                    return
+                }
+                if header.kind == .Desktop_IDR { request_idr(server.desktop_stream, link, query) } else { answer_query(link, query) }
             }
         }
         return
@@ -640,13 +696,28 @@ receive_server :: proc(server: ^Server, packet, scratch: []byte, from: net.Endpo
     for &slot in server.links {
         if slot != nil { continue }
         server.handshakes += 1
-        slot = accept_link(server.udp, from, packet, header, &server.own, server.clients, server.root, &server.policy)
+        slot = accept_link(server, from, packet, header)
         return
     }
 }
 
+EXIT_ADDRESS_IN_USE :: 98
+EXIT_SERVER_LOCKED :: 99
+
+server_lock :: proc() -> c.int {
+    home := eco_home()
+    if home == "" { return -1 }
+    return config_lock(fmt.tprintf("%s/server", home))
+}
+
 serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
               root: string, access: Access, policy: Policy, jobs: string) -> int {
+    lock := server_lock()
+    if lock < 0 {
+        fmt.eprintln("eco: server already running or server.lock unavailable in ECO_HOME")
+        return EXIT_SERVER_LOCKED
+    }
+    defer close_fd(&lock)
     root_c := strings.clone_to_cstring(root)
     defer delete(root_c)
     fd := eco_root(root_c)
@@ -655,12 +726,18 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
     shell_path: [SHELL_PATH_MAX]byte
     if access == .Run && eco_posix_shell(&shell_path[0], SHELL_PATH_MAX) <= 0 { return error_exit(SHELL_MISSING) }
     udp, err := net.make_bound_udp_socket(endpoint.address, endpoint.port)
-    if err != nil { return error_exit("cannot listen on UDP", err) }
+    if err != nil {
+        exit := error_exit("cannot listen on UDP", err)
+        return EXIT_ADDRESS_IN_USE if err == net.Bind_Error.Address_In_Use else exit
+    }
     udp_fd := eco_socket_fd(uintptr(udp))
     if udp_fd < 0 { net.close(udp); return error_exit("cannot register UDP socket") }
     defer _ = eco_close(udp_fd)
     if eco_fd_setup(udp_fd, 1) < 0 { return error_exit("cannot configure UDP socket") }
     server := Server{udp = udp, own = own^, clients = clients, root = fd, access = access, policy = policy, root_path = root, jobs = jobs}
+    server.policy_file = policy_path()
+    server.policy_required = env("ECO_POLICY") != ""
+    if _, valid := server_policy(&server); !valid { return error_exit("invalid or missing policy") }
     if path := os.get_env("ECO_DESKTOP_SOCKET", context.temp_allocator); path != "" {
         if !valid_local_path(path) { return error_exit("invalid or non-private desktop IPC endpoint") }
         server.desktop_socket = strings.clone_to_cstring(path)
@@ -671,8 +748,12 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
     if server.pairing == nil { return error_exit("out of memory") }
     server.pairing.name_len = clean_label(transmute([]byte)machine_name(), server.pairing.name[:], "server")
     defer reset_pairing(server.pairing)
+    control: Control
+    defer stop_control(&control)
+    if !start_control(&control, env("ECO_CONTROL_SOCKET")) { return error_exit("cannot open private control endpoint") }
+    server.controlled = control.listener >= 0
     when ODIN_OS == .Linux {
-        if !start_pair_console(server.pairing) { return error_exit("cannot read pairing answers from the console") }
+        if !server.controlled && !start_pair_console(server.pairing) { return error_exit("cannot read pairing answers from the console") }
     }
     bulk: Bulk_Server
     if bulk_enabled() && !enable_bulk(endpoint, &bulk) { return error_exit("cannot listen for bulk TCP") }
@@ -689,6 +770,7 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
     buffer: [MAX_PACKET+1]byte
     scratch: [KCP_MTU]byte
     for eco_stopping() == 0 {
+        _ , _ = runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
         for eco_read(children, raw_data(buffer[:]), c.int(len(buffer))) > 0 {}
         for _ in 0..<64 {
             n, from, read_err := net.recv_udp(udp, buffer[:])
@@ -704,10 +786,19 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
         fds[0], events[0] = udp_fd, POLL_READ
         fds[1], events[1] = children, POLL_READ
         count := 2
+        if server.controlled {
+            poll_control(&server, &control, &fds[count], &events[count], &timeout)
+            count += 1
+        }
         poll_bulk(&bulk, &server, fds[:], events[:], &count, &timeout)
         for &link in server.links {
             if link == nil { continue }
-            if link.closing || (link.grant_expiry != 0 && u64(time.to_unix_seconds(time.now())) >= link.grant_expiry) ||
+            timeout = min(timeout, 200)
+            if (link.grant_expiry != 0 && unix_now() >= link.grant_expiry) || !binding_valid(&link.binding) {
+                _ = send_record(link, .Close, []byte{0}, link.remote)
+                link.closing = true
+            }
+            if link.closing ||
                (time.tick_since(link.born) >= SESSION_LIFETIME && !has_streams(link)) ||
                time.tick_since(link.seen) >= IDLE_LIFETIME ||
                (!link.verified && time.tick_since(link.born) >= 4*time.Second) {
@@ -736,6 +827,13 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
                     fds[count], events[count] = call.file, mask
                     count += 1
                 }
+                if call.relay == .Open && call.file >= 0 {
+                    mask: c.int
+                    if ikcp_waitsnd(stream.kcp) < c.int(window_for(stream)) { mask |= POLL_READ }
+                    if call.input_offset < call.input_used { mask |= POLL_WRITE }
+                    fds[count], events[count] = call.file, mask
+                    count += 1
+                }
                 if (call.op == .Run || call.op == .Tty) && ikcp_waitsnd(stream.kcp) < c.int(window_for(stream)) {
                     for file in call.output {
                         if file >= 0 {
@@ -749,7 +847,13 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
         // Flush reliable traffic before sending the next paced video burst.
         if video := server.desktop_stream; video != nil {
             desktop := cast(^Server_Call)video.application
-            if desktop.desktop.phase == .Send_Frame { pump_video_frame(video, desktop.desktop) }
+            d := desktop.desktop
+            if d.phase == .Send_Frame { pump_video_frame(video, d) }
+            if d.phase == .Send_Frame { timeout = 0 }
+            if d.phase == .Waiting {
+                remaining := -time.tick_since(d.next_capture)
+                timeout = min(timeout, c.int(max(0, (remaining+time.Millisecond-1)/time.Millisecond)))
+            }
         }
         _ = eco_poll(raw_data(fds[:]), raw_data(events[:]), c.int(count), timeout)
     }
@@ -759,7 +863,7 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
 // Keep at most one forwarded message pending at the OS pipe or PTY.
 pump_input :: proc(call: ^Server_Call) -> bool {
     network := call.op == .Tcp || call.op == .Udp
-    fd := call.file if network else (call.output[0] if call.op == .Tty else call.input)
+    fd := call.file if network || call.relay == .Open else (call.output[0] if call.op == .Tty else call.input)
     if fd < 0 {
         call.input_offset = call.input_used
         return true

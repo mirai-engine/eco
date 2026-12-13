@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -93,7 +94,7 @@ int eco_scope_supported(void) {
     return syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION) >= 3;
 }
 
-int eco_restrict_scope(int scope) {
+int eco_restrict_scope(int scope, int allow_gpu, int writable) {
     struct landlock_ruleset_attr attributes = {.handled_access_fs = handled_files()};
     int rules = (int)syscall(SYS_landlock_create_ruleset, &attributes, sizeof(attributes), 0);
     if (rules < 0) return -1;
@@ -101,7 +102,26 @@ int eco_restrict_scope(int scope) {
     uint64_t project = attributes.handled_access_fs & ~(LANDLOCK_ACCESS_FS_MAKE_CHAR |
         LANDLOCK_ACCESS_FS_MAKE_BLOCK | LANDLOCK_ACCESS_FS_MAKE_SOCK);
     uint64_t tools = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
-    int ok = permit_fd(rules, scope, project) == 0;
+    int ok = permit_fd(rules, scope, writable ? project : tools) == 0;
+    if (allow_gpu) {
+        const uint64_t ro = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+        const uint64_t device = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
+        const char *metadata[] = {"/etc/vulkan", "/etc/glvnd", "/sys/dev/char",
+                                  "/sys/devices", "/sys/bus/pci", "/sys/class/drm"};
+        const char *nodes[] = {"/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools",
+                               "/dev/nvidia-modeset"};
+        for (size_t i = 0; ok && i < sizeof(metadata)/sizeof(*metadata); ++i)
+            ok = permit_path(rules, metadata[i], ro) == 0;
+        for (size_t i = 0; ok && i < sizeof(nodes)/sizeof(*nodes); ++i)
+            ok = permit_path(rules, nodes[i], device) == 0;
+        if (ok) ok = permit_path(rules, "/dev/dri", ro | device) == 0 &&
+                     permit_path(rules, "/dev/nvidia-caps", ro | device) == 0;
+        for (int i = 0; ok && i < 256; ++i) {
+            char path[32];
+            snprintf(path, sizeof(path), "/dev/nvidia%d", i);
+            ok = permit_path(rules, path, device) == 0;
+        }
+    }
     const char *tool_paths[] = {"/usr", "/bin", "/sbin", "/lib", "/lib64"};
     for (size_t i = 0; ok && i < sizeof(tool_paths)/sizeof(tool_paths[0]); i++) {
         ok = permit_path(rules, tool_paths[i], tools) == 0;
@@ -121,9 +141,11 @@ int eco_restrict_scope(int scope) {
     return clearenv() == 0 && setenv("PATH", "/usr/bin:/bin", 1) == 0 &&
            setenv("HOME", ".", 1) == 0 && setenv("TMPDIR", ".", 1) == 0 ? 0 : -1;
 }
-#else
+#elif !defined(__APPLE__)
 int eco_scope_supported(void) { return 0; }
-int eco_restrict_scope(int scope) { (void)scope; errno = ENOTSUP; return -1; }
+int eco_restrict_scope(int scope, int gpu, int writable) {
+    (void)scope; (void)gpu; (void)writable; errno = ENOTSUP; return -1;
+}
 #endif
 
 #if defined(__linux__) && defined(ECO_HAVE_LIBURING)

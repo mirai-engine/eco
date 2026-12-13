@@ -1,0 +1,243 @@
+package tray
+
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import s "vendor:sdl3"
+import eco ".."
+
+Action :: enum {
+    Page, Edit, Hide, Quit, Server, Login, Auto, RevokeView, Mode, Expose, Save,
+    Answer, Browse, Add, Remove, Select, Role, Forget, Right, TTL, Grant, Revoke,
+    Inspect, Kill, Pair, Default, Control, View, Agent, Shell, Shares, Cancel, Attach,
+    Provider, Preset, Request, Scope, New, Settings, Host, Access, PC,
+}
+Intent :: struct {
+    kind: Action,
+    key, value: string,
+    field: ^string,
+    index: int,
+}
+
+Job :: struct {path, id, owner: string, tty: bool}
+
+// eco jobs is scoped to one remote principal. The local owner can see workers across scopes.
+list_jobs :: proc(home: string) -> []Job {
+    root, set := os.lookup_env("ECO_JOBS", context.temp_allocator)
+    if !set { root = fmt.tprintf("%s/jobs", home) }
+    if root == "" || eco.eco_check_private_dir(z(root)) != 1 { return nil }
+    jobs := make([dynamic]Job, context.temp_allocator)
+    dirs, _ := os.read_all_directory_by_path(root, context.temp_allocator)
+    for dir in dirs {
+        if dir.type != .Directory || !(hex_id(dir.name, 64) ||
+            len(dir.name) == 129 && dir.name[64] == '-' &&
+            hex_id(dir.name[:64], 64) && hex_id(dir.name[65:], 64)) { continue }
+        items, _ := os.read_all_directory_by_path(dir.fullpath, context.temp_allocator)
+        for item in items {
+            if item.type != .Directory || !hex_id(item.name, 32) { continue }
+            path := item.fullpath
+            if eco.job_exists(path, "status") || !eco.job_exists(path, "claimed") { continue }
+            lock := eco.worker_lock(path)
+            if lock >= 0 { eco.close_fd(&lock); continue }
+            append(&jobs, Job{path, item.name, dir.name[:64], eco.job_is_terminal(path)})
+        }
+    }
+    return jobs[:]
+}
+
+forget :: proc(a: ^App, key: string) -> bool {
+    path := eco.policy_path()
+    lock := eco.config_lock(path)
+    if lock < 0 { return false }
+    defer eco.close_fd(&lock)
+    policy, ok := eco.load_policy(path)
+    pub, valid := eco.parse_peer(key)
+    if !ok || !valid || eco.trust_cli({"revoke", a.clients, key}) != 0 { return false }
+    if i := eco.peer_index(&policy, pub); i >= 0 {
+        eco.set_peer(&policy, pub, false)
+        ordered_remove(&policy.peers, i)
+        return eco.save_policy(path, &policy)
+    }
+    return true
+}
+
+toggle_server :: proc(a: ^App) {
+    if a.server != nil { stop_server(a); notice(a, "Server stopped") }
+    else if a.control.last == "" { start_server(a) }
+    else { notice(a, "Managed by another process") }
+}
+
+save :: proc(a: ^App, restart: bool) -> bool {
+    if !save_config(a.config_path, a.cfg) {
+        notice(a, "Check IP:port, absolute root and non-empty commands")
+        return false
+    }
+    notice(a, "Settings saved")
+    if restart && a.server != nil { stop_server(a); start_server(a) }
+    return true
+}
+
+ttl_labels :: [?]string{"1h", "6h", "24h", "No expiry"}
+grant_args :: proc(key, name: string, mask: u8, ttl: int) -> []string {
+    if mask == 0 || ttl < 0 || ttl >= len(ttl_labels) { return nil }
+    seconds := eco.PRESET_TTLS
+    args := make([]string, 6, context.temp_allocator)
+    args[0], args[1], args[2], args[3] = "access", "grant", key, name
+    args[4], args[5] = eco.rights_text(mask), fmt.tprintf("%d", seconds[ttl])
+    return args[:5] if ttl == 3 else args
+}
+
+dispatch :: proc(a: ^App, i: Intent) {
+    a.dirty = true
+    ok := true
+    switch i.kind {
+    case .Page:
+        a.page, a.scroll, a.refresh = Page(i.index), 0, 0
+        a.adding, a.settings, a.focus = false, false, nil
+        replace(&a.host, "")
+        replace(&a.peer, "")
+        replace(&a.grant, "")
+        return
+    case .New:
+        a.adding, a.scroll = true, 0
+        a.focus = &a.share if a.page == .Shares else &a.alias
+        return
+    case .Host:
+        replace(&a.host, i.key)
+        a.scroll = 0
+        return
+    case .Settings:
+        a.settings, a.scroll = !a.settings, 0
+        if a.settings {
+            replace(&a.draft_address, a.cfg.address)
+            replace(&a.draft_path, a.cfg.root if a.page == .Server else a.cfg.terminal)
+        }
+        return
+    case .Edit: a.focus = i.field; return
+    case .Hide: show(a, false); return
+    case .Quit: a.quit = true; return
+    case .Server: toggle_server(a); return
+    case .Login: a.login, ok = eco.autostart("disable" if a.login else "enable")
+    case .Auto:
+        a.cfg.server = !a.cfg.server
+        if !save(a, false) { a.cfg.server = !a.cfg.server }
+        return
+    case .RevokeView: ok = eco.policy_cli({"access","view",i.key,"revoke"}) == 0
+    case .Mode:
+        previous := a.cfg.mode
+        options := modes; a.cfg.mode = options[i.index]
+        if !save(a, true) { a.cfg.mode = previous }
+        return
+    case .Expose:
+        if a.server == nil && a.control.last != "" { notice(a, "External server is read-only here"); return }
+        was := a.cfg.mode
+        a.cfg.mode = "read" if a.server != nil && a.status.mode == "Run" else "run"
+        if !save(a, true) { a.cfg.mode = was; return }
+        if a.server == nil { start_server(a) }
+        return
+    case .Save:
+        old := a.cfg
+        if a.page == .Server { a.cfg.address, a.cfg.root = a.draft_address, a.draft_path }
+        else { a.cfg.terminal = a.draft_path }
+        if !save(a, a.page == .Server) { a.cfg = old; return }
+        if a.page == .Server { a.draft_address, a.draft_path = old.address, old.root }
+        else { a.draft_path = old.terminal }
+        a.settings, a.scroll = false, 0
+        return
+    case .Answer:
+        if !request(&a.control, i.key, s.GetTicks()) { notice(a, "Control request unavailable") }
+        return
+    case .Browse: s.ShowOpenFolderDialog(folder_callback, nil, a.window, nil, false); return
+    case .Add:
+        ok = eco.policy_cli({"share", "add", a.share, a.folder}) == 0
+        if ok {
+            replace(&a.grant, a.share)
+            a.adding, a.custom, a.scroll = false, false, 0
+            a.rights, a.ttl = eco.CAP_READ, 0
+            replace(&a.share, "")
+            replace(&a.folder, "")
+        }
+    case .Remove: ok = eco.policy_cli({"share", "remove", i.key}) == 0
+    case .Select:
+        replace(&a.peer, i.key)
+        replace(&a.grant, i.value)
+        a.rights, a.ttl, a.scroll = 1, 0, 0
+        if a.peer == "" {
+            if share := eco.find_share(&a.policy, a.grant); share != nil {
+                a.rights = share.mask
+                for ttl, j in eco.PRESET_TTLS { if ttl == share.ttl { a.ttl = j } }
+            }
+        } else if key, valid := eco.parse_peer(a.peer); valid {
+            if j := eco.rule_index(&a.policy, key, a.grant); j >= 0 {
+                a.rights = a.policy.rules[j].mask
+                if a.policy.rules[j].expiry == 0 { a.ttl = 3 }
+            }
+        }
+        a.custom = a.rights != eco.CAP_READ && a.rights != eco.CAP_READ|eco.CAP_WRITE
+        return
+    case .Access:
+        a.custom = i.index == 2
+        if !a.custom { a.rights = eco.CAP_READ if i.index == 0 else eco.CAP_READ|eco.CAP_WRITE }
+        return
+    case .Role: ok = eco.policy_cli({"access", "set", i.key, i.value}) == 0
+    case .Forget: ok = forget(a, i.key)
+    case .Right: a.rights ~= u8(1)<<uint(i.index); return
+    case .TTL: a.ttl = i.index; return
+    case .Preset:
+        durations := eco.PRESET_TTLS
+        ok = a.rights != 0 && eco.policy_cli({"share", "preset", i.value,
+             eco.rights_text(a.rights), fmt.tprintf("%d", durations[a.ttl])}) == 0
+    case .Grant:
+        args := grant_args(i.key, i.value, a.rights, a.ttl)
+        ok = len(args) > 0 && eco.policy_cli(args) == 0
+    case .Revoke: ok = eco.policy_cli({"access", "revoke", i.key, i.value}) == 0
+    case .Inspect: replace(&a.inspected, "" if a.inspected == i.key else i.key); return
+    case .Kill:
+        ok = eco.job_exists(i.key, "claimed") && !eco.job_exists(i.key, "status") &&
+             os.write_entire_file(fmt.tprintf("%s/cancel", i.key), "", {.Read_User,.Write_User}) == nil
+    case .Pair: query(a, .Pair, a.alias); return
+    case .Default: ok = eco.use_cli({"--default", i.key}) == 0
+    case .Control: query(a,.Control,i.key); return
+    case .View: query(a,.View,i.key); return
+    case .Agent: query(a, .Agent, i.key); return
+    case .Provider:
+        previous := a.cfg.agent
+        a.cfg.agent = Agent(i.index)
+        if !save(a, false) { a.cfg.agent = previous }
+        return
+    case .Shell: terminal(a, i.key, ""); return
+    case .Shares:
+        if a.task.process != nil { notice(a, "Finish or cancel the current request first"); return }
+        if a.request_host == i.key {
+            replace(&a.request_host, "")
+            replace(&a.result, "")
+            return
+        }
+        replace(&a.request_host, i.key)
+        replace(&a.request_name, "")
+        query(a, .Shares, i.key)
+        return
+    case .Request: query(a, .Request, i.key); return
+    case .PC: query(a,.PC,i.key); return
+    case .Scope:
+        if a.task.process != nil { notice(a, "Finish or cancel the current request first"); return }
+        if i.value == "clear" { ok = eco.host_cli({"scope", i.key}) == 0 }
+        else { ok = eco.valid_name(a.request_name) && eco.host_cli({"scope", i.key, a.request_name}) == 0 }
+        if ok {
+            replace(&a.request_host, "")
+            replace(&a.result, "")
+        }
+    case .Attach: terminal(a, i.key, i.value); return
+    case .Cancel: stop(&a.task.process); replace(&a.result, "Request canceled"); return
+    }
+    if ok {
+        #partial switch i.kind {
+        case .Preset, .Grant, .Remove, .Revoke, .Forget, .Role:
+            replace(&a.grant, "")
+            if i.kind == .Role || i.kind == .Forget { replace(&a.peer, "") }
+            a.scroll = 0
+        }
+    }
+    a.refresh = 0
+    notice(a, "Saved" if ok else "Action failed. Check the selection and permissions.")
+}

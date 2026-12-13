@@ -2,8 +2,12 @@ package eco
 
 import "core:crypto/ecdh"
 import "core:crypto/noise"
+import "core:fmt"
+import "core:os"
+import "core:strings"
 import "core:testing"
 import "core:time"
+import "deps:blake3"
 
 @(test)
 keepalives_cover_rotated_links :: proc(t: ^testing.T) {
@@ -116,4 +120,46 @@ identity_comparison_test :: proc(t: ^testing.T) {
     ecdh.public_key_bytes(&q, q_bytes[:])
     testing.expect(t, p_bytes != q_bytes)
     testing.expect(t, !ecdh.public_key_equal(&p, &q))
+}
+
+@(test)
+scoped_upload_checks_expiry_before_replacement :: proc(t: ^testing.T) {
+    dir, err := os.make_directory_temp("", "eco-upload-*", context.temp_allocator)
+    if !testing.expect(t, err == nil) { return }
+    defer _ = os.remove_all(dir)
+    if !testing.expect(t, os.make_directory(fmt.tprintf("%s/project", dir)) == nil) { return }
+    root := eco_root(strings.clone_to_cstring(dir, context.temp_allocator))
+    if !testing.expect(t, root >= 0) { return }
+    defer _ = eco_close(root)
+    grant := Grant{scope = "project", mask = CAP_READ | CAP_WRITE}
+    link := Link{scope = open_scope(root, grant), rights = grant.mask}
+    if !testing.expect(t, link.scope >= 0) { return }
+    defer close_fd(&link.scope)
+    server := Server{root = root, access = .Write}
+    target := fmt.tprintf("%s/project/data", dir)
+    for expired, i in ([2]bool{true, false}) {
+        if !testing.expect(t, os.write_entire_file(target, []byte{1}) == nil) { return }
+        stream := new_stream(&link, u32(i+1))
+        if !testing.expect(t, stream != nil) { return }
+        defer free_stream(&link.streams[0])
+        call := new(Server_Call)
+        call^ = {op = .Write, file = -1, parent = -1, input = -1, output = {-1, -1}}
+        defer dispose_call(call)
+        link.grant_expiry = u64(time.to_unix_seconds(time.now()))+60
+        open_operation(&server, stream, call, transmute([]byte)string("data"))
+        if !testing.expect(t, !call.done && call.file >= 0) { return }
+        receive_call(&server, stream, call, []byte{byte(Op.Upload), 2})
+        hash := call.hashing
+        digest := blake3.final(&hash)
+        commit: [1+len(digest)]byte
+        commit[0] = byte(Op.Commit)
+        copy(commit[1:], digest[:])
+        // A queued commit can outlive the grant checked at the start of the batch.
+        if expired { link.grant_expiry = 1 }
+        receive_call(&server, stream, call, commit[:])
+        testing.expect(t, call.done && call.committed == !expired)
+        bytes, read_err := os.read_entire_file(target, context.temp_allocator)
+        testing.expect(t, read_err == nil && len(bytes) == 1 && bytes[0] == (1 if expired else 2))
+        testing.expect(t, !os.exists(fmt.tprintf("%s/data", dir)))
+    }
 }

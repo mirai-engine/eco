@@ -1,0 +1,99 @@
+package tray
+
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:testing"
+import eco ".."
+
+@(test)
+config_roundtrip_and_failed_replacement :: proc(t: ^testing.T) {
+    dir, e := os.make_directory_temp("", "eco-tray-*", context.temp_allocator)
+    testing.expect(t, e == nil)
+    if e != nil { return }
+    defer _ = os.remove(dir)
+    path := fmt.tprintf("%s/tray.conf",dir)
+    defer _ = os.remove(path)
+    cfg, ok := parse_config("", dir)
+    testing.expect(t, ok && cfg.mode == "read" && !cfg.server && cfg.address == "0.0.0.0:8443")
+    testing.expect(t, save_config(path,cfg))
+    cfg.agent, cfg.mode, cfg.server = .GPT, "run", true
+    testing.expect(t, save_config(path,cfg))
+    bad := cfg
+    bad.root = "bad\nauto_start_server=true"
+    testing.expect(t, !save_config(path,bad))
+    text, err := eco.read_config(path)
+    parsed, valid := parse_config(string(text), dir)
+    testing.expect(t, err == nil && valid && parsed == cfg)
+    migrated := false
+    updated, accepted := parse_config(fmt.tprintf("%sauto_start_desktop=true\n",text),dir,&migrated)
+    testing.expect(t, accepted && migrated && updated == cfg)
+    for value in ([]string{"listen_addr=bad", "root_path=relative", "auto_start_server=1",
+                            "auto_start_desktop=YES", "access_mode=admin","unknown=yes",
+                            "agent_command=", "agent_command=claude --flag", "agent_command=sh",
+                            "agent_command=codex\nagent_command=gemini"}) {
+        _, accepted := parse_config(value, dir)
+        testing.expectf(t, !accepted, "accepted %s", value)
+    }
+}
+
+@(test)
+instance_lock_and_focus :: proc(t: ^testing.T) {
+    dir, e := os.make_directory_temp("", "eco-focus-*", context.temp_allocator)
+    testing.expect(t, e == nil)
+    if e != nil { return }
+    defer _ = os.remove(dir)
+    defer _ = os.remove(fmt.tprintf("%s/tray.lock", dir))
+    first, path := instance(dir)
+    defer _ = os.remove(path)
+    defer eco.close_fd(&first)
+    testing.expect(t, first >= 0 && !os.exists(path))
+    second, _ := instance(dir)
+    defer eco.close_fd(&second)
+    testing.expect(t, second < 0 && os.exists(path))
+}
+
+@(test)
+control_pairing_and_sessions :: proc(t: ^testing.T) {
+    ticket := "1234567890abcdef1234567890abcdef"
+    key := fmt.tprintf("%s%s",ticket,ticket)
+    row := fmt.tprintf("pending\t0123-4567\t%s\tguest\t127.0.0.1:23\t%s\n",key,ticket)
+    session := fmt.tprintf("session\t%s\tshare\tr\t0\t127.0.0.1:23\n", key)
+    text := fmt.tprintf("running\tRun\n%s%s%s",row,session,session)
+    status, ok := parse_status(text)
+    testing.expect(t, ok && status.mode == "Run" && status.sessions[key] == 2)
+    testing.expect_value(t, decision(status.pending, "guest"), fmt.tprintf("approve\t0123-4567@%s\tguest",ticket))
+    testing.expect_value(t, decision(status.pending, "deny"), fmt.tprintf("deny\t0123-4567@%s",ticket))
+    testing.expect_value(t, decision({}, "trusted"), "")
+    for bad in ([]string{"", "running\tBad\n", row, text[:len(text)-1],
+                          fmt.tprintf("running\tRun\n%s%s",row,row), "running\tRead\npending\t123\n"}) {
+        _, valid := parse_status(bad)
+        testing.expect(t, !valid)
+    }
+}
+
+@(test)
+ui_actions :: proc(t: ^testing.T) {
+    a := App{scroll=44}
+    dispatch(&a, {kind=.Page,index=1})
+    testing.expect(t, a.page == .Shares && a.scroll == 0)
+    dispatch(&a, {kind=.New})
+    testing.expect(t, a.adding && a.focus == &a.share)
+    dispatch(&a, {kind=.Page,index=2})
+    testing.expect(t, !a.adding && a.focus == nil)
+    dispatch(&a, {kind=.Right,index=5})
+    dispatch(&a, {kind=.Right,index=0})
+    dispatch(&a, {kind=.TTL,index=1})
+    args := grant_args("key","work",a.rights,a.ttl)
+    testing.expect_value(t, strings.join(args," ",context.temp_allocator), "access grant key work rg 21600")
+    testing.expect(t, len(grant_args("key","work",a.rights,3)) == 5)
+    testing.expect(t, len(grant_args("key","work",0,0)) == 0)
+    dispatch(&a, {kind=.Access,index=2})
+    testing.expect(t, a.custom && a.rights == eco.CAP_READ|eco.CAP_GPU)
+    dispatch(&a, {kind=.Access,index=1})
+    testing.expect(t, !a.custom && a.rights == eco.CAP_READ|eco.CAP_WRITE)
+    dispatch(&a, {kind=.Access,index=0})
+    testing.expect(t, !a.custom && a.rights == eco.CAP_READ)
+    dispatch(&a, {kind=.Quit})
+    testing.expect(t, a.quit)
+}

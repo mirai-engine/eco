@@ -750,5 +750,3 @@ int eco_bulk_socket(int fd) {
            setsockopt(entry->socket, SOL_SOCKET, SO_RCVTIMEO, (char *)&time, sizeof(time)) ||
            setsockopt(entry->socket, SOL_SOCKET, SO_SNDTIMEO, (char *)&time, sizeof(time)) ? -1 : 0;
 }
-
-int eco_scope_supported(void) { return 0; }

@@ -1,0 +1,86 @@
+name: Native release builds
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Odin and media libraries
+        run: |
+          test "$(uname -m)" = arm64
+          curl -fsSL --retry 3 -o odin.tar.gz https://github.com/odin-lang/Odin/releases/download/dev-2026-12/odin-macos-arm64-dev-2026-12.tar.gz
+          echo 'bb143e9cfcab34212fe431d40d8b728d75e6d1fd6491d7c0fa91cf97e07ec1fe  odin.tar.gz' | shasum -a 256 -c -
+          tar -xzf odin.tar.gz
+          dirname "$(find "$PWD" -type f -name odin -print -quit)" >> "$GITHUB_PATH"
+          brew install sdl3 sdl3_ttf ffmpeg
+      - name: Build and check Apple Silicon binaries
+        run: |
+          odin version
+          ./src/build.sh
+          ./src/build.sh desktop
+          ./src/build.sh viewer
+          ./src/build.sh tray
+          ./bin/eco help
+          otool -L bin/eco*
+          COPYFILE_DISABLE=1 tar -czf macos-arm64.tar.gz -C bin eco eco-tray eco-desktop eco-viewer.dylib
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: macos-arm64
+          path: macos-arm64.tar.gz
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Odin and media libraries
+        shell: pwsh
+        run: |
+          function Expand-Sdk($Repo, $Version, $File, $Digest) {
+              curl.exe -fsSL --retry 3 -o sdk.zip "https://github.com/$Repo/releases/download/$Version/$File"
+              if ($LASTEXITCODE -or (Get-FileHash sdk.zip).Hash -ne $Digest) { throw "Invalid $File" }
+              tar.exe -xf sdk.zip
+              if ($LASTEXITCODE) { throw "Cannot extract $File" }
+          }
+          Expand-Sdk odin-lang/Odin dev-2026-12 odin-windows-amd64-dev-2026-12.zip `
+              d2eb99e47200927217e45a7be8de807178bf635111ff43041795290fa2ddaea8
+          (Get-ChildItem -Recurse -Filter odin.exe | Select-Object -First 1).DirectoryName >> $env:GITHUB_PATH
+          Expand-Sdk libsdl-org/SDL release-3.4.22 SDL3-devel-3.4.22-VC.zip `
+              8e2abf2c6a0d91593b1cc9af6da5368f916da7fc8defae1bb1921247ba30954b
+          Expand-Sdk libsdl-org/SDL_ttf release-3.2.2 SDL3_ttf-devel-3.2.2-VC.zip `
+              67805c5babfc49ca0c56882dc9b8cabbcdd1e6f9edde10ddac91ddb38f3afb8c
+          ./src/install-media.ps1 -SdkDirectory "$PWD/ffmpeg"
+      - name: Build and check x64 binaries
+        shell: pwsh
+        run: |
+          $Vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          & "$Vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $Sdl = "$PWD/SDL3-3.4.22"
+          $Ttf = "$PWD/SDL3_ttf-3.2.2"
+          $env:INCLUDE = "$Sdl/include;$PWD/ffmpeg/include;$env:INCLUDE"
+          $env:LIB = "$Sdl/lib/x64;$Ttf/lib/x64;$PWD/ffmpeg/lib;$env:LIB"
+          odin version
+          ./src/build-windows.ps1
+          ./src/build-windows.ps1 -Tray
+          ./src/build-windows.ps1 -Desktop
+          ./src/build-windows.ps1 -Viewer
+          Copy-Item "$Sdl/lib/x64/*.dll", "$Ttf/lib/x64/*.dll", src/install-media.ps1 bin
+          Copy-Item "$Sdl/LICENSE.txt" bin/SDL3-LICENSE.txt
+          Copy-Item "$Ttf/LICENSE.txt" bin/SDL3_ttf-LICENSE.txt
+          ./bin/eco.exe help
+          if ($LASTEXITCODE) { throw 'CLI check failed' }
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: windows-amd64
+          path: bin/*
+          if-no-files-found: error

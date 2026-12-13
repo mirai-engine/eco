@@ -1,0 +1,301 @@
+package tray
+
+import "core:fmt"
+import "core:mem/virtual"
+import "core:os"
+import "core:strings"
+import "core:unicode/utf8"
+import s "vendor:sdl3"
+import t "vendor:sdl3/ttf"
+import eco ".."
+
+Page :: enum {Server, Shares, Devices}
+App :: struct {
+    home, config_path, clients, server_key, client_key, desktop_path, focus_path: string,
+    cfg: Config,
+    window: ^s.Window,
+    renderer: ^s.Renderer,
+    canvas: ^s.Texture,
+    engine: ^t.TextEngine,
+    fonts: [3]^t.Font,
+    icon: Icon,
+    visible, dirty, quit, login, selected: bool,
+    control: Control,
+    status: Status,
+    server, helper: ^s.Process,
+    hosts: []eco.Host,
+    current: string,
+    policy: eco.Sharing,
+    peers: []eco.Trust_Entry,
+    peer_by_address: map[string]string,
+    paired: map[string]bool,
+    jobs: []Job,
+    load_error: string,
+    refresh, focus_check: u64,
+    task: Task,
+    message, result, address, alias, share, folder, peer, grant, inspected: string,
+    request_host, request_name: string,
+    host, draft_address, draft_path: string,
+    adding, custom, settings: bool,
+    notice_until: u64,
+    rights: u8,
+    ttl: int,
+    page: Page,
+    focus: ^string,
+    width, height, scroll, bottom, mx, my, top: int,
+    hits: [dynamic]Hit,
+    scale, window_scale: f32,
+}
+
+replace :: proc(dst: ^string, value: string) {
+    next := strings.clone(value)
+    delete(dst^)
+    dst^ = next
+}
+
+notice :: proc(a: ^App, message: string) {
+    replace(&a.message, message)
+    a.notice_until = s.GetTicks()+4000
+    a.dirty = true
+}
+
+show :: proc(a: ^App, visible: bool) {
+    if visible {
+        _ = s.ShowWindow(a.window)
+        _ = s.RestoreWindow(a.window)
+        _ = s.RaiseWindow(a.window)
+    } else {
+        _ = s.HideWindow(a.window)
+        a.focus, a.hits = nil, nil
+    }
+    a.visible, a.dirty, a.refresh = visible, true, 0
+}
+
+folder_callback :: proc "c" (data: rawptr, files: [^]cstring, filter: i32) {
+    if files == nil || files[0] == nil { return }
+    event: s.Event
+    event.type = .USER
+    event.user.code = -1
+    event.user.data1 = s.strdup(files[0])
+    if !s.PushEvent(&event) { s.free(event.user.data1) }
+}
+
+edit :: proc(a: ^App, text: string, back := false) {
+    if a.focus == nil || !eco.valid_field(text) { return }
+    value := "" if a.selected else a.focus^
+    if back && value != "" {
+        _, n := utf8.decode_last_rune(value)
+        value = value[:len(value)-n]
+    }
+    if len(value)+len(text) > 4096 { return }
+    replace(a.focus, fmt.tprintf("%s%s", value, text))
+    a.selected, a.dirty = false, true
+}
+
+// SDL window coordinates already include pixel density on macOS and Wayland.
+scale_window :: proc(a: ^App) {
+    density := s.GetWindowPixelDensity(a.window)
+    next := max(1.0, s.GetWindowDisplayScale(a.window)/max(1.0,density))
+    if next == a.window_scale { return }
+    w,h: i32
+    _ = s.GetWindowSize(a.window, &w, &h)
+    ratio := next / max(1.0,a.window_scale)
+    a.window_scale = next
+    _ = s.SetWindowMinimumSize(a.window, i32(700*next), i32(460*next))
+    if ratio != 1 { _ = s.SetWindowSize(a.window, i32(f32(w)*ratio), i32(f32(h)*ratio)) }
+    a.dirty = true
+}
+
+handle :: proc(a: ^App, e: ^s.Event) {
+    #partial switch e.type {
+    case .QUIT: a.quit = true
+    case .WINDOW_CLOSE_REQUESTED: show(a, false)
+    case .WINDOW_DISPLAY_SCALE_CHANGED: scale_window(a)
+    case .WINDOW_RESIZED, .WINDOW_PIXEL_SIZE_CHANGED, .WINDOW_EXPOSED: a.dirty = true
+    case .USER:
+        if e.user.code == -1 {
+            if e.user.data1 != nil {
+                replace(&a.folder, string(cstring(e.user.data1)))
+                s.free(e.user.data1)
+                a.dirty = true
+            }
+        } else { quick(a, int(e.user.code)) }
+    case .MOUSE_MOTION:
+        a.mx, a.my = int(e.motion.x/a.window_scale), int(e.motion.y/a.window_scale)
+        a.dirty = true
+    case .MOUSE_WHEEL:
+        a.scroll = clamp(a.scroll-int(e.wheel.y*48), 0, a.bottom)
+        a.dirty = true
+    case .MOUSE_BUTTON_DOWN:
+        if e.button.button != 1 { return }
+        a.focus, a.selected, a.dirty = nil, false, true
+        for hit in a.hits {
+            if inside(hit.rect, int(e.button.x/a.window_scale), int(e.button.y/a.window_scale)) {
+                dispatch(a, hit.intent)
+                break
+            }
+        }
+    case .KEY_DOWN:
+        ctrl := e.key.mod & (s.KMOD_CTRL | s.KMOD_GUI) != {}
+        switch e.key.key {
+        case s.K_ESCAPE:
+            if a.focus != nil { a.focus, a.dirty = nil, true }
+            else if a.settings { dispatch(a, {kind=.Settings}) }
+            else if a.adding || a.host != "" || a.peer != "" || a.grant != "" {
+                dispatch(a, {kind=.Page,index=int(a.page)})
+            } else { show(a, false) }
+        case s.K_Q: if ctrl { a.quit = true }
+        case s.K_BACKSPACE: edit(a, "", true)
+        case s.K_RETURN: a.focus, a.dirty = nil, true
+        case s.K_A: if ctrl && a.focus != nil { a.selected, a.dirty = true, true }
+        case s.K_V:
+            if ctrl && a.focus != nil {
+                clip := s.GetClipboardText()
+                if clip != nil { edit(a, string(cstring(clip))); s.free(clip) }
+            }
+        }
+    case .TEXT_INPUT: edit(a, string(e.text.text))
+    }
+}
+
+load_data :: proc(a: ^App) {
+    a.login, _ = eco.autostart("status")
+    hosts, valid := eco.load_hosts(fmt.tprintf("%s/hosts.conf", a.home))
+    a.hosts = hosts[:]
+    data, _ := eco.read_config(fmt.tprintf("%s/current", a.home), 132)
+    a.current = strings.trim_space(string(data))
+    a.load_error = ""
+    if !valid { a.load_error = "Invalid hosts.conf" }
+    if a.visible && (a.page == .Shares || a.page == .Devices) {
+        a.policy, valid = eco.load_policy(eco.policy_path())
+        if !valid { a.load_error = "Invalid policy" }
+        a.peers, valid = eco.trust_load(a.clients)
+        if !valid { a.load_error = "Invalid trust store" }
+        a.peer_by_address = make(map[string]string, context.temp_allocator)
+        a.paired = make(map[string]bool, context.temp_allocator)
+        pins, loaded := eco.trust_load(eco.servers_path())
+        if !loaded { a.load_error = "Invalid server list" }
+        now := eco.unix_now()
+        known := make(map[[32]byte]bool,context.temp_allocator)
+        for &peer in a.peers { if eco.trust_active(&peer,now) { known[peer.key] = true } }
+        for &pin in pins {
+            if known[pin.key] && eco.trust_active(&pin,now) {
+                a.peer_by_address[eco.trust_label(&pin)] = eco.hex_key(pin.key)
+            }
+        }
+        for h in a.hosts {
+            if key := a.peer_by_address[h.address]; key != "" { a.paired[key] = true }
+        }
+        a.jobs = list_jobs(a.home)
+    }
+}
+
+run :: proc(a: ^App) {
+    snapshot, frame: virtual.Arena
+    defer virtual.arena_destroy(&snapshot)
+    defer virtual.arena_destroy(&frame)
+    context.temp_allocator = virtual.arena_allocator(&frame)
+    _ = s.StartTextInput(a.window)
+    when ODIN_OS == .Linux { a.icon.item = eco_sni_open() }
+    defer destroy_icon(&a.icon)
+    defer stop(&a.task.process)
+    defer stop_server(a)
+    if a.cfg.server { start_server(a) }
+    for !a.quit && eco.eco_stopping() == 0 {
+        now := s.GetTicks()
+        if a.message != "" && now >= a.notice_until { notice(a, "") }
+        when ODIN_OS == .Linux {
+            action := eco_sni_poll(a.icon.item)
+            if action > 0 { quick(a, int(action)) }
+            if a.icon.item == nil && !a.visible && a.icon.color == 0 { show(a, true) }
+        }
+        watch_children(a)
+        poll_task(a)
+        poll_control(a, now)
+        if now >= a.focus_check {
+            if os.remove(a.focus_path) == nil { show(a, true) }
+            a.focus_check = now+200
+        }
+        if now >= a.refresh {
+            context.temp_allocator = virtual.arena_allocator(&snapshot)
+            free_all(context.temp_allocator)
+            load_data(a)
+            context.temp_allocator = virtual.arena_allocator(&frame)
+            a.refresh, a.dirty = now+1500, true
+        }
+        if a.dirty {
+            a.hits = nil
+            free_all(context.temp_allocator)
+            a.status, _ = parse_status(a.control.last)
+            a.dirty = false
+            update_icon(a)
+            if a.visible { draw(a) }
+        }
+        event: s.Event
+        if s.WaitEventTimeout(&event, 20 if a.control.fd >= 0 || a.visible else 80) { handle(a, &event) }
+    }
+}
+
+init_config :: proc(a: ^App) -> bool {
+    home, err := os.user_home_dir(context.temp_allocator)
+    if err != nil { return false }
+    a.config_path = fmt.tprintf("%s/tray.conf", a.home)
+    data, e := eco.read_config(a.config_path, 32768)
+    if e != nil && e != .Not_Exist { return false }
+    migrated := false
+    cfg, valid := parse_config(string(data), home, &migrated)
+    if !valid || (e == .Not_Exist || migrated) && !save_config(a.config_path,cfg) { return false }
+    a.cfg = cfg
+    for field in ([]^string{&a.cfg.address, &a.cfg.root, &a.cfg.terminal}) {
+        field^ = strings.clone(field^)
+    }
+    a.clients = fmt.tprintf("%s/clients", a.home)
+    a.server_key = fmt.tprintf("%s/server.key", a.home)
+    a.client_key = eco.env("ECO_KEY")
+    if a.client_key == "" { a.client_key = fmt.tprintf("%s/client.key", a.home) }
+    control := eco.env("ECO_CONTROL_SOCKET")
+    when ODIN_OS == .Windows {
+        prefix := eco.default_pipe_name()
+        if control == "" { control = fmt.tprintf("%s-control", prefix) }
+        a.desktop_path = fmt.tprintf("%s-desktop", prefix)
+    } else {
+        if control == "" { control = fmt.tprintf("%s/control", a.home) }
+        a.desktop_path = fmt.tprintf("%s/desktop.sock", a.home)
+    }
+    a.control.path, a.control.fd = z(control), -1
+    return eco.valid_local_path(control)
+}
+
+main :: proc() {
+    a := App{home = eco.eco_home(), dirty = true, rights = 1}
+    if !os.is_absolute_path(a.home) { os.exit(eco.error_exit("Expected an absolute ECO_HOME")) }
+    when ODIN_OS != .Windows {
+        if eco.eco_check_private_dir(z(a.home)) != 1 {
+            os.exit(eco.error_exit("ECO_HOME must be a private directory (0700)"))
+        }
+    }
+    lock, focus := instance(a.home)
+    if lock < 0 { return }
+    defer eco.close_fd(&lock)
+    a.focus_path = focus
+    if !init_config(&a) { os.exit(eco.error_exit("Invalid tray.conf or control path")) }
+    _ = s.SetHint(s.HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0")
+    if !s.Init({.VIDEO}) || !t.Init() { os.exit(eco.error_exit("SDL startup failed", s.GetError())) }
+    defer s.Quit()
+    defer t.Quit()
+    eco.eco_install_signals()
+    if !s.CreateWindowAndRenderer("Eco Control", 820, 680, {.HIDDEN, .RESIZABLE, .HIGH_PIXEL_DENSITY},
+                                  &a.window, &a.renderer) { os.exit(eco.error_exit("Window failed", s.GetError())) }
+    defer s.DestroyWindow(a.window)
+    defer s.DestroyRenderer(a.renderer)
+    defer if a.canvas != nil { s.DestroyTexture(a.canvas) }
+    scale_window(&a)
+    if a.window_scale > 1 { _ = s.SetWindowPosition(a.window, s.WINDOWPOS_CENTERED, s.WINDOWPOS_CENTERED) }
+    a.engine = t.CreateRendererTextEngine(a.renderer)
+    defer t.DestroyRendererTextEngine(a.engine)
+    if a.engine == nil || !open_fonts(&a) { os.exit(eco.error_exit("Cannot open UI font", s.GetError())) }
+    defer for font in a.fonts { t.CloseFont(font) }
+    if !init_icon(&a) { os.exit(eco.error_exit("Cannot load Eco artwork", s.GetError())) }
+    if len(os.args) < 2 || os.args[1] != "--hidden" { show(&a, true) }
+    run(&a)
+}

@@ -2,6 +2,7 @@ package eco
 
 import "base:runtime"
 import "core:c"
+import "core:fmt"
 import "core:crypto"
 import "core:crypto/ecdh"
 import "core:crypto/noise"
@@ -43,8 +44,8 @@ foreign platform {
     eco_rename :: proc(dir: c.int, from, to: cstring) -> c.int ---
     eco_remove :: proc(dir: c.int, name: cstring) -> c.int ---
     eco_sync :: proc(fd: c.int) -> c.int ---
-    eco_spawn :: proc(args: [^]cstring, fds: [^]c.int, workdir: c.int, input: ^c.int, scope: c.int) -> c.int ---
-    eco_spawn_pty :: proc(args: [^]cstring, fd: ^c.int, workdir: c.int, rows, cols: u16, scope: c.int) -> c.int ---
+    eco_spawn :: proc(args: [^]cstring, fds: [^]c.int, workdir: c.int, input: ^c.int, scope, allow_gpu, writable: c.int) -> c.int ---
+    eco_spawn_pty :: proc(args: [^]cstring, fd: ^c.int, workdir: c.int, rows, cols: u16, scope, allow_gpu, writable: c.int) -> c.int ---
     eco_terminal_resize :: proc(fd: c.int, rows, cols: u16) -> c.int ---
     eco_terminal_size :: proc(fd: c.int, rows, cols: ^u16) -> c.int ---
     eco_terminal_restore :: proc() ---
@@ -84,6 +85,8 @@ MAX_PACKET :: 1200
 KCP_MTU :: MAX_PACKET - HEADER_SIZE - noise.TAG_SIZE
 KCP_OVERHEAD :: 24
 MESSAGE_MAX :: KCP_MTU - KCP_OVERHEAD
+// A message with its two-byte length on a local stream.
+FRAME_MAX :: MESSAGE_MAX+2
 COMMAND_SPEC_MAX :: 128*1024
 COMMAND_SIZE_ERROR :: "command arguments and working directory exceed 128 KiB"
 STREAM_MAX :: 16
@@ -99,7 +102,7 @@ POLL_CLOSED :: 8 | 16 | 32
 
 Packet_Kind :: enum u8 {
     Hello = 1, Welcome, Data, Path_Challenge, Path_Response, Confirm, Keepalive, Close, Query, Query_Result,
-    Pair, Pair_Reply, Desktop_Frame, Stream_Alive,
+    Pair, Pair_Reply, Desktop_Frame, Stream_Alive, Desktop_IDR,
 }
 
 Record :: struct {
@@ -122,6 +125,7 @@ Link :: struct {
     born, seen: time.Tick,
     verified, closing: bool,
     scope: c.int,
+    binding: Binding,
     grant_expiry: u64,
     rights: u8,
     confined: bool,
@@ -186,7 +190,7 @@ parse_header :: proc(data: []byte) -> (Record, bool) {
     }
     kind := Packet_Kind(data[4])
     id, nonce := get_u64(data[8:]), get_u64(data[16:])
-    if kind < .Hello || kind > .Stream_Alive || id == 0 {
+    if kind < .Hello || kind > .Desktop_IDR || id == 0 {
         return {}, false
     }
     return {kind, id, nonce}, true
@@ -345,9 +349,8 @@ connect_link :: proc(udp: net.UDP_Socket, endpoint: net.Endpoint, own: ^ecdh.Pri
     return false
 }
 
-accept_link :: proc(udp: net.UDP_Socket, from: net.Endpoint, packet: []byte, header: Record,
-                    own: ^ecdh.Private_Key, clients: string, root: c.int,
-                    policy: ^Policy) -> ^Link {
+accept_link :: proc(server: ^Server, from: net.Endpoint, packet: []byte, header: Record) -> ^Link {
+    udp, own := server.udp, &server.own
     if header.nonce != 0 || len(packet) < HELLO_MIN || len(packet) > HELLO_MAX { return nil }
     handshake: noise.Handshake_State
     defer noise.handshake_reset(&handshake)
@@ -355,24 +358,22 @@ accept_link :: proc(udp: net.UDP_Socket, from: net.Endpoint, packet: []byte, hea
     decoded: [1+CAP_MAX]byte
     early, status := noise.handshake_read_message(&handshake, packet[HEADER_SIZE:], decoded[:])
     if status != .Handshake_Pending || len(early) == 0 || early[0] > 1 { return nil }
-    client: [32]byte
-    ecdh.public_key_bytes(&handshake.rs, client[:])
-    if !trust_permits(clients, client[:]) { return nil }
-    grant, permitted := verify_capability(policy, &handshake.rs, early[1:])
-    if !permitted { return nil }
-    scope := open_scope(root, grant)
-    if scope < 0 { return nil }
+    binding: Binding
+    grant, scope := authorize(server, &handshake.rs, early[1:], &binding, early[0] == 0)
+    if scope < 0 && (grant.scope == "" || grant.mask != 0) { return nil }
     link := new(Link)
     link.scope, link.rights, link.grant_expiry = scope, grant.mask, grant.expiry
-    link.confined = grant.scope != "." && grant.mask & CAP_RUN != 0
-    if link.confined { link.scope_key = scope_key(grant.scope) }
+    link.confined = grant.scope != "."
+    if binding.length > 0 {
+        link.scope_key = scope_key(fmt.tprintf("share\x00%s\x00%s", binding_name(&binding), grant.scope))
+    } else if link.confined { link.scope_key = scope_key(grant.scope) }
     link.id, link.udp, link.remote = header.id, udp, from
-    link.client_key = client
+    link.client_key, link.binding = binding.key, binding
     link.hello_len = copy(link.client_hello[:], packet)
     write_header(link.server_hello[:], .Welcome, header.id, 0)
     reply, result := noise.handshake_write_message(&handshake, early[:1], link.server_hello[HEADER_SIZE:])
     if result != .Handshake_Complete || noise.handshake_split(&handshake, &link.cipher) != .Ok {
-        _ = eco_close(link.scope)
+        close_fd(&link.scope)
         free(link)
         return nil
     }
@@ -477,6 +478,7 @@ receive_record :: proc(link: ^Link, header: Record, from: net.Endpoint, packet, 
         return nil
     }
     if header.kind == (.Query if accept_new else .Query_Result) { return plain }
+    if accept_new && header.kind == .Desktop_IDR { return plain }
     if !accept_new && header.kind == .Desktop_Frame { return plain }
     if !accept_new && header.kind == .Stream_Alive && len(plain) == 4 {
         if stream := find_stream(link, get_u32(plain)); stream != nil {
