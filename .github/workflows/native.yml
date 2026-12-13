@@ -28,6 +28,7 @@ jobs:
           ./src/build.sh viewer
           ./src/build.sh tray
           ./bin/eco help
+          python3 -B src/pty_job_test.py
           otool -L bin/eco*
           COPYFILE_DISABLE=1 tar -czf macos-arm64.tar.gz -C bin eco eco-tray eco-desktop eco-viewer.dylib
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

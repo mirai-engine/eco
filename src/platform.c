@@ -10,6 +10,8 @@
 #include <sys/event.h>
 #include <limits.h>
 #include <util.h>
+// Darwin exports this in libSystem but omits it from the public pthread header.
+extern int pthread_fchdir_np(int fd);
 #else
 #include <pty.h>
 #endif
@@ -247,25 +249,27 @@ static int job_socket(const char *dir, const char *name, int listening) {
     fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) goto done;
     int result = eco_fd_setup(fd, 1);
+#if defined(__APPLE__)
+    // Resolve long socket paths against the open directory on this thread only.
+    if (relative && pthread_fchdir_np(directory) < 0) {
+        close(fd);
+        fd = -1;
+        goto done;
+    }
+#endif
     if (result == 0 && listening) {
         mode_t previous = umask(0077);
-#if defined(__APPLE__)
-        result = relative ? bindat(directory, fd, (struct sockaddr *)&address, sizeof(address))
-                          : bind(fd, (struct sockaddr *)&address, sizeof(address));
-#else
         result = bind(fd, (struct sockaddr *)&address, sizeof(address));
-#endif
         umask(previous);
         if (result == 0) result = listen(fd, 8);
     } else if (result == 0) {
-#if defined(__APPLE__)
-        result = relative ? connectat(directory, fd, (struct sockaddr *)&address, sizeof(address))
-                          : connect(fd, (struct sockaddr *)&address, sizeof(address));
-#else
         result = connect(fd, (struct sockaddr *)&address, sizeof(address));
-#endif
     }
+#if defined(__APPLE__)
+    if (relative && pthread_fchdir_np(-1) < 0) result = -1;
+#else
     (void)relative;
+#endif
     if (result < 0) {
         close(fd);
         fd = -1;
