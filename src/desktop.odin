@@ -1,13 +1,11 @@
 package eco
 
 import "core:c"
-import "core:net"
 import "core:time"
 import dw "desktop_wire"
 
 DESKTOP_STREAM_MAX :: dw.DESKTOP_STREAM_MAX
 DESKTOP_TIMEOUT :: 8*time.Second
-RELAY_FPS_MAX :: 30
 
 #assert(int(Op.Desktop_Capture) == int(dw.Call.Capture) && int(Op.Desktop_Stream) == int(dw.Call.Stream) &&
         int(Op.Desktop_Input) == int(dw.Call.Input) && int(Op.Desktop_Query) == int(dw.Call.Query) &&
@@ -28,8 +26,6 @@ Desktop_Call :: struct {
     response_len, offset: int,
     deadline, next_capture: time.Tick,
     interval: time.Duration,
-    relay: net.Endpoint,
-    requested_fps, requested_kbps: int,
     frame_id, timestamp: u32,
     codec: dw.Codec,
     flags: byte,
@@ -125,10 +121,8 @@ open_desktop :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body:
     if video {
         server.desktop_stream = stream
         desktop.video_slot = &server.desktop_stream
-        desktop.requested_fps = int(body[0])
-        desktop.relay = server.relay
-        if desktop.codec != .Mjpeg { desktop.requested_kbps = int(dw.get_u32(request[8:])) }
-        update_video_rate(desktop)
+        fps := time.Duration(body[0])
+        desktop.interval = (time.Second + fps - 1) / fps
     }
     if call.op == .Desktop_Capture || call.op == .Desktop_Query { stream.bulk = true }
     begin_desktop_request(desktop)
@@ -152,28 +146,6 @@ dispose_desktop :: proc(desktop: ^Desktop_Call) {
     free(desktop)
 }
 
-// Only adjust the helper request between frames. A stream can migrate without reopening.
-update_video_rate :: proc(d: ^Desktop_Call) {
-    link := d.video_slot^^.link
-    fps := d.requested_fps
-    if d.relay.port != 0 && same_endpoint(link.remote, d.relay) {
-        fps = min(fps, RELAY_FPS_MAX)
-    }
-    interval := (time.Second + time.Duration(fps-1)) / time.Duration(fps)
-    if interval == d.interval { return }
-    if d.next_capture != {} {
-        d.next_capture = time.tick_add(d.next_capture, interval-d.interval)
-    }
-    d.interval = interval
-    if d.codec != .Mjpeg {
-        // Preserve bits per frame while respecting the encoder's minimum rate.
-        kbps := max(100, d.requested_kbps * fps / d.requested_fps)
-        d.request[4+5] = byte(fps)
-        dw.put_u32(d.request[4+8:], u32(kbps))
-        d.force = true
-    }
-}
-
 begin_desktop_request :: proc(desktop: ^Desktop_Call) {
     now := time.tick_now()
     desktop.phase = .Write_Request
@@ -185,9 +157,7 @@ begin_desktop_request :: proc(desktop: ^Desktop_Call) {
             desktop.force = false
         }
         desktop.timestamp = tick_ms()
-        relayed := desktop.relay.port != 0 &&
-                   same_endpoint(desktop.video_slot^^.link.remote, desktop.relay)
-        if relayed || desktop.next_capture == {} ||
+        if desktop.next_capture == {} ||
            time.tick_since(desktop.next_capture) >= desktop.interval {
             desktop.next_capture = now
         }
@@ -206,7 +176,6 @@ desktop_poll_mask :: proc(desktop: ^Desktop_Call) -> c.int {
 pump_desktop :: proc(stream: ^Stream, call: ^Server_Call) -> bool {
     desktop := call.desktop
     if desktop.phase == .Waiting {
-        if desktop.video_slot != nil { update_video_rate(desktop) }
         if desktop.control || time.tick_since(desktop.next_capture) < 0 { return false }
         begin_desktop_request(desktop)
     }

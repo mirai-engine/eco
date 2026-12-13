@@ -1,5 +1,5 @@
 [Unit]
-Description=Eco UDP rendezvous and encrypted packet relay
+Description=Eco UDP rendezvous for paired devices
 After=network.target
 
 [Service]

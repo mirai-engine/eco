@@ -2,6 +2,7 @@
 
 Run a separate Eco process for each host and scope you want an MCP client to use. It speaks
 MCP 2025-06-18 over standard input and output. No provider SDK or additional runtime is needed.
+All nine tools require a direct path. Check `eco --host lab route` for `udp` before use.
 
 1. Use an existing [paired host and share](README.md). Check the selection and permissions
    with `eco --host lab --share work whoami` and `eco --host lab shares`.

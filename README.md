@@ -39,9 +39,10 @@ run with the server account's privileges unless a scoped execution grant applies
 
 ## Connect across networks
 
-Eco prefers a direct connection. For paired machines on separate networks you can run an
-[optional Eco relay](src/relay.md) on your own server. It introduces peers and forwards
-encrypted packets when the direct route fails. Local connections need no infrastructure.
+Eco sends session traffic directly between paired computers. Local connections need no
+infrastructure. Across IPv4 networks an [optional coordinator](src/relay.md) helps the peers
+try UDP hole punching. Add `--map` when configuring it to request a temporary UDP port via
+PCP or NAT-PMP. If no direct path works, the connection fails.
 
 ## Use ECO from an agent
 

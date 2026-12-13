@@ -83,6 +83,8 @@ paced_output :: proc(link: ^Link, data: []byte) {
 drain_pacer :: proc(link: ^Link) -> bool {
     pacer := link.pacer
     if pacer == nil || pacer.count == 0 { return false }
+    // Queued bulk data belongs to direct-only streams, even after their calls finish.
+    if using_relay(link) { release_pacer(link); return false }
     refill(pacer)
     for pacer.count > 0 {
         packet := &pacer.queued[pacer.first]

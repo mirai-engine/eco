@@ -149,11 +149,11 @@ resolve_target :: proc(alias, share: string, selecting: bool) -> (t: Target, ok:
     }
     if alias != "" || t.share != "" || env("ECO_RELAY") != "" {
         // Include the credentials so a new pin, identity or signed grant cannot reuse a daemon.
-        format :: "%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%t\x00%s\x00%s\x00%s"
+        format :: "%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%t\x00%s\x00%s\x00%s\x00%t\x00%t"
         id := scope_key(fmt.tprintf(format,
                         t.name, t.address, t.key, t.identity, t.share, t.pin, env("ECO_CAPABILITY"),
                         env("ECO_LAN") != "0", env("ECO_RELAY"), env("ECO_RELAY_PEER"),
-                        env("ECO_RELAY_ONLY")))
+                        env("ECO_RELAY_ONLY"), TERMINAL_RELAY, env("ECO_PORTMAP") == "1"))
         suffix := hex_key(id)[:24]
         when ODIN_OS == .Windows {
             t.socket = fmt.tprintf("%s-%s", default_pipe_name(), suffix)

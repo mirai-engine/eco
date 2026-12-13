@@ -281,6 +281,13 @@ open_call :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, message:
         stream.link.binding.checked = {}
         return
     }
+    if !relay_allows(message) {
+        if using_relay(stream.link) {
+            fail_call(stream, call, DIRECT_REQUIRED)
+            return
+        }
+        stream.direct_only = true
+    }
     call.op = Op(message[0])
     body := message[1:]
     if call.op != .Command_Spec {
@@ -606,7 +613,8 @@ pump_call :: proc(stream: ^Stream, call: ^Server_Call, buffer: []byte) -> bool {
 
 process_stream :: proc(server: ^Server, slot: ^^Stream) -> bool {
     stream := slot^
-    if time.tick_since(stream.last_seen) >= ACTIVE_TIMEOUT {
+    if (stream.direct_only && using_relay(stream.link)) ||
+       time.tick_since(stream.last_seen) >= ACTIVE_TIMEOUT {
         close_server_stream(slot)
         return false
     }
@@ -759,6 +767,9 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
         if eco_fd_setup(wan_fd, 1) < 0 { return error_exit("cannot configure relay socket") }
         sockets[1], socket_count = wan, 2
     }
+    mapping: Port_Map
+    if env("ECO_PORTMAP") == "1" { relay.mapping = &mapping }
+    defer portmap_close(&mapping)
     registration: Relay_Dial
     last_direct: time.Tick
     defer relay_clear(&registration)
@@ -828,6 +839,7 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
                     relay_input(&registration, buffer[:n], clients)
                     continue
                 }
+                if !TERMINAL_RELAY && same_endpoint(from, relay.endpoint) { continue }
                 receive_server(&server, sock, buffer[:n], scratch[:], from)
             }
         }
@@ -852,7 +864,7 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
         for &link in server.links {
             if link == nil { continue }
             if relay.endpoint.port != 0 && link.verified &&
-               !same_endpoint(link.remote, relay.endpoint) &&
+               !using_relay(link) &&
                (last_direct == {} || time.tick_diff(last_direct, link.seen) > 0) {
                 last_direct = link.seen
             }

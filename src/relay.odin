@@ -10,12 +10,32 @@ import "core:os"
 import "core:strings"
 import "core:time"
 
-// Relay control uses its own Noise IK transcript and counters. Payload datagrams keep
-// the end-to-end session ID and travel byte-for-byte between two verified UDP endpoints.
+// Standard builds only introduce peers. This switch also gates the hub and path migration.
+TERMINAL_RELAY :: #config(ECO_TERMINAL_RELAY, false)
+
 Relay_Config :: struct {
     endpoint: net.Endpoint,
     key: ecdh.Public_Key,
     only: bool,
+    mapping: ^Port_Map,
+}
+
+DIRECT_REQUIRED :: "requires a direct connection (relay supports terminals only)"
+
+using_relay :: proc(link: ^Link) -> bool {
+    return link.relay.port != 0 && same_endpoint(link.remote, link.relay)
+}
+
+// Only the endpoints can classify encrypted KCP requests, including long commands.
+relay_allows :: proc(message: []byte) -> bool {
+    if len(message) == 0 { return false }
+    op := Op(message[0])
+    if op == .Command_Spec {
+        if len(message) != 6 { return false }
+        inner := Op(message[1])
+        return inner == .Run || inner == .Tty || inner == .Start
+    }
+    return op == .Ping || op == .Run || op == .Tty || job_op(op)
 }
 
 relay_config :: proc() -> (Relay_Config, bool) {
@@ -29,6 +49,7 @@ relay_for_endpoint :: proc(ep: net.Endpoint) -> (Relay_Config, bool) {
 }
 
 parse_relay :: proc(address, pin, mode: string) -> (cfg: Relay_Config, ok: bool) {
+    if !TERMINAL_RELAY && mode == "1" { return {}, false }
     if mode != "" && mode != "0" && mode != "1" { return {}, false }
     cfg.only = mode == "1"
     if address == "" && pin == "" { return cfg, !cfg.only }
@@ -53,12 +74,18 @@ load_relay_settings :: proc() -> bool {
         data, err := read_config(fmt.tprintf("%s/relay.conf", home), 192)
         if err == nil {
             line := strings.trim_space(string(data))
-            parts := strings.split_n(line, "\t", 3, context.temp_allocator)
+            parts := strings.split_n(line, "\t", 4, context.temp_allocator)
+            if len(parts) == 3 && parts[2] == "map" {
+                if env("ECO_PORTMAP") == "" && os.set_env("ECO_PORTMAP", "1") != nil { return false }
+                parts = parts[:2]
+            }
             if len(parts) != 2 || !valid_field(parts[0]) || !valid_field(parts[1]) ||
                os.set_env("ECO_RELAY", parts[0]) != nil ||
                os.set_env("ECO_RELAY_PEER", parts[1]) != nil { return false }
         } else if err != .Not_Exist { return false }
     }
+    mapping := env("ECO_PORTMAP")
+    if mapping != "" && mapping != "1" && mapping != "0" { return false }
     _, ok := relay_config()
     return ok
 }
@@ -70,7 +97,8 @@ relay_settings :: proc(args: []string) -> int {
     if len(args) == 1 && args[0] == "status" {
         if !load_relay_settings() { return error_exit("invalid relay configuration") }
         if env("ECO_RELAY") == "" { fmt.println("off"); return 0 }
-        fmt.printfln("%s\t%s", env("ECO_RELAY"), env("ECO_RELAY_PEER"))
+        suffix := "\tmap" if env("ECO_PORTMAP") == "1" else ""
+        fmt.printfln("%s\t%s%s", env("ECO_RELAY"), env("ECO_RELAY_PEER"), suffix)
         return 0
     }
     if len(args) == 1 && args[0] == "clear" {
@@ -79,10 +107,12 @@ relay_settings :: proc(args: []string) -> int {
         }
         return 0
     }
-    if len(args) != 3 || args[0] != "set" { return error_exit(USAGE) }
+    mapping := len(args) == 4 && args[3] == "--map"
+    if (!mapping && len(args) != 3) || args[0] != "set" { return error_exit(USAGE) }
     cfg, valid := parse_relay(args[1], args[2], "")
     if !valid || cfg.endpoint.port == 0 { return error_exit("expected IPv4:port and relay key") }
-    text := fmt.tprintf("%s\t%s\n", net.endpoint_to_string(cfg.endpoint), args[2])
+    suffix := "\tmap" if mapping else ""
+    text := fmt.tprintf("%s\t%s%s\n", net.endpoint_to_string(cfg.endpoint), args[2], suffix)
     if !save_private(path, transmute([]byte)text) {
         return error_exit("cannot save relay settings")
     }
@@ -107,7 +137,9 @@ Relay_Dial :: struct {
     link: Link,
     hs: noise.Handshake_State,
     sent: time.Tick,
-    direct: net.Endpoint,
+    direct, mapped: net.Endpoint,
+    mapping: ^Port_Map,
+    advertised: net.Endpoint,
     ready: time.Tick,
     session: u64,
     probe: time.Tick,
@@ -123,7 +155,8 @@ relay_clear :: proc(d: ^Relay_Dial) {
 relay_begin :: proc(d: ^Relay_Dial, cfg: ^Relay_Config, udp: net.UDP_Socket,
                     own: ^ecdh.Private_Key, target: ^ecdh.Public_Key = nil, sid: u64 = 0) -> bool {
     relay_clear(d)
-    d.session = sid
+    d.session, d.mapping = sid, cfg.mapping
+    portmap_start(cfg.mapping, udp, cfg.endpoint)
     link := &d.link
     id: [8]byte
     random_bytes(id[:])
@@ -148,10 +181,21 @@ relay_begin :: proc(d: ^Relay_Dial, cfg: ^Relay_Config, udp: net.UDP_Socket,
 
 relay_send :: proc(d: ^Relay_Dial, interval: time.Duration) {
     link := &d.link
-    if link.hello_len == 0 || d.sent != {} && time.tick_since(d.sent) < interval { return }
+    if link.hello_len == 0 { return }
+    mapped := portmap_candidate(d.mapping)
+    if d.sent != {} && time.tick_since(d.sent) < interval &&
+       (!link.verified || mapped.port == 0 && d.advertised.port == 0 ||
+        same_endpoint(mapped, d.advertised)) { return }
     d.sent = time.tick_now()
     if link.verified {
-        _ = send_record(link, .Hub_Proof, []byte{1}, link.remote)
+        proof := [7]byte{0 = 1}
+        size := 1
+        if mapped.port != 0 {
+            relay_address(proof[1:], mapped)
+            size = len(proof)
+        }
+        d.advertised = mapped
+        _ = send_record(link, .Hub_Proof, proof[:size], link.remote)
     } else {
         _, _ = net.send_udp(link.udp, link.client_hello[:link.hello_len], link.remote)
     }
@@ -177,17 +221,28 @@ relay_input :: proc(d: ^Relay_Dial, packet: []byte, clients := "") {
     scratch: [KCP_MTU]byte
     body, valid := unseal(link, h, packet, scratch[:])
     if !valid { return }
-    if clients == "" && h.kind == .Hub_Route && len(body) == 6 {
+    if clients == "" && h.kind == .Hub_Route && (len(body) == 6 || len(body) == 8) {
         if d.ready == {} { d.ready = time.tick_now() }
         d.direct = relay_endpoint(body)
-    } else if clients != "" && h.kind == .Hub_Invite && len(body) == 46 &&
+        d.mapped = mapped_candidate(d.direct, body[6:])
+    } else if clients != "" && h.kind == .Hub_Invite && (len(body) == 46 || len(body) == 48) &&
               trust_permits(clients, body[8:40]) {
         // Open the NAT mapping from the same socket that accepts the real handshake.
         if ep := relay_endpoint(body[40:]); ep.port != 0 {
             _, _ = net.send_udp(link.udp, []byte{'E','C','O'}, ep)
+            if alt := mapped_candidate(ep, body[46:]); alt.port != 0 {
+                _, _ = net.send_udp(link.udp, []byte{'E','C','O'}, alt)
+            }
         }
         _ = send_record(link, .Hub_Accept, body[:8], link.remote)
     }
+}
+
+mapped_candidate :: proc(ep: net.Endpoint, port: []byte) -> net.Endpoint {
+    if ep.port == 0 || len(port) != 2 { return {} }
+    n := int(get_u16(port))
+    if n == 0 || n == ep.port { return {} }
+    return {address = ep.address, port = n}
 }
 
 Relay_Slot :: struct {
@@ -195,6 +250,7 @@ Relay_Slot :: struct {
     peer, target: [32]byte,
     sid: u64,
     other: net.Endpoint,
+    mapped_port: u16,
     only: bool,
     last_invite: time.Tick,
 }
@@ -246,7 +302,8 @@ relay_start :: proc(hub: ^Relay_Hub, slot: ^Relay_Slot, h: Record, packet: []byt
     if noise.handshake_init(&hs, false, packet[:16], &hub.own, nil, NOISE_SUITE) != .Ok { return }
     request: [41]byte
     body, status := noise.handshake_read_message(&hs, packet[HEADER_SIZE:], request[:])
-    if status != .Handshake_Pending || len(body) != len(request) || body[40] > 1 { return }
+    if status != .Handshake_Pending || len(body) != len(request) || body[40] > 1 ||
+       (!TERMINAL_RELAY && body[40] != 0) { return }
     peer, target: [32]byte
     ecdh.public_key_bytes(&hs.rs, peer[:])
     copy(target[:], body[:32])
@@ -274,7 +331,14 @@ relay_control :: proc(hub: ^Relay_Hub, slot: ^Relay_Slot, h: Record, packet: []b
     scratch: [KCP_MTU]byte
     body, ok := unseal(link, h, packet, scratch[:])
     if !ok { return }
-    if h.kind == .Hub_Proof && len(body) == 1 && body[0] == 1 {
+    if h.kind == .Hub_Proof && (len(body) == 1 || len(body) == 7) && body[0] == 1 {
+        // Only advertise an alternate port on the proven source IP.
+        slot.mapped_port = 0
+        if len(body) == 7 {
+            ep := relay_endpoint(body[1:])
+            if ep.port != 0 && ep.address.(net.IP4_Address) == link.remote.address.(net.IP4_Address) &&
+               ep.port != link.remote.port { slot.mapped_port = u16(ep.port) }
+        }
         link.verified, link.seen = true, time.tick_now()
         if slot.sid == 0 {
             // Switch registration only after a round trip proving the new address.
@@ -289,11 +353,16 @@ relay_control :: proc(hub: ^Relay_Hub, slot: ^Relay_Slot, h: Record, packet: []b
            time.tick_since(slot.last_invite) < 100*time.Millisecond { return }
         for &host in hub.slots {
             if host.sid != 0 || host.peer != slot.target || !host.link.verified { continue }
-            invite: [46]byte
+            invite: [48]byte
             put_u64(invite[:], link.id)
             copy(invite[8:40], slot.peer[:])
             if !slot.only { relay_address(invite[40:], link.remote) }
-            _ = send_record(&host.link, .Hub_Invite, invite[:], host.link.remote)
+            size := 46
+            if !slot.only && slot.mapped_port != 0 {
+                put_u16(invite[46:], slot.mapped_port)
+                size = len(invite)
+            }
+            _ = send_record(&host.link, .Hub_Invite, invite[:size], host.link.remote)
             slot.last_invite = time.tick_now()
             return
         }
@@ -308,9 +377,14 @@ relay_control :: proc(hub: ^Relay_Hub, slot: ^Relay_Slot, h: Record, packet: []b
                 relay_forget(&other)
             }
             client.other = link.remote
-            info: [6]byte
+            info: [8]byte
             if !client.only { relay_address(info[:], link.remote) }
-            _ = send_record(&client.link, .Hub_Route, info[:], client.link.remote)
+            size := 6
+            if !client.only && slot.mapped_port != 0 {
+                put_u16(info[6:], slot.mapped_port)
+                size = len(info)
+            }
+            _ = send_record(&client.link, .Hub_Route, info[:size], client.link.remote)
             return
         }
     }
@@ -328,8 +402,10 @@ relay_packet :: proc(hub: ^Relay_Hub, packet: []byte, from: net.Endpoint) {
         if h.kind == .Hub_Start && empty != nil { relay_start(hub, empty, h, packet, from) }
         return
     }
+    if !TERMINAL_RELAY { return }
     h, ok := parse_header(packet)
-    if !ok || h.kind == .Pair || h.kind == .Pair_Reply { return }
+    if !ok || h.kind == .Pair || h.kind == .Pair_Reply ||
+       h.kind == .Desktop_Frame || h.kind == .Desktop_IDR { return }
     for &slot in hub.slots {
         if slot.sid != h.id || slot.other.port == 0 || !slot.link.verified { continue }
         to := slot.other
@@ -346,7 +422,7 @@ relay_packet :: proc(hub: ^Relay_Hub, packet: []byte, from: net.Endpoint) {
 relay_recover :: proc(b: ^Bridge, link: ^Link, now: time.Tick, stalled: bool) {
     if b.relay.endpoint.port == 0 || b.link != link { return }
     d := &b.recovery
-    relayed := same_endpoint(link.remote, b.relay.endpoint)
+    relayed := using_relay(link)
     if !stalled && (!relayed || b.relay.only) { return }
     if d.session != link.id || time.tick_diff(d.link.born, now) >= 4*time.Second {
         if !stalled && time.tick_diff(b.checked_direct, now) < 15*time.Second { return }
@@ -364,7 +440,10 @@ relay_recover :: proc(b: ^Bridge, link: ^Link, now: time.Tick, stalled: bool) {
     if !b.relay.only && d.direct.port != 0 {
         _ = send_record(link, .Keepalive, []byte{0}, d.direct)
     }
-    if stalled && (b.relay.only || time.tick_diff(d.ready, now) >= 500*time.Millisecond) {
+    if !b.relay.only && d.mapped.port != 0 {
+        _ = send_record(link, .Keepalive, []byte{0}, d.mapped)
+    }
+    if TERMINAL_RELAY && stalled && (b.relay.only || time.tick_diff(d.ready, now) >= 500*time.Millisecond) {
         _ = send_record(link, .Keepalive, []byte{0}, b.relay.endpoint)
     }
 }

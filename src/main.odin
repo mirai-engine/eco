@@ -37,8 +37,9 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   issuer-keygen KEY
   grant ISSUER_KEY SERVER_KEY CLIENT_KEY RWXT TTL_SECONDS PATH
   client SOCKET UDP KEY PEER         keep a client daemon in the foreground
-  relay UDP KEY CLIENTS              coordinate paired devices and relay encrypted UDP
-  relay set UDP RELAY_PUB | relay status | relay clear
+  relay UDP KEY CLIENTS              coordinate paired devices for direct UDP
+  relay set UDP RELAY_PUB [--map] | relay status | relay clear
+  --map                              request temporary UDP mapping via PCP or NAT-PMP
   tools                              expose the named target over MCP stdio
   ping                               request via the local daemon
   route                              show the active UDP endpoint and ping time

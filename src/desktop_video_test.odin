@@ -76,34 +76,27 @@ reject_video_chunks :: proc(t: ^testing.T) {
 }
 
 @(test)
-video_route_limits :: proc(t: ^testing.T) {
+video_requires_direct_route :: proc(t: ^testing.T) {
     host, _ := net.parse_endpoint("127.0.0.1:8443")
     relay, _ := net.parse_endpoint("127.0.0.1:9443")
-    link := Link{remote = host}
-    stream := Stream{link = &link}
-    slot := &stream
-    for codec in ([]dw.Codec{.H264, .Hevc, .Mjpeg}) {
-        for rate in ([]int{1, 24, 30, 31, 60}) {
-            request: [4+dw.VIDEO_SIZE]byte
-            d := Desktop_Call{codec = codec, request = request[:], video_slot = &slot,
-                              relay = relay, requested_fps = rate, requested_kbps = 12000}
-            for addr in ([]net.Endpoint{host, relay, host}) {
-                link.remote = addr
-                update_video_rate(&d)
-                fps := min(rate, 30) if addr.port == relay.port else rate
-                slack := d.interval*time.Duration(fps) - time.Second
-                testing.expect(t, slack >= 0 && slack < time.Duration(fps))
-                if codec == .Mjpeg {
-                    testing.expect(t, request == {})
-                } else {
-                    testing.expect_value(t, int(request[9]), fps)
-                    testing.expect_value(t, int(dw.get_u32(request[12:])), 12000*fps/rate)
-                }
-                begin_desktop_request(&d)
-                update_video_rate(&d)
-                testing.expect(t, !d.force)
-            }
-        }
+    link := Link{remote = host, relay = relay}
+    server := new(Server)
+    defer free(server)
+    video := new_stream(&link, 1)
+    terminal := new_stream(&link, 2)
+    defer free_stream(&link.streams[1])
+    video.direct_only = true
+    link.pacer = new(Pacer)
+    link.pacer.count = 1
+    link.remote = relay
+    testing.expect(t, !drain_pacer(&link) && link.pacer == nil)
+    testing.expect(t, !process_stream(server, &link.streams[0]))
+    testing.expect(t, link.streams[0] == nil && link.streams[1] == terminal && !link.closing)
+    for op in ([]Op{.Desktop_Capture, .Desktop_Stream, .Desktop_Input, .Desktop_Query,
+                    .Desktop_Control, .Tcp, .Udp, .Read, .Write, .Watch}) {
+        call: Server_Call
+        open_call(server, terminal, &call, []byte{byte(op)})
+        testing.expect(t, call.done && call.op == {} && call.desktop == nil)
     }
 }
 

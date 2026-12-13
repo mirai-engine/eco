@@ -104,17 +104,22 @@ close_local :: proc(slot: ^^Local_Call) {
     if slot^ == nil { return }
     call := slot^
     close_fd(&call.fd)
+    detach_local_stream(call)
+    if call.video != nil { free(call.video) }
+    free(call)
+    slot^ = nil
+}
+
+detach_local_stream :: proc(call: ^Local_Call) {
     if call.stream != nil {
         for &stream in call.stream.link.streams {
             if stream == call.stream {
                 free_stream(&stream)
+                call.stream = nil
                 break
             }
         }
     }
-    if call.video != nil { free(call.video) }
-    free(call)
-    slot^ = nil
 }
 
 connect_bridge :: proc(bridge: ^Bridge) -> bool {
@@ -129,7 +134,7 @@ connect_bridge :: proc(bridge: ^Bridge) -> bool {
         }
         slot = link
         bridge.checked_direct = time.tick_now()
-        if !same_endpoint(link.remote, bridge.relay.endpoint) { bridge.endpoint = link.remote }
+        if !using_relay(link) { bridge.endpoint = link.remote }
         bridge.link = link
         return true
     }
@@ -139,7 +144,7 @@ connect_bridge :: proc(bridge: ^Bridge) -> bool {
 // Rediscover a stalled path with an encrypted keepalive. Never replay an application call.
 recover_path :: proc(bridge: ^Bridge, link: ^Link, now: time.Tick) {
     if (bridge.lan.port == 0 && bridge.relay.endpoint.port == 0) || link.closing { return }
-    if link == bridge.link && !same_endpoint(link.remote, bridge.relay.endpoint) {
+    if link == bridge.link && !using_relay(link) {
         bridge.endpoint = link.remote
     }
     if time.tick_diff(link.seen, now) < 200*time.Millisecond {
@@ -214,6 +219,12 @@ disconnect_local :: proc(call: ^Local_Call) {
 forward_local :: proc(bridge: ^Bridge, call: ^Local_Call) -> bool {
     if (call.query_id != 0 && call.query_link.closing) ||
        (call.stream != nil && call.stream.link.closing && !call.complete) { return false }
+    if call.stream != nil && call.stream.direct_only && using_relay(call.stream.link) {
+        // Drop pending retransmissions without sending Cancel or truncating a local frame.
+        detach_local_stream(call)
+        if call.disconnecting || (call.out_pos > 0 && call.out_pos < call.out_len) { return false }
+        if !call.complete { local_failure(call, DIRECT_REQUIRED) }
+    }
     if call.out_pos < call.out_len && call.fd >= 0 {
         body := call.output[call.out_pos:call.out_len]
         n := eco_write(call.fd, raw_data(body), c.int(len(body)))
@@ -251,7 +262,7 @@ forward_local :: proc(bridge: ^Bridge, call: ^Local_Call) -> bool {
                     return true
                 }
                 if !connect_bridge(bridge) {
-                    local_failure(call, "cannot establish Noise session")
+                    local_failure(call, "cannot establish Noise session: no authenticated direct path")
                     return true
                 }
                 if op == .Route {
@@ -275,11 +286,17 @@ forward_local :: proc(bridge: ^Bridge, call: ^Local_Call) -> bool {
                     retry_query(bridge, call)
                     return true
                 }
+                direct_only := !relay_allows(message)
+                if direct_only && using_relay(bridge.link) {
+                    local_failure(call, DIRECT_REQUIRED)
+                    return true
+                }
                 call.stream = new_stream(bridge.link, bridge.link.high_stream+1)
                 if call.stream == nil {
                     local_failure(call, "no remote stream available")
                     return true
                 }
+                call.stream.direct_only = direct_only
                 call.downloading = op == .Read || op == .Desktop_Capture || op == .Desktop_Query
                 call.stream.bulk = call.downloading || op == .Write
                 if op == .Desktop_Stream {
@@ -368,6 +385,9 @@ client_daemon :: proc(path: string, endpoint: net.Endpoint, own: ^ecdh.Private_K
     if !valid_relay {
         return error_exit("invalid IPv4 relay configuration")
     }
+    mapping: Port_Map
+    if env("ECO_PORTMAP") == "1" { bridge.relay.mapping = &mapping }
+    defer portmap_close(&mapping)
     if env("ECO_HOST") != "" && env("ECO_LAN") != "0" && !bridge.relay.only {
         lan := lan_destination(endpoint)
         if lan.port != 0 && net.set_option(udp, .Broadcast, true) == nil { bridge.lan = lan }
@@ -388,6 +408,7 @@ client_daemon :: proc(path: string, endpoint: net.Endpoint, own: ^ecdh.Private_K
                 relay_input(&bridge.recovery, packet[:n])
                 continue
             }
+            if !TERMINAL_RELAY && same_endpoint(from, bridge.relay.endpoint) { continue }
             header, ok := parse_header(packet[:n])
             if !ok { continue }
             for link in bridge.links {

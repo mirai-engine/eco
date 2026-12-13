@@ -28,6 +28,20 @@ relay_control_is_separate :: proc(t: ^testing.T) {
 }
 
 @(test)
+relay_terminal_requests :: proc(t: ^testing.T) {
+    for i in 0..<256 {
+        op := Op(i)
+        terminal := op == .Ping || op == .Run || op == .Tty || op == .Start || op == .Attach ||
+                    op == .Jobs || op == .Kill || op == .Snapshot || op == .Job_Send || op == .Job_Wait
+        testing.expect(t, relay_allows([]byte{byte(i)}) == terminal)
+        long := []byte{byte(Op.Command_Spec), byte(i), 0, 8, 0, 0}
+        testing.expect(t, relay_allows(long) == (op == .Run || op == .Tty || op == .Start))
+        testing.expect(t, !relay_allows(long[:5]))
+    }
+    testing.expect(t, !relay_allows(nil))
+}
+
+@(test)
 relay_destinations :: proc(t: ^testing.T) {
     packed: [6]byte
     for addr in ([]string{"0.0.0.0:10", "224.0.0.1:12", "255.255.255.255:9", "127.0.0.1:0",
@@ -236,4 +250,45 @@ scoped_upload_checks_expiry_before_replacement :: proc(t: ^testing.T) {
         testing.expect(t, read_err == nil && len(bytes) == 1 && bytes[0] == (1 if expired else 2))
         testing.expect(t, !os.exists(fmt.tprintf("%s/data", dir)))
     }
+}
+
+@(test)
+pcp_reply_requires_matching_udp_lease :: proc(t: ^testing.T) {
+    lease := Map_Lease{nonce = {0 = 1, 1 = 2, 2 = 3}}
+    buf: [60]byte
+    packet := map_request(&buf, &lease, {10,0,0,2}, 8443, 3600)
+    packet[1], packet[42], packet[43] = 0x81, 0x12, 0x34
+    packet[56], packet[58], packet[59] = 192, 2, 1
+    for n in 0..<len(packet) {
+        testing.expect(t, map_reply(packet[:n], &lease, 8443) == .Ignore)
+    }
+    for i in ([]int{0, 1, 24, 35, 36, 40, 41, 44, 55}) {
+        packet[i] ~= 1
+        testing.expect(t, map_reply(packet, &lease, 8443) == .Ignore)
+        packet[i] ~= 1
+    }
+    testing.expect(t, lease.seconds == 0)
+    testing.expect(t, map_reply(packet, &lease, 8443) == .Granted)
+    testing.expect(t, lease.seconds == 3600 && lease.external.port == 0x1234)
+    testing.expect(t, lease.external.address.(net.IP4_Address) == net.IP4_Address{192,0,2,1})
+}
+
+@(test)
+nat_pmp_out_of_order_replies :: proc(t: ^testing.T) {
+    lease := Map_Lease{method = .NAT_PMP}
+    stale := []byte{0,129,0,1,0,0,0,0}
+    mapping := []byte{0,129,0,0,0,0,0,0,0,42,0,99,0,0,0,60}
+    address := []byte{0,128,0,0,0,0,0,0,192,0,2,1}
+    testing.expect(t, map_reply(mapping, &lease, 41) == .Ignore && lease.seconds == 0)
+    testing.expect(t, map_reply(mapping, &lease, 42) == .Ignore)
+    testing.expect(t, map_reply(stale, &lease, 42) == .Ignore)
+    testing.expect(t, map_reply(address, &lease, 42) == .Granted)
+    testing.expect(t, lease.seconds == 60 && lease.external.port == 99)
+    port: [2]byte
+    testing.expect(t, mapped_candidate(lease.external, port[:]).port == 0)
+    put_u16(port[:], 99)
+    testing.expect(t, mapped_candidate(lease.external, port[:]).port == 0)
+    put_u16(port[:], 100)
+    alt := mapped_candidate(lease.external, port[:])
+    testing.expect(t, alt.port == 100 && alt.address.(net.IP4_Address) == net.IP4_Address{192,0,2,1})
 }

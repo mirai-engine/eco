@@ -119,7 +119,7 @@ Replay :: struct {
 Link :: struct {
     id: u64,
     udp: net.UDP_Socket,
-    remote: net.Endpoint,
+    remote, relay: net.Endpoint,
     cipher: noise.Cipher_States,
     send_number: u64,
     replay: Replay,
@@ -150,7 +150,7 @@ Stream :: struct {
     kcp: rawptr,
     last_seen, began: time.Tick,
     application: rawptr,
-    finished, bulk: bool,
+    finished, bulk, direct_only: bool,
 }
 
 has_streams :: proc(link: ^Link) -> bool {
@@ -339,7 +339,8 @@ connect_link :: proc(udp: net.UDP_Socket, endpoint: net.Endpoint, own: ^ecdh.Pri
     probes := 0
     rendezvous: Relay_Dial
     defer relay_clear(&rendezvous)
-    enabled := relay != nil && relay.endpoint.port != 0
+    if relay != nil { link.relay = relay.endpoint }
+    enabled := link.relay.port != 0
     only := enabled && relay.only
     via_relay := false
     for time.tick_since(deadline) < 4*time.Second && eco_stopping() == 0 {
@@ -354,7 +355,10 @@ connect_link :: proc(udp: net.UDP_Socket, endpoint: net.Endpoint, own: ^ecdh.Pri
                     if !only && rendezvous.direct.port != 0 {
                         _, _ = net.send_udp(udp, bytes, rendezvous.direct)
                     }
-                    if only || time.tick_since(rendezvous.ready) >= 500*time.Millisecond {
+                    if !only && rendezvous.mapped.port != 0 {
+                        _, _ = net.send_udp(udp, bytes, rendezvous.mapped)
+                    }
+                    if TERMINAL_RELAY && (only || time.tick_since(rendezvous.ready) >= 500*time.Millisecond) {
                         _, _ = net.send_udp(udp, bytes, relay.endpoint)
                         via_relay = true
                     }
@@ -378,7 +382,7 @@ connect_link :: proc(udp: net.UDP_Socket, endpoint: net.Endpoint, own: ^ecdh.Pri
             }
             if !via_relay { continue }
         } else if only || (!same_endpoint(from, endpoint) &&
-           !same_endpoint(from, rendezvous.direct) &&
+           !same_endpoint(from, rendezvous.direct) && !same_endpoint(from, rendezvous.mapped) &&
            (probes == 0 || from.port != lan.port || !net.is_private_use(from.address))) { continue }
         header, ok := parse_header(packet[:n])
         if !ok || header.kind != .Welcome || header.id != link.id || header.nonce != 0 || n != HEADER_SIZE+49 {
@@ -422,6 +426,7 @@ accept_link :: proc(server: ^Server, udp: net.UDP_Socket, from: net.Endpoint,
         link.scope_key = scope_key(fmt.tprintf("share\x00%s\x00%s", binding_name(&binding), grant.scope))
     } else if link.confined { link.scope_key = scope_key(grant.scope) }
     link.id, link.udp, link.remote = header.id, udp, from
+    link.relay = server.relay
     link.client_key, link.binding = binding.key, binding
     link.hello_len = copy(link.client_hello[:], packet)
     write_header(link.server_hello[:], .Welcome, header.id, 0)

@@ -7,6 +7,7 @@ from pathlib import Path
 from select import select
 import socket
 import subprocess
+import sys
 import tempfile
 from threading import Event, Thread
 from time import monotonic
@@ -87,6 +88,7 @@ def route(env, expected, address):
 
 
 def main():
+    forwarding = "--terminal-relay" in sys.argv
     clean = {k: v for k, v in os.environ.items() if not k.startswith("ECO_")}
     with tempfile.TemporaryDirectory(prefix="eco-wan-", dir="/tmp") as tmp, \
             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as unused:
@@ -105,7 +107,8 @@ def main():
         for name in ("client", "server_only"):
             output(admin, "trust", "add", base / "clients", keys[name], name)
         settings = dict(admin, ECO_RELAY=relay, ECO_RELAY_PEER=keys["relay"])
-        owner = dict(settings, ECO_HOME=str(base / "owner"), ECO_JOBS="",
+        (base / "jobs").mkdir(mode=0o700)
+        owner = dict(settings, ECO_HOME=str(base / "owner"), ECO_JOBS=str(base / "jobs"),
                      ECO_CONTROL_SOCKET=str(base / "control"))
         hub = ("relay", relay, base / "relay", base / "peers")
         assert output(admin, "relay", "status") == "off\n"
@@ -154,17 +157,36 @@ def main():
                 # A warm direct daemon must not override new routing or trust settings.
                 direct = selection(env, *HOST)["socket"]
                 for change in (dict(ECO_RELAY=address), dict(ECO_RELAY_PEER=keys["server_only"]),
-                               dict(ECO_RELAY_ONLY="1")):
+                               dict(ECO_PORTMAP="1")):
                     assert selection({**env, **change}, *HOST)["socket"] != direct
-            with client(address, persist=True, ECO_RELAY_ONLY="1", ECO_BULK_TCP="1") as env:
-                route(env, "relay", relay)
-                (work / "forced").write_bytes(b"relay")
-                output(env, *HOST, "get", "forced", base / "download")
-                assert (base / "download").read_bytes() == b"relay"
-                with tools(env) as agent:
-                    assert call(agent, "read", path="forced")[0]["text"] == "relay"
-                    call(agent, "write", path="agent", text="across relay")
-                    assert (work / "agent").read_text() == "across relay"
+            if not forwarding:
+                rejected(dict(settings, ECO_RELAY_ONLY="1"), "relay", "status")
+                with client(address, persist=True) as env:
+                    route(env, "udp", address)
+                    assert output(env, *HOST, "-c", "printf direct") == "direct"
+            else:
+                with client(address, persist=True, ECO_RELAY_ONLY="1", ECO_BULK_TCP="1") as env:
+                    route(env, "relay", relay)
+                    assert output(env, *HOST, "-c", "printf relay") == "relay"
+                    assert output(env, *HOST, "-c", "printf long #" + "a" * 3000) == "long"
+                    job = output(env, *HOST, "start", "--tty", "--sh", "--",
+                                 'test -t 0 && read line && echo "echo:$line"').strip()
+                    output(env, *HOST, "send", job, "terminal", "--enter")
+                    output(env, *HOST, "wait", job)
+                    assert "echo:terminal" in output(env, *HOST, "attach", job)
+                    (work / "forced").write_bytes(b"relay")
+                    for args in [("stat", "forced"), ("list", "."), ("get", "forced", base / "download"),
+                                 ("desktop", "info"), ("desktop", "capture"), ("desktop", "key", "a"),
+                                 ("desktop", "clipboard", "get"), ("desktop", "type", "a" * 3000)]:
+                        error = rejected(env, *HOST, *args)
+                        assert b"direct connection" in error, (args[0], error)
+                    with tools(env) as agent:
+                        for name, args in [("read", dict(path="forced")), ("screenshot", {}),
+                                           ("write", dict(path="agent", text="blocked"))]:
+                            error = call(agent, name, error=True, **args)[0]["text"]
+                            assert "direct connection" in error, (name, error)
+                    assert not (work / "agent").exists()
+                    route(env, "relay", relay)
 
             def denied(options):
                 with client(stale, **options) as env:
@@ -187,15 +209,20 @@ def main():
         with listening(admin, *hub), filtered_nat(relay_port) as (left, inbound), \
                 filtered_nat(relay_port) as (right, outbound), \
                 server(dict(owner, ECO_RELAY=left)), client(stale, ECO_RELAY=right) as env:
+            if not forwarding:
+                error = rejected(env, *HOST, "-c", "echo unexpected > marker")
+                assert b"no authenticated direct path" in error, error
+                assert inbound.is_set() and outbound.is_set(), "missing direct peer probes"
+                assert not (work / "marker").exists()
+                print("Direct rendezvous, peer trust, blocked NAT and no relay fallback passed")
+                return
             route(env, "relay", right)
             assert inbound.is_set() and outbound.is_set(), "missing direct peer probes"
             source, target = base / "source", base / "target"
             content = os.urandom(256 * 1024)
             source.write_bytes(content)
-            cli(*HOST, "put", source, "upload", env=env)
-            assert (work / "upload").read_bytes() == content
-            cli(*HOST, "get", "upload", target, env=env)
-            assert target.read_bytes() == content
+            assert b"direct connection" in rejected(env, *HOST, "put", source, "upload")
+            assert not (work / "upload").exists()
             route(env, "relay", right)
 
         # A direct exchange can leave the listener unable to receive relay invitations
@@ -219,14 +246,22 @@ def main():
                 client(direct, ECO_RELAY=right) as env:
             route(env, "udp", direct)
             script = 'echo once >> marker; read answer; echo "$answer"; cat marker'
-            with subprocess.Popen([BINARY, *HOST, "-c", script], env=env, stdin=subprocess.PIPE,
+            cli(*HOST, "put", source, "upload", env=env)
+            assert (work / "upload").read_bytes() == content
+            with subprocess.Popen([BINARY, *HOST, "watch", "upload"], env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as watch, \
+                 subprocess.Popen([BINARY, *HOST, "-c", script], env=env, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
                 try:
                     wait_ready(work / "marker", proc)
+                    assert select([watch.stdout], [], [], 4)[0]
+                    assert watch.stdout.readline().startswith(b"file\t")
                     cut.set()
                     out, err = proc.communicate(b"resumed\n", timeout=8)
                     assert (proc.returncode, out, err) == (0, b"resumed\nonce\n", b""), (out, err)
                     route(env, "relay", right)
+                    _, error = watch.communicate(timeout=3)
+                    assert watch.returncode and b"direct connection" in error, error
                     # The public NAT path remains blocked, but the saved LAN address works again.
                     cut.clear()
                     deadline = monotonic() + 21
@@ -236,8 +271,12 @@ def main():
                         Event().wait(0.5)
                     else:
                         raise AssertionError("session did not return to the saved address")
+                    cli(*HOST, "get", "upload", target, env=env)
+                    assert target.read_bytes() == content
                     assert (work / "marker").read_text() == "once\n"
                 finally:
+                    if watch.poll() is None:
+                        watch.kill()
                     if proc.poll() is None:
                         proc.kill()
 
@@ -261,7 +300,7 @@ def main():
             broker.terminate()
             broker.wait(timeout=4)
             route(env, "udp", proxy)
-    print("Rendezvous, symmetric and one-way fallback, forced relay, transfer and trust passed")
+    print("Rendezvous, symmetric and one-way fallback, terminal-only relay, recovery and trust passed")
 
 
 if __name__ == "__main__":

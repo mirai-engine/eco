@@ -24,6 +24,7 @@ query_error :: proc(link: ^Link, id: []byte, message: string) {
 answer_query :: proc(link: ^Link, request: []byte) {
     if len(request) <= QUERY_PREFIX || get_u32(request) == 0 { return }
     id, op := request[:QUERY_PREFIX], Op(request[QUERY_PREFIX])
+    if using_relay(link) && op != .Ping { query_error(link, id, DIRECT_REQUIRED); return }
     data := request[QUERY_PREFIX+1:]
     #partial switch op {
     case .Ping:
@@ -84,6 +85,11 @@ retry_query :: proc(bridge: ^Bridge, call: ^Local_Call) {
     put_u32(data[:], call.query_id)
     copy(data[QUERY_PREFIX:], call.input[2:2+call.query_len])
     link := call.query_link
+    if using_relay(link) && Op(data[QUERY_PREFIX]) != .Ping {
+        call.query_id = 0
+        local_failure(call, DIRECT_REQUIRED)
+        return
+    }
     _ = send_record(link, .Query, data[:QUERY_PREFIX+call.query_len], link.remote)
     delay := min(10*time.Millisecond << u32(call.query_attempts), 500*time.Millisecond)
     call.next_query = time.tick_add(now, delay)
@@ -105,7 +111,7 @@ receive_query_result :: proc(bridge: ^Bridge, link: ^Link, result: []byte) {
             line: [160]byte
             line[0] = byte(Op.Stdout)
             elapsed := time.tick_since(call.route_started)
-            mode := "relay" if same_endpoint(link.remote, bridge.relay.endpoint) else "udp"
+            mode := "relay" if using_relay(link) else "udp"
             us := i64(elapsed/time.Microsecond)
             text := fmt.bprintf(line[1:], "%s\t%s\t%d us\n", mode, addr, us)
             call.out_len = frame_local(call.output[:], line[:1+len(text)])

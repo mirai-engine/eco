@@ -252,9 +252,11 @@ Set `ECO_LAN=0` to disable it. Pairing, explicit numeric targets without aliases
 
 ### Across networks
 
-An optional [self-hosted relay](relay.md) connects paired IPv4 peers across networks.
-Use `eco relay status` to inspect the configured coordinator. Use `eco --host studio route`
-to see whether that session is direct (`udp`) or forwarded (`relay`).
+An optional [self-hosted coordinator](relay.md) introduces paired IPv4 peers for UDP hole
+punching. Use `eco relay set UDP RELAY_PUB --map` to also request a temporary UDP port from
+the local gateway via PCP or NAT-PMP. Use `eco relay status` to inspect the configuration
+and `eco --host studio route` to check the actual direct connection. If direct UDP fails,
+the coordinator does not forward session traffic, even for terminals.
 
 ### Remote shells
 
@@ -824,10 +826,7 @@ held by that connection are released when it closes.
 60 FPS, 12000 kbps and a longest side of 1280 pixels. FPS is a target from 1 through 60.
 H.264 and HEVC take 100 to 200000 kbps and round image dimensions down to even numbers.
 `--max-dim 0` requests native resolution. Choose a lower bitrate or resolution on slower links.
-Forwarded desktop video is limited to 30 fps. Eco scales the H.264 and HEVC target bitrate
-in proportion to the frame rate, with a 100 kbps minimum. A 60 fps, 12000 kbps request
-becomes 30 fps, 6000 kbps over the relay. Lower frame rates are preserved. A direct path
-restores the requested settings on the same stream. Input is independent of the video rate.
+Check the direct path with `eco --host NAME route` before opening the desktop.
 `stream` without video options retains concatenated JPEGs at 4 FPS, or 1 through 10 with positional
 FPS. Use `--codec mjpeg` to fall back to JPEG explicitly. Only JPEG takes `--quality`.
 
@@ -998,6 +997,7 @@ python3 -B src/pty_job_test.py
 python3 -B src/shell_test.py
 python3 -B src/tools_test.py
 python3 -B src/relay_test.py
+python3 -B src/portmap_test.py
 python3 -B src/lan_test.py            # Linux, unshare with user namespaces and iproute2
 python3 -B src/terminal_bench.py      # POSIX, optional Neovim or Vim samples
 python3 -B src/desktop_test.py
