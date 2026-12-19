@@ -30,34 +30,60 @@ Ambas versiones usan la configuración de Eco del usuario, por defecto `~/.eco`.
 volver a una versión anterior, **revocá el permiso de agentes con esta versión**. Eco 0.11
 no entiende el registro nuevo en la política de acceso.
 
-## 2. Verificá la conexión de ida y vuelta
+## 2. Conectá las dos casas
 
-En **Devices** buscá la etiqueta **Two-way**. Si todavía no están vinculados, iniciá ambos
-servidores, elegí **Pair computer**, verificá que coincidan los ocho dígitos y usá
-**Pair both ways**. Mantené el rol **Guest** en las dos PCs y dejá desactivado el escritorio.
-Usá los nombres que realmente figuran en cada equipo en lugar de `casa` y `mac`.
+Eco no genera un enlace de invitación. **Si ya figura Two-way en Devices**, conservá el
+emparejamiento. Usá los nombres que aparecen en cada equipo en lugar de `casa` y `mac`.
+Dejá ambos equipos encendidos, con Eco en ejecución y el rol **Guest** en ambos sentidos.
 
-Si las máquinas están en casas distintas, el coordinador de Eco en la VM puede presentar a
-dos equipos ya emparejados. Para esta versión hace falta una ruta UDP directa en los dos
-sentidos. El emparejamiento inicial requiere conectividad directa. Verificá la ruta con
-`eco --host casa route` en la Mac y `eco --host mac route` en la otra PC. Si falla una,
-revisá [la configuración de red](relay.md) antes de configurar T3.
+**Si es la primera vez**, las dos PCs deben poder comunicarse directamente. Podés hacerlo
+antes de llevar la otra PC a su casa o por una red privada que conecte ambos domicilios.
+Iniciá los dos servidores. En la Mac, elegí **Devices → Pair computer**, escribí un nombre
+y la IP y el puerto accesibles del servidor de la otra PC. Elegí **Pair both ways**.
+Compará los ocho dígitos en ambas pantallas y aceptá en la otra PC solo si coinciden.
+El código sirve para verificar esa conexión. No se puede ingresar más tarde como invitación.
 
-## 3. Habilitá una carpeta y las cuentas
+**Si usás una VM como coordinador**, debe tener habilitadas las claves públicas de los
+dos equipos. Configurá el coordinador en ambas PCs según la [guía de red](relay.md) y
+consultá `eco relay status` en cada una. La VM ayuda a equipos ya emparejados a encontrarse.
+El tráfico del proyecto viaja por UDP directo. El puerto de registro de Internet no admite
+el emparejamiento inicial. Si un router impide la conexión directa, la VM no retransmite
+la sesión. Comprobá las dos direcciones con `eco --host casa --pc route` en la Mac y
+`eco --host mac --pc route` en la otra PC.
 
-1. **En tu Mac**, usá **Folders → Add folder** y agregá la carpeta exacta del proyecto con el
-   nombre `mirai`. En **Devices → casa → Access to this computer → mirai** otorgá el permiso
-   al dispositivo. Para empezar, elegí **Read only** por una hora. Para editar y correr tests,
-   elegí **Custom**, activá lectura, escritura y ejecución, y poné el servidor en **Run**.
-   Dejá túneles, GPU y Full PC desactivados. Una aprobación de conexión única no alcanza.
-2. **En la PC de las cuentas**, dejá el servidor en **Read**. En **Devices → mac → Access to
-   this computer → Share agents…** elegí **Allow all three**. Esto habilita el consumo de
-   las suscripciones y la consulta de cuotas. No hace falta compartir carpetas de esa PC.
-3. **En la Mac**, usá **Devices → casa → Agents for T3 Code → List agents** para comprobar
-   qué programas encuentra Eco y cuáles informan una sesión activa.
+## 3. Pedí los agentes desde tu Mac
 
-Si querés habilitar solo Codex y Claude, ejecutá `eco --host mac agents allow codex claude`
-en la PC de las cuentas. Cada activación reemplaza la lista previa para esa Mac.
+1. **En la Mac**, elegí **Folders → Add folder** y agregá la raíz del proyecto con el
+   nombre `mirai`. En **Devices → casa → Access to this computer → mirai**, otorgale a
+   esa PC el permiso de carpeta. Elegí **Read only** para probar. Para editar y correr
+   tests elegí **Custom**, activá lectura, escritura y ejecución y poné el servidor en
+   **Run**. Dejá túneles, GPU y Full PC desactivados. Elegí un plazo y guardá el permiso.
+2. **En la Mac**, elegí **Devices → casa → Agents for T3 Code → Request agents → mirai**.
+   Solo aparecen carpetas locales con permiso vigente para esa PC. También podés ejecutar
+   `eco --host casa --share mirai agents request`. Podés cancelar mientras esperás.
+3. **En la otra PC**, dejá el servidor de Eco Control en **Read**. El ícono cambia a
+   amarillo. Abrí Eco, verificá el dispositivo y la carpeta y elegí **Codex**, **Claude
+   Code** o **Antigravity** en cualquier combinación. **Share limits** permite mostrar
+   las cuotas. Incluso con esa opción apagada, los prompts pueden consumir la suscripción.
+   Elegí la duración y confirmá con **Allow** o rechazá con **Deny**. Si nadie responde
+   en cinco minutos, la solicitud vence y tenés que enviarla otra vez.
+4. **En la Mac**, elegí **List agents** para consultar las sesiones y los modelos
+   disponibles. T3 solo hace falta en esta máquina.
+
+**Once** sirve para la conexión actual. Podés hacer varias consultas y enviar varios
+prompts por esa conexión. Al reconectar necesitás otra autorización. **12 hours**,
+**1 day** y **1 week** cuentan desde la aprobación en la PC de las cuentas. Reconectarte
+no reinicia el plazo. Al vencer se corta la sesión de agentes aunque esté abierta.
+**Always** dura hasta que revoques el permiso. La carpeta tiene un plazo independiente.
+Si vence primero, los agentes pierden el acceso al proyecto aunque sigan visibles.
+
+**Si va a quedar sola la otra PC**, podés habilitar el acceso de antemano en
+**Devices → mac → Access to this computer → Share agents…**. En **Guest folder** poné
+`mirai`, elegí el plazo y presioná **Allow all three**. El plazo empieza en ese momento.
+Para elegir agentes por terminal, por ejemplo por 12 horas sin compartir las cuotas, usá
+`eco --host mac --share mirai agents allow --for 12h --no-usage codex claude`. La
+activación manual reemplaza el permiso anterior. Si dejás el campo vacío u omitís
+`--share`, se admiten todas las carpetas que tu Mac le otorgue a esa PC.
 
 ## 4. Agregá los proveedores en T3 Code
 
@@ -88,7 +114,7 @@ Si el hilo usa otro directorio o un worktree aparte, Eco bloquea el envío del p
 
 ## 5. Mostrá las cuotas
 
-En la Mac elegí **Devices → casa → Subscription limits for T3 → Start source** y después
+Si habilitaste **Share limits**, en la Mac elegí **Devices → casa → Subscription limits for T3 → Start source** y después
 **Copy URL**. En T3 abrí **Settings → Providers → Usage providers → Add HTTP source**,
 pegá `http://127.0.0.1:9843/usage` y consultá **Usage → Limits**. La primera lectura puede
 tardar unos segundos. Eco consulta cada minuto. Al salir de Eco Control, se detiene la fuente.
@@ -109,6 +135,8 @@ Para asociar los límites a un hilo específico o exigir un token local, consult
 - Antigravity es experimental. Se verificó el arranque con perfil temporal y permisos
   estrictos. El ciclo completo se probó con un simulador. Para una primera prueba usá
   Codex o Claude.
-- Para cortar el acceso a las cuentas, usá **Revoke agents** en la PC de las cuentas.
+- Para cortar el acceso a las cuentas, en la otra PC abrí **Devices → mac → Access to
+  this computer** y elegí **End agent access** para una conexión o **Revoke agents**
+  para un permiso guardado. También podés ejecutar `eco --host mac agents revoke`.
   Para cortar el acceso al proyecto, revocá la carpeta en la Mac. Hacé ambas cosas si
   dejás de usar la conexión.

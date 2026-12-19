@@ -29,6 +29,8 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   request NAME|--pc|--view           request a folder, Full PC or View only
   access view CLIENT_PUB revoke
   control allow-share TICKET [once|always] | reject-share TICKET | end-once CLIENT_PUB
+  control allow-agents TICKET once|12h|1d|1w|always PROVIDERS usage|no-usage
+  control reject-agents TICKET | end-agents CLIENT_PUB
   keygen KEY                         create a 0600 X25519 key and print its public key
   serve UDP KEY CLIENTS ROOT [read|write|run|tunnel] [ISSUER_PUBLIC_KEY]
                                      CLIENTS is the trust store of client keys; approved pairings add to it
@@ -41,8 +43,9 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   relay set UDP RELAY_PUB [--map] | relay status | relay clear
   --map                              request temporary UDP mapping via PCP or NAT-PMP
   agents [--json]                    discover allowed agents on --host NAME
-  agents allow [codex] [claude] [agy] | agents revoke
-                                     manage LOCAL agent access for the paired --host NAME
+  agents request                     ask --host NAME to share agents for --share LOCAL_FOLDER
+  agents allow [--for 12h|1d|1w|always] [--no-usage] [codex] [claude] [agy] | agents revoke
+                                     manage LOCAL agents for --host NAME, limit allow to --share NAME
   acp codex|claude|agy               serve ACP for --host NAME, operating on --share LOCAL_FOLDER
   usage [--serve PORT]               T3 subscription limits from --host NAME
   tools                              expose the named target over MCP stdio
@@ -407,7 +410,7 @@ shell_cli :: proc(args: []string) -> int {
     return command_cli(command)
 }
 
-command_cli :: proc(args: []string) -> int {
+command_cli :: proc(args: []string, agent_share := "") -> int {
     command := args[0]
     op: Op
     path, local: string
@@ -438,6 +441,9 @@ command_cli :: proc(args: []string) -> int {
     case "agent-channel":
         if len(args) != 1 || env("ECO_SHARE") != "" { return error_exit(USAGE) }
         op = .Agent
+    case "agents":
+        if !valid_name(agent_share) || env("ECO_SHARE") != "" { return error_exit(USAGE) }
+        op, payload = .Request_Agents, transmute([]byte)agent_share
     case "shares":
         if len(args) != 1 { return error_exit(USAGE) }
         op = .Shares

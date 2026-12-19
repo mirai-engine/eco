@@ -12,7 +12,37 @@ import "core:time"
 // Only a paired guest explicitly enabled on this computer can open it. The return
 // alias and both identities come from a local grant, never from the ACP client.
 AGENT_PROVIDERS :: "codex,claude,agy"
-Agent_Grant :: struct {host, identity, providers: string}
+Agent_Grant :: struct {
+    host, identity, providers, share: string,
+    expiry: u64, // Absolute seconds on the agent computer. Zero means no time limit.
+    no_usage: bool,
+}
+
+// A one-connection approval must never be serialized. Keep copies on the
+// verified link, independent of the control request's temporary allocator.
+Agent_Once :: struct {
+    host, share: [NAME_MAX]byte,
+    providers: [len(AGENT_PROVIDERS)]byte,
+    no_usage: bool,
+}
+
+agent_active :: proc(g: Agent_Grant, now: u64) -> bool {
+    return g.host != "" && (g.expiry == 0 || now < g.expiry)
+}
+
+agent_duration :: proc(value: string) -> (seconds: u64, ok: bool) {
+    switch value {
+    case "12h": return 12*3600, true
+    case "1d": return 24*3600, true
+    case "1w": return 7*24*3600, true
+    case "always": return 0, true
+    }
+    return 0, false
+}
+
+usage_flag :: proc(g: Agent_Grant) -> string {
+    return "no-usage" if g.no_usage else "usage"
+}
 
 valid_providers :: proc(value: string) -> bool {
     names := strings.split_n(value, ",", 4, context.temp_allocator)
@@ -25,7 +55,8 @@ valid_providers :: proc(value: string) -> bool {
 }
 
 agent_fingerprint :: proc(g: Agent_Grant) -> [32]byte {
-    return scope_key(fmt.tprintf("%s\t%s\t%s", g.host, g.identity, g.providers))
+    return scope_key(fmt.tprintf("%s\t%s\t%s\t%s\t%d\t%s",
+                                g.host, g.identity, g.providers, g.share, g.expiry, usage_flag(g)))
 }
 
 // Keep the opt-in with the guest. Resetting its role or forgetting the device
@@ -42,7 +73,10 @@ save_agent_grant :: proc(key: [32]byte, grant: Agent_Grant) -> bool {
     return save_policy(path, &p)
 }
 
-agent_admin :: proc(host: string, args: []string, expected_peer := "") -> int {
+agent_admin :: proc(host: string, args: []string, expected_peer := "", share := "") -> int {
+    if share != "" && (args[0] != "allow" || !valid_name(share)) {
+        return error_exit("use --share NAME only when granting access to a named project folder")
+    }
     target, ok := resolve_target(host, REQUEST_PC, true)
     if !ok || target.pin == "" || target.identity == "" || env("ECO_PEER") != "" ||
        (expected_peer != "" && expected_peer != target.pin) {
@@ -52,22 +86,40 @@ agent_admin :: proc(host: string, args: []string, expected_peer := "") -> int {
     if !valid { return error_exit("invalid peer key") }
     if args[0] == "revoke" && len(args) == 1 {
         if !save_agent_grant(key, {}) { return error_exit("cannot revoke agent access") }
-        fmt.println("Agent access revoked for", host)
+        // Single-connection approvals only exist on the running listener.
+        reply, _ := control_exchange(tray_control_path(eco_home()),fmt.tprintf("end-agents\t%s",target.pin))
+        if reply == "ok\n" { fmt.println("Agent access revoked for", host) }
+        else {
+            fmt.println("Saved agent access revoked for",host)
+            fmt.eprintln("Cannot check one-time approvals. End any active agent session in Eco Control.")
+        }
         return 0
     }
-    if args[0] != "allow" || len(args) > 4 { return error_exit(USAGE) }
-    providers := AGENT_PROVIDERS
-    if len(args) > 1 {
-        providers = strings.join(args[1:], ",", context.temp_allocator)
-        if !valid_providers(providers) { return error_exit("expected codex, claude or agy once each") }
+    if args[0] != "allow" { return error_exit(USAGE) }
+    g := Agent_Grant{host = host, identity = target.identity, providers = AGENT_PROVIDERS, share = share}
+    rest := args[1:]
+    if len(rest) >= 2 && rest[0] == "--for" {
+        seconds, parsed := agent_duration(rest[1])
+        if !parsed { return error_exit("expected 12h, 1d, 1w or always") }
+        if seconds != 0 { g.expiry = unix_now()+seconds }
+        rest = rest[2:]
+    }
+    if len(rest) > 0 && rest[0] == "--no-usage" {
+        g.no_usage = true
+        rest = rest[1:]
+    }
+    if len(rest) > 0 {
+        g.providers = strings.join(rest, ",", context.temp_allocator)
+        if !valid_providers(g.providers) { return error_exit("expected codex, claude or agy once each") }
     }
     if eco_check_private_dir(strings.clone_to_cstring(eco_home(), context.temp_allocator)) != 1 {
         return error_exit("ECO_HOME must be private and owned by you")
     }
-    if !save_agent_grant(key, {host, target.identity, providers}) {
+    if !save_agent_grant(key, g) {
         return error_exit("cannot save grant; use a paired guest without desktop access")
     }
-    fmt.printfln("Allowed %s to use %s on this computer, including subscription usage", host, providers)
+    fmt.printfln("Allowed %s to use %s for %s (%s)", host, g.providers,
+                 g.share if g.share != "" else "any granted folder", usage_flag(g))
     return 0
 }
 
@@ -104,11 +156,15 @@ agent_command :: proc(program := "") -> (args: []string, ok: bool) {
 }
 
 agent_cli :: proc(host, share: string, args: []string) -> int {
-    if host == "" || share == REQUEST_PC || (share != "" && args[0] != "acp") {
-        return error_exit("use --host NAME and, for acp, --share LOCAL_FOLDER")
+    if args[0] == "agents" && len(args) == 2 && args[1] == "request" {
+        return agent_request_cli(host, share)
     }
     if args[0] == "agents" && len(args) > 1 && (args[1] == "allow" || args[1] == "revoke") {
-        return agent_admin(host, args[1:])
+        if host == "" { return error_exit("use --host NAME") }
+        return agent_admin(host, args[1:], share=share)
+    }
+    if host == "" || share == REQUEST_PC || (share != "" && args[0] != "acp") {
+        return error_exit("use --host NAME and, for acp, --share LOCAL_FOLDER")
     }
     prefix, ok := agent_command()
     if !ok { return error_exit("install eco-agents next to eco and Python 3.9+ (or set ECO_AGENT_PYTHON)") }
@@ -122,8 +178,7 @@ agent_cli :: proc(host, share: string, args: []string) -> int {
 open_agent :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, body: []byte) {
     _ , _ = runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
     link := stream.link
-    if len(body) != 0 || s.policy.required || link.binding.length != 0 || link.rights != 0 ||
-       link.binding.once != 0 || link.scope >= 0 {
+    if len(body) != 0 || !agent_connection(s, stream) {
         fail_call(stream, call, "agents require an unscoped guest connection")
         return
     }
@@ -131,13 +186,19 @@ open_agent :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, body: []byte
     i := peer_index(&p, link.client_key)
     own: [32]byte
     ecdh.private_key_public_bytes(&s.own, own[:])
-    if !valid || !p.enabled || i < 0 || p.peers[i].trusted || p.peers[i].agents.identity != hex_key(own) {
+    if !valid || !p.enabled || i < 0 || p.peers[i].trusted || p.peers[i].view_only {
         fail_call(stream, call, "agent access not granted on this computer")
         return
     }
     g := p.peers[i].agents
     digest := agent_fingerprint(g)
-    if link.binding.agents != {} && link.binding.agents != digest {
+    if a := &link.binding.agent_once; a.host[0] != 0 {
+        g = Agent_Grant{host = strings.trim_right(string(a.host[:]), "\x00"), identity = hex_key(own),
+                        providers = strings.trim_right(string(a.providers[:]), "\x00"),
+                        share = strings.trim_right(string(a.share[:]), "\x00"), no_usage = a.no_usage}
+    }
+    if !agent_active(g, unix_now()) || g.identity != hex_key(own) ||
+       link.binding.agents != {} && link.binding.agents != digest {
         fail_call(stream, call, "agent access not granted on this computer")
         return
     }
@@ -152,7 +213,8 @@ open_agent :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, body: []byte
     defer _ = eco_close(dir)
     argv := make([dynamic]string, context.temp_allocator)
     append(&argv, ..prefix)
-    append(&argv, "worker", g.host, g.identity, hex_key(link.client_key), g.providers)
+    append(&argv, "worker", g.host, g.identity, hex_key(link.client_key), g.providers,
+           g.share if g.share != "" else "*", usage_flag(g))
     words := make([]cstring, len(argv)+1, context.temp_allocator)
     for arg, j in argv { words[j] = strings.clone_to_cstring(arg, context.temp_allocator) }
     call.pid = eco_spawn(raw_data(words), raw_data(call.output[:]), dir, &call.input, -1, 0, 0)
@@ -160,5 +222,6 @@ open_agent :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, body: []byte
     // Reuse the ordinary stdin, cancellation, exit, timeout and process-tree handling.
     call.op = .Run
     link.binding.agents = digest
+    link.grant_expiry = g.expiry
     call.deadline = time.tick_add(time.tick_now(), 24*time.Hour)
 }

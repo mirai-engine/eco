@@ -68,7 +68,7 @@ await Effect.runPromise(program.pipe(Effect.scoped, Effect.provide(NodeServices.
 def main(checkout):
     with ExitStack() as stack:
         pair = Pair(stack)
-        pair.allow()
+        pair.approve("1w")
         env = dict(pair.client, ECO_BIN=str(BINARY), PROJECT=str(pair.project))
         for key in ("USER", "SHELL", "TERM"):
             if key in os.environ:

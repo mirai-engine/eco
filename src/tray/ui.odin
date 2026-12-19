@@ -286,7 +286,7 @@ shares_page :: proc(a: ^App, y0: int) -> int {
         text(a,{36,y,126,42},"Local path",muted)
         field(a,{176,y,w-332,42},&a.folder,"Local folder path")
         button(a,{w-146,y,110,42},"Browse",{kind=.Browse})
-        text(a,{176,y+60,w-212,26},"Guests need approval for a session or permanent access.",muted,0)
+        text(a,{176,y+60,w-212,26},"Choose each guest’s permissions in Devices.",muted,0)
         button(a,{w-200,y+112,164,40},"Share folder",{kind=.Add},ink,true)
         return y+182
     }
@@ -310,6 +310,31 @@ shares_page :: proc(a: ^App, y0: int) -> int {
         y += 76
     }
     return y+16
+}
+
+time_left :: proc(expiry, now: u64) -> string {
+    if expiry == 0 { return "No expiry" }
+    if expiry <= now { return "Expired" }
+    minutes := (expiry-now+59)/60
+    if minutes >= 1440 && minutes%1440 == 0 { return fmt.tprintf("%dd left",minutes/1440) }
+    if minutes >= 1440 { return fmt.tprintf("%dd %dh left",minutes/1440,minutes%1440/60) }
+    if minutes >= 60 && minutes%60 == 0 { return fmt.tprintf("%dh left",minutes/60) }
+    if minutes >= 60 { return fmt.tprintf("%dh %dm left",minutes/60,minutes%60) }
+    return fmt.tprintf("%d min left",minutes)
+}
+
+agent_grant_row :: proc(a: ^App, y: int, grant: eco.Agent_Grant, once: bool) {
+    duration := "This connection" if once else time_left(grant.expiry,eco.unix_now())
+    share := grant.share if grant.share != "" else "Any granted folder"
+    stats := "Limits hidden" if grant.no_usage else "Limits shared"
+    text(a,{36,y,a.width-260,26},fmt.tprintf("%s   ·   %s",share,grant.providers))
+    text(a,{36,y+27,a.width-260,24},fmt.tprintf("%s   ·   %s",duration,stats),muted,0)
+    if once {
+        button(a,{a.width-220,y+6,184,38},"End agent access",
+               {kind=.Answer,key=fmt.tprintf("end-agents\t%s",a.peer)},danger)
+    } else {
+        button(a,{a.width-220,y+6,184,38},"Revoke agents",{kind=.RevokeAgents,key=a.peer},danger)
+    }
 }
 
 device_page :: proc(a: ^App, y0: int, peer: ^eco.Trust_Entry, trusted: bool) -> int {
@@ -340,17 +365,30 @@ device_page :: proc(a: ^App, y0: int, peer: ^eco.Trust_Entry, trusted: bool) -> 
         for h in a.hosts {
             if a.peer_by_address[h.address] == key { alias = h.name; break }
         }
-        if grant != {} || alias != "" {
+        once := a.status.agent_once[key]
+        if grant != {} || alias != "" || once != {} {
             text(a,{36,y,w-72,26},"Agents on this computer",accent)
             y += 32
-            if grant != {} {
-                text(a,{36,y,w-260,38},fmt.tprintf("Shared with %s   ·   %s",grant.host,grant.providers))
-                button(a,{w-220,y,184,38},"Revoke agents",{kind=.RevokeAgents,key=key},danger)
+            if once != {} {
+                agent_grant_row(a,y,once,true)
+            } else if grant != {} {
+                agent_grant_row(a,y,grant,false)
             } else if a.confirm_agents {
                 text(a,{36,y,w-72,26},"This guest can send prompts, spend quota and see subscription limits.",warn,0)
                 y += 34
+                text(a,{36,y,132,42},"Guest folder")
+                field(a,{176,y,w-212,42},&a.manual_share,"Any folder this guest shares with you")
+                y += 54
+                labels := agent_labels
+                text(a,{36,y,132,42},"Duration")
+                segment(a,{176,y,w-212,42},labels[1:],a.manual_period,.ManualPeriod)
+                y += 54
                 button(a,{36,y,120,38},"Cancel",{kind=.Select,key=key})
-                button(a,{w-220,y,184,38},"Allow all three",{kind=.AllowAgents,key=key,value=alias},ink,true)
+                if a.manual_share == "" || eco.valid_name(a.manual_share) {
+                    button(a,{w-220,y,184,38},"Allow all three",{kind=.AllowAgents,key=key,value=alias},ink,true)
+                } else {
+                    text(a,{176,y,w-212,38},"Enter a folder name as shown in Eco, without its path.",warn,0)
+                }
             } else {
                 text(a,{36,y,w-260,38},"Codex, Claude Code and Antigravity")
                 button(a,{w-220,y,184,38},"Share agents…",{kind=.ConfirmAgents,key=key})
@@ -368,11 +406,8 @@ device_page :: proc(a: ^App, y0: int, peer: ^eco.Trust_Entry, trusted: bool) -> 
         for share in a.policy.shares {
             access, expiry := "No access", "Grant access"
             if j := eco.rule_index(&a.policy,peer.key,share.name); j >= 0 {
-                rule,now := a.policy.rules[j],eco.unix_now()
-                access, expiry = rights_summary(rule.mask), "No expiry"
-                if rule.expiry != 0 {
-                    expiry = fmt.tprintf("%d min left",(rule.expiry-now+59)/60) if now<rule.expiry else "Expired"
-                }
+                rule := a.policy.rules[j]
+                access, expiry = rights_summary(rule.mask), time_left(rule.expiry,eco.unix_now())
             }
             row(a,y,share.name,access,expiry,{kind=.Select,key=key,value=share.name})
             y += 76
@@ -500,9 +535,7 @@ remote_page :: proc(a: ^App, y0: int) -> int {
             }
             y += 54
             if key := a.peer_by_address[h.address]; key != "" {
-                row(a,y,"Agents for T3 Code","Check sign-in and models on the other computer","List agents",
-                    {kind=.DiscoverAgents,key=h.name})
-                y += 76
+                y = remote_agents(a,y,h.name,key)
                 if a.quotas.process == nil {
                     row(a,y,"Subscription limits for T3","Start a local HTTP source on 127.0.0.1:" + QUOTA_PORT,
                         "Start source",{kind=.Quotas,key=h.name})
@@ -521,6 +554,7 @@ remote_page :: proc(a: ^App, y0: int) -> int {
             break
         }
     }
+    if a.task.kind == .RequestAgents && a.task.host == a.host && !a.adding { return y+16 }
     if busy && !a.adding { button(a,{w-164,y,128,36},"Cancel",{kind=.Cancel},danger) }
     if busy || a.task.host==a.host || a.adding && a.task.kind==.Pair {
         result := a.result
@@ -532,6 +566,78 @@ remote_page :: proc(a: ^App, y0: int) -> int {
         }
     }
     return y+16
+}
+
+remote_agents :: proc(a: ^App, y0: int, host, key: string) -> int {
+    y,w := y0,a.width
+    text(a,{36,y,w-394,40},"Agents for T3 Code",accent)
+    button(a,{w-368,y,178,40},"Close" if a.choosing_agent_folder else "Request agents",
+           {kind=.RequestAgents,key=host},ink,!a.choosing_agent_folder)
+    button(a,{w-178,y,142,40},"List agents",{kind=.DiscoverAgents,key=host})
+    y += 50
+    if a.choosing_agent_folder {
+        pub,ok := eco.parse_peer(key)
+        i := eco.peer_index(&a.policy,pub)
+        any_folder := false
+        if ok && i>=0 && !a.policy.peers[i].trusted && !a.policy.peers[i].view_only {
+            for share in a.policy.shares {
+                grant := eco.share_grant(&a.policy,pub,share.name,eco.unix_now())
+                if grant.mask == 0 { continue }
+                if !any_folder {
+                    text(a,{36,y,w-72,28},"Choose a folder on this computer to send the request.",muted,0)
+                    y += 30
+                    any_folder = true
+                }
+                row(a,y,share.name,fmt.tprintf("%s   ·   %s",rights_summary(grant.mask),
+                    time_left(grant.expiry,eco.unix_now())),"Send request",
+                    {kind=.RequestAgents,key=host,value=share.name})
+                y += 76
+            }
+        }
+        if !any_folder {
+            row(a,y,"Grant folder access first","Use a guest device and share one of your local folders.",
+                "Manage access",{kind=.Select,key=key})
+            y += 76
+        }
+    } else if a.task.kind == .RequestAgents && a.task.host == host && a.result != "" {
+        waiting := a.task.process != nil
+        text(a,{36,y,w-202 if waiting else w-72,36},a.result,muted,0)
+        if waiting { button(a,{w-154,y,118,36},"Cancel",{kind=.Cancel},danger) }
+        y += 42
+    }
+    if !a.choosing_agent_folder { fill(a,{36,y+4,w-72,1},line) }
+    return y+10
+}
+
+agent_approval :: proc(a: ^App, q: Share_Request) -> int {
+    agent_choices(a,q.ticket)
+    w := a.width
+    fill(a,{0,74,w,242},0x112e29)
+    text(a,{28,82,w-258,26},fmt.tprintf("%s requests agents for %s",q.label,q.name),accent)
+    text(a,{w-220,82,192,26},fmt.tprintf("Key   %s",q.key[:12]),muted,0)
+    text(a,{28,111,w-56,24},"Selected agents can use your subscriptions. Project tools run on the requesting computer.",ink,0)
+    step := (w-238)/3
+    for name,i in ([?]string{"Codex","Claude Code","Antigravity"}) {
+        active := a.agent_mask & (u8(1)<<uint(i)) != 0
+        button(a,{28+i*step,144,step-8,38},name,{kind=.AgentChoice,index=i},ink,active)
+    }
+    toggle(a,{w-212,144,202,38},"Share limits",{kind=.AgentChoice,index=3},a.agent_mask & 8 != 0)
+    labels := agent_labels
+    text(a,{28,197,112,42},"Duration")
+    segment(a,{144,197,w-172,42},labels[:],a.agent_period,.AgentPeriod)
+    value := agent_answer(q,a.agent_mask,a.agent_period)
+    if value == "" {
+        text(a,{28,256,w-310,38},"Choose at least one agent.",warn,0)
+    } else {
+        note := "Until this connection closes"
+        if a.agent_period == len(agent_periods)-1 { note = "Until you revoke access" }
+        else if a.agent_period != 0 { note = "Starts now and survives reconnection" }
+        text(a,{28,256,w-348,38},note,muted,0)
+        actions := agent_actions
+        button(a,{w-308,256,176,38},actions[a.agent_period],{kind=.Answer,key=value},ink,true)
+    }
+    button(a,{w-120,256,92,38},"Deny",{kind=.Answer,key=fmt.tprintf("reject-agents\t%s",q.ticket)},danger)
+    return 316
 }
 
 // On low-density windows sample glyphs and curved edges at twice the output resolution.
@@ -606,6 +712,8 @@ draw :: proc(a: ^App) {
             }
         }
         top = 184
+    } else if a.status.access.agents {
+        top = agent_approval(a,a.status.access)
     } else if q := a.status.access; q.ticket != "" {
         fill(a, {0,74,a.width,148}, 0x112e29)
         text(a, {28,82,a.width-258,26}, fmt.tprintf("%s requests access",q.label), accent)

@@ -9,7 +9,7 @@ import s "vendor:sdl3"
 import eco ".."
 
 Child :: enum {Server, Helper, Query, Detached}
-Remote :: enum {None, Pair, Shares, Agent, Request, PC, Control, View, DiscoverAgents}
+Remote :: enum {None, Pair, Shares, Agent, Request, PC, Control, View, DiscoverAgents, RequestAgents}
 Task :: struct {
     process: ^s.Process,
     kind: Remote,
@@ -197,7 +197,7 @@ end run`
     detach(a, args[:])
 }
 
-query :: proc(a: ^App, kind: Remote, host: string) {
+query :: proc(a: ^App, kind: Remote, host: string, share := "") {
     if a.task.process != nil { notice(a, "Finish or cancel the current request first"); return }
     exe := eco.sibling("eco")
     args: []string
@@ -216,6 +216,9 @@ query :: proc(a: ^App, kind: Remote, host: string) {
     case .View: args = {exe,"--host",host,"request",eco.REQUEST_VIEW}
     case .Agent: args = {exe, "--host", host, "start", "--tty", "--", agent_command(a.cfg.agent)}
     case .DiscoverAgents: args = {exe, "--host", host, "agents"}
+    case .RequestAgents:
+        if !eco.valid_name(share) { notice(a, "Select a shared folder."); return }
+        args = {exe, "--host", host, "--share", share, "agents", "request"}
     case .Request:
         if !eco.valid_name(a.request_name) { notice(a, "Enter the name of the shared folder."); return }
         args = {exe, "--host", host, "request", a.request_name}
@@ -228,6 +231,7 @@ query :: proc(a: ^App, kind: Remote, host: string) {
     replace(&a.task.host, host)
     message := "Connecting..."
     if kind == .Request { message = fmt.tprintf("Waiting for %s to approve %s...", host, a.request_name) }
+    if kind == .RequestAgents { message = fmt.tprintf("Waiting for %s to approve agents for %s…", host, share) }
     if kind == .PC || kind == .Control { message = "Waiting for Full PC access..." }
     if kind == .View { message = "Waiting for View only access..." }
     replace(&a.result, message)
@@ -277,6 +281,7 @@ poll_task :: proc(a: ^App) {
         replace(&a.result, fmt.tprintf("%s   Remote PTY   %s", task.host, output))
     } else if task.kind == .Shares && output == "" { replace(&a.result, "Connected. No folders available.") }
     else if task.kind == .Request { replace(&a.result, "Access approved. Select Use folder to connect.") }
+    else if task.kind == .RequestAgents { notice(a, "Approved. Choose List agents to check availability.") }
     else if task.kind == .Control || task.kind == .View {
         replace(&a.result,"")
         mode := "view" if task.kind == .View else "control"

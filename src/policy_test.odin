@@ -155,3 +155,32 @@ policy_agents_require_guest_and_reset_with_role :: proc(t: ^testing.T) {
         testing.expect(t, !accepted)
     }
 }
+
+@(test)
+agent_expiry_and_folder :: proc(t: ^testing.T) {
+    guest, self: [32]byte = 1, 2
+    key := hex_key(guest)
+    start := fmt.tprintf("%speer\t%s\tguest\nagents\t%s\tmac\t%s\tcodex", POLICY_HEADER,key,key,hex_key(self))
+    record := fmt.tprintf("%s\tmirai\t100\tno-usage\n", start)
+    p, ok := parse_policy(record)
+    testing.expect(t, ok)
+    if !ok { return }
+    testing.expect_value(t,policy_text(&p),record)
+    g := p.peers[0].agents
+    testing.expect(t,g.no_usage && g.share == "mirai" && g.expiry == 100)
+    testing.expect(t,agent_active(g,99) && !agent_active(g,100) && !agent_active(g,101))
+    previous := agent_fingerprint(g)
+    g.expiry = 0
+    testing.expect(t,agent_active(g,101) && agent_fingerprint(g) != previous)
+    g = p.peers[0].agents
+    g.share = "other"
+    testing.expect(t,agent_fingerprint(g) != previous)
+    g = p.peers[0].agents
+    g.no_usage = false
+    testing.expect(t,agent_fingerprint(g) != previous)
+    for bad in ([]string{"\t--pc\t100\tusage","\twork\t-1\tusage","\twork\t100\tshare",
+                         "\twork\t100","\twork\t100\tusage\textra","\twork\t\tusage"}) {
+        _, parsed := parse_policy(fmt.tprintf("%s%s\n",start,bad))
+        testing.expectf(t,!parsed,"accepted %q",bad)
+    }
+}

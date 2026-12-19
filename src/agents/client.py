@@ -27,8 +27,8 @@ class Channel(Child):
         try:
             msg = self.next(timeout)
         except Error:
-            raise Error("Eco agent channel unavailable. Verify the route, guest role, "
-                        "two-way pairing and 'agents allow' on the other computer.") from None
+            raise Error("Eco agent channel unavailable. Verify the route, guest role and two-way pairing. "
+                        "If access expired, choose Request agents in Eco Control.") from None
         if msg.get("type") == "error":
             raise Error(str(msg.get("message", "Agent failed"))[:350])
         return msg

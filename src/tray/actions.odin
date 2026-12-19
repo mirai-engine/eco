@@ -12,6 +12,7 @@ Action :: enum {
     Inspect, Kill, Pair, Default, Control, View, Agent, Shell, Shares, Cancel, Attach,
     Provider, Preset, Request, Scope, New, Settings, Host, Access, PC,
     DiscoverAgents, ConfirmAgents, AllowAgents, RevokeAgents, Quotas, CopyQuotaURL,
+    RequestAgents, AgentChoice, AgentPeriod, ManualPeriod,
 }
 Intent :: struct {
     kind: Action,
@@ -78,23 +79,27 @@ save :: proc(a: ^App, restart: bool) -> bool {
     return true
 }
 
-ttl_labels :: [?]string{"1h", "6h", "24h", "No expiry"}
+ttl_labels :: [?]string{"1h", "6h", "12h", "1 day", "1 week", "Always"}
+grant_seconds :: [?]u64{3600, 21600, 43200, 86400, 604800, 0}
 grant_args :: proc(key, name: string, mask: u8, ttl: int) -> []string {
     if mask == 0 || ttl < 0 || ttl >= len(ttl_labels) { return nil }
-    seconds := eco.PRESET_TTLS
+    seconds := grant_seconds
     args := make([]string, 6, context.temp_allocator)
     args[0], args[1], args[2], args[3] = "access", "grant", key, name
     args[4], args[5] = eco.rights_text(mask), fmt.tprintf("%d", seconds[ttl])
-    return args[:5] if ttl == 3 else args
+    return args[:5] if seconds[ttl] == 0 else args
 }
 
 dispatch :: proc(a: ^App, i: Intent) {
     a.dirty = true
     ok := true
     confirmed := a.confirm_agents && a.peer == i.key
-    a.confirm_agents = false
+    if i.kind != .ManualPeriod && !(i.kind == .Edit && i.field == &a.manual_share) {
+        a.confirm_agents = false
+    }
     switch i.kind {
     case .Page:
+        a.choosing_agent_folder = false
         a.page, a.scroll, a.refresh = Page(i.index), 0, 0
         a.adding, a.settings, a.focus = false, false, nil
         replace(&a.host, "")
@@ -106,6 +111,7 @@ dispatch :: proc(a: ^App, i: Intent) {
         a.focus = &a.share if a.page == .Shares else &a.alias
         return
     case .Host:
+        a.choosing_agent_folder = false
         replace(&a.host, i.key)
         a.scroll = 0
         return
@@ -173,7 +179,7 @@ dispatch :: proc(a: ^App, i: Intent) {
         } else if key, valid := eco.parse_peer(a.peer); valid {
             if j := eco.rule_index(&a.policy, key, a.grant); j >= 0 {
                 a.rights = a.policy.rules[j].mask
-                if a.policy.rules[j].expiry == 0 { a.ttl = 3 }
+                if a.policy.rules[j].expiry == 0 { a.ttl = len(grant_seconds)-1 }
             }
         }
         a.custom = a.rights != eco.CAP_READ && a.rights != eco.CAP_READ|eco.CAP_WRITE
@@ -203,6 +209,19 @@ dispatch :: proc(a: ^App, i: Intent) {
     case .Control: query(a,.Control,i.key); return
     case .View: query(a,.View,i.key); return
     case .Agent: query(a, .Agent, i.key); return
+    case .RequestAgents:
+        if a.task.process != nil { notice(a, "Finish or cancel the current request first"); return }
+        if i.value == "" {
+            a.choosing_agent_folder = !a.choosing_agent_folder
+            replace(&a.result, "")
+            return
+        }
+        a.choosing_agent_folder = false
+        query(a, .RequestAgents, i.key, i.value)
+        return
+    case .AgentChoice: a.agent_mask ~= u8(1)<<uint(i.index); return
+    case .AgentPeriod: a.agent_period = i.index; return
+    case .ManualPeriod: a.manual_period = i.index; return
     case .DiscoverAgents: query(a, .DiscoverAgents, i.key); return
     case .Quotas: toggle_quotas(a, i.key); return
     case .CopyQuotaURL:
@@ -210,9 +229,14 @@ dispatch :: proc(a: ^App, i: Intent) {
             notice(a, "URL copied. In T3, add an HTTP source under Usage providers.")
         }
         return
-    case .ConfirmAgents: a.confirm_agents = a.peer == i.key; return
+    case .ConfirmAgents:
+        a.confirm_agents, a.manual_period = a.peer == i.key, 0
+        replace(&a.manual_share, "")
+        return
     case .AllowAgents:
-        ok = confirmed && eco.agent_admin(i.value, {"allow"}, i.key) == 0
+        periods := agent_periods
+        ok = confirmed && eco.agent_admin(i.value, {"allow","--for",periods[a.manual_period+1]},
+                                         i.key, a.manual_share) == 0
     case .RevokeAgents:
         pub, valid := eco.parse_peer(i.key)
         ok = valid && a.peer == i.key && eco.save_agent_grant(pub, {})

@@ -144,7 +144,7 @@ parse_policy :: proc(text: string) -> (p: Sharing, ok: bool) {
     rest := text[len(POLICY_HEADER):]
     for line in strings.split_iterator(&rest, "\n") {
         if line == "" { continue }
-        f := strings.split_n(line, "\t", 6, context.temp_allocator)
+        f := strings.split_n(line, "\t", 9, context.temp_allocator)
         if len(f) < 3 { return {}, false }
         switch f[0] {
         case "share":
@@ -161,13 +161,20 @@ parse_policy :: proc(text: string) -> (p: Sharing, ok: bool) {
                peer_index(&p, key) >= 0 || len(p.peers) >= 4096 { return {}, false }
             append(&p.peers, Peer{key = key, trusted = f[2] == "trusted", view_only = view})
         case "agents":
-            if len(f) != 5 { return {}, false }
+            if len(f) != 5 && len(f) != 8 { return {}, false }
             key, valid := parse_peer(f[1])
             _, identity := parse_peer(f[3])
             i := peer_index(&p, key)
             if !valid || !identity || i < 0 || p.peers[i].trusted || p.peers[i].view_only ||
                p.peers[i].agents != {} || !valid_name(f[2]) || !valid_providers(f[4]) { return {}, false }
-            p.peers[i].agents = {f[2], f[3], f[4]}
+            g := Agent_Grant{host = f[2], identity = f[3], providers = f[4]}
+            if len(f) == 8 {
+                expiry, parsed := decimal_seconds(f[6])
+                if !parsed || (f[5] != "" && !valid_name(f[5])) ||
+                   (f[7] != "usage" && f[7] != "no-usage") { return {}, false }
+                g.share, g.expiry, g.no_usage = f[5], expiry, f[7] == "no-usage"
+            }
+            p.peers[i].agents = g
         case "grant":
             if len(f) != 5 { return {}, false }
             key, valid := parse_peer(f[1])
@@ -230,7 +237,11 @@ policy_text :: proc(p: ^Sharing, filter := "", section := "") -> string {
                 role := "trusted" if peer.trusted else ("view" if peer.view_only else "guest")
                 fmt.sbprintf(&b, "peer\t%s\t%s\n", key, role)
                 if g := peer.agents; g != {} {
-                    fmt.sbprintf(&b, "agents\t%s\t%s\t%s\t%s\n", key, g.host, g.identity, g.providers)
+                    fmt.sbprintf(&b, "agents\t%s\t%s\t%s\t%s", key, g.host, g.identity, g.providers)
+                    if g.share != "" || g.expiry != 0 || g.no_usage {
+                        fmt.sbprintf(&b, "\t%s\t%d\t%s", g.share, g.expiry, usage_flag(g))
+                    }
+                    strings.write_byte(&b, '\n')
                 }
             }
         }

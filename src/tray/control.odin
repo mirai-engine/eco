@@ -10,6 +10,7 @@ Share_Request :: struct {
     ticket, key, label, name, folder: string,
     mask: u8,
     ttl: u64,
+    agents: bool,
 }
 Status :: struct {
     mode: string,
@@ -17,6 +18,7 @@ Status :: struct {
     access: Share_Request,
     sessions: map[string]int,
     once: map[string]string,
+    agent_once: map[string]eco.Agent_Grant,
 }
 
 hex_id :: proc(s: string, n: int) -> bool {
@@ -31,6 +33,7 @@ parse_status :: proc(text: string) -> (s: Status, ok: bool) {
     if !strings.has_suffix(text, "\n") { return {}, false }
     s.sessions = make(map[string]int, context.temp_allocator)
     s.once = make(map[string]string, context.temp_allocator)
+    s.agent_once = make(map[string]eco.Agent_Grant, context.temp_allocator)
     rest := text
     for line in strings.split_iterator(&rest, "\n") {
         if line == "" { continue }
@@ -55,7 +58,15 @@ parse_status :: proc(text: string) -> (s: Status, ok: bool) {
             ttl, ok := eco.decimal_seconds(f[6])
             mask := eco.parse_rights(f[5])
             if !ok || (f[7] != "" && mask == 0) || (f[7] == "" && f[5] != "") { return {}, false }
-            s.access = {f[1],f[2],f[3],f[4],f[7],mask,ttl}
+            s.access = {f[1],f[2],f[3],f[4],f[7],mask,ttl,false}
+        case "agents-request":
+            if len(f) != 5 || !hex_id(f[1],32) || !hex_id(f[2],64) || s.access.ticket != "" ||
+               !eco.valid_name(f[3]) || !eco.valid_name(f[4]) { return {}, false }
+            s.access = {ticket = f[1], key = f[2], label = f[3], name = f[4], agents = true}
+        case "agents-once":
+            if len(f) != 5 || !hex_id(f[1],64) || !eco.valid_name(f[2]) ||
+               !eco.valid_providers(f[3]) || (f[4] != "usage" && f[4] != "no-usage") { return {}, false }
+            s.agent_once[f[1]] = {share = f[2], providers = f[3], no_usage = f[4] == "no-usage"}
         case "once":
             if len(f)!=3 || !hex_id(f[1],64) || !eco.valid_request(f[2]) { return {},false }
             scope := "Full PC" if f[2]==eco.REQUEST_PC else ("View only" if f[2]==eco.REQUEST_VIEW else f[2])
@@ -68,6 +79,29 @@ parse_status :: proc(text: string) -> (s: Status, ok: bool) {
         }
     }
     return s, s.mode != ""
+}
+
+agent_periods :: [?]string{"once","12h","1d","1w","always"}
+agent_labels :: [?]string{"Once","12 hours","1 day","1 week","Always"}
+agent_actions :: [?]string{"Allow once","Allow for 12 hours","Allow for 1 day","Allow for 1 week","Always allow"}
+
+agent_choices :: proc(a: ^App, ticket: string) {
+    if string(a.agent_ticket[:]) == ticket { return }
+    copy(a.agent_ticket[:], ticket)
+    a.agent_mask, a.agent_period = 15, 0
+}
+
+agent_answer :: proc(q: Share_Request, mask: u8, period: int) -> string {
+    if !q.agents || !hex_id(q.ticket,32) || mask & 7 == 0 || period < 0 ||
+       period >= len(agent_periods) { return "" }
+    providers := ""
+    for name, i in ([?]string{"codex","claude","agy"}) {
+        if mask & (u8(1)<<uint(i)) == 0 { continue }
+        providers = name if providers == "" else fmt.tprintf("%s,%s",providers,name)
+    }
+    periods := agent_periods
+    return fmt.tprintf("allow-agents\t%s\t%s\t%s\t%s",q.ticket,periods[period],providers,
+                       "usage" if mask & 8 != 0 else "no-usage")
 }
 
 decision :: proc(p: Pending, role: string) -> string {

@@ -37,6 +37,11 @@ App :: struct {
     request_host, request_name: string,
     host, draft_address, draft_path: string,
     adding, custom, settings, confirm_agents: bool,
+    choosing_agent_folder: bool,
+    agent_ticket: [32]byte,
+    agent_mask: u8,
+    agent_period, manual_period: int,
+    manual_share: string,
     notice_until: u64,
     rights: u8,
     ttl: int,
@@ -254,13 +259,10 @@ init_config :: proc(a: ^App) -> bool {
     a.server_key = fmt.tprintf("%s/server.key", a.home)
     a.client_key = eco.env("ECO_KEY")
     if a.client_key == "" { a.client_key = fmt.tprintf("%s/client.key", a.home) }
-    control := eco.env("ECO_CONTROL_SOCKET")
+    control := eco.tray_control_path(a.home)
     when ODIN_OS == .Windows {
-        prefix := eco.default_pipe_name()
-        if control == "" { control = fmt.tprintf("%s-control", prefix) }
-        a.desktop_path = fmt.tprintf("%s-desktop", prefix)
+        a.desktop_path = fmt.tprintf("%s-desktop", eco.default_pipe_name())
     } else {
-        if control == "" { control = fmt.tprintf("%s/control", a.home) }
         a.desktop_path = fmt.tprintf("%s/desktop.sock", a.home)
     }
     a.control.path, a.control.fd = z(control), -1

@@ -28,6 +28,7 @@ Binding :: struct {
     length: int,
     checked: time.Tick,
     once: u8, // Rights on this verified link only.
+    agent_once: Agent_Once,
 }
 
 binding_name :: proc(b: ^Binding) -> string { return string(b.name[:b.length]) }
@@ -44,7 +45,9 @@ binding_valid :: proc(b: ^Binding, force := false) -> bool {
     if !ok || !trust_permits(b.clients, b.key[:]) { return false }
     if b.agents != {} {
         i := peer_index(&p, b.key)
-        if i < 0 || p.peers[i].agents == {} || agent_fingerprint(p.peers[i].agents) != b.agents {
+        if !p.enabled || i < 0 || p.peers[i].trusted || p.peers[i].view_only ||
+           (b.agent_once.host[0] == 0 && !agent_active(p.peers[i].agents, unix_now())) ||
+           agent_fingerprint(p.peers[i].agents) != b.agents {
             return false
         }
     }
@@ -133,9 +136,12 @@ Share_Request :: struct {
     name: [NAME_MAX]byte,
     length: int,
     nonce: [32]byte,
+    return_host: [NAME_MAX]byte,
+    return_len: int,
+    previous: [32]byte,
 }
 
-pending_share :: proc(s: ^Server, peer: [32]byte = {}) -> (^Stream, ^Server_Call) {
+pending_access :: proc(s: ^Server, peer: [32]byte = {}) -> (^Stream, ^Server_Call) {
     oldest: ^Server_Call
     owner: ^Stream
     for link in s.links {
@@ -143,7 +149,8 @@ pending_share :: proc(s: ^Server, peer: [32]byte = {}) -> (^Stream, ^Server_Call
         for stream in link.streams {
             if stream == nil { continue }
             call := cast(^Server_Call)stream.application
-            if call == nil || call.op != .Request_Share || call.done || call.request.length == 0 ||
+            if call == nil || (call.op != .Request_Share && call.op != .Request_Agents) ||
+               call.done || call.request.length == 0 ||
                time.tick_since(call.deadline) >= 0 { continue }
             if oldest == nil || time.tick_diff(call.deadline, oldest.deadline) > 0 {
                 oldest, owner = call, stream
@@ -172,7 +179,7 @@ request_share :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, name: str
     link := stream.link
     key := link.client_key
     folder := valid_name(name)
-    if !valid_request(name) ||
+    if link.binding.agents != {} || !valid_request(name) ||
        binding_name(&link.binding) != (name if folder else "") {
         fail_call(stream, call, "request access on the matching connection")
         return
@@ -190,7 +197,7 @@ request_share :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, name: str
         fail_call(stream,call,"the owner has not enabled access requests")
         return
     }
-    if _, pending := pending_share(s,key); pending != nil {
+    if _, pending := pending_access(s,key); pending != nil {
         fail_call(stream,call,"a request from this identity is already pending")
         return
     }
@@ -200,6 +207,10 @@ request_share :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, name: str
         fail_call(stream,call,"only paired guests can request access")
         return
     }
+    queue_access(call, name)
+}
+
+queue_access :: proc(call: ^Server_Call, name: string) {
     call.request.length = copy(call.request.name[:],name)
     random_bytes(call.request.nonce[:])
     call.deadline = time.tick_add(time.tick_now(),5*time.Minute)
@@ -215,8 +226,8 @@ share_ticket :: proc(q: ^Share_Request, share: ^Share) -> string {
 Share_Decision :: enum {Deny, Preset, Once, Always}
 
 share_decision :: proc(s: ^Server, ticket: string, decision: Share_Decision) -> string {
-    stream, call := pending_share(s)
-    if call == nil { return "error\tno pending request\n" }
+    stream, call := pending_access(s)
+    if call == nil || call.op != .Request_Share { return "error\tno pending share request\n" }
     lock := config_lock(s.policy_file)
     if lock < 0 { return "error\tpolicy busy\n" }
     defer close_fd(&lock)
@@ -232,7 +243,7 @@ share_decision :: proc(s: ^Server, ticket: string, decision: Share_Decision) -> 
     }
     i := peer_index(&p,key)
     link := stream.link
-    if !p.enabled || i < 0 || p.peers[i].trusted || share == nil ||
+    if !p.enabled || i < 0 || p.peers[i].trusted || share == nil || link.binding.agents != {} ||
        !binding_valid(&link.binding,true) || time.tick_since(call.deadline) >= 0 ||
        !valid_name(name) && decision == .Preset { return "error\taccess changed\n" }
     grant := Grant{scope = share.path, mask = share.mask}

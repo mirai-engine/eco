@@ -70,7 +70,7 @@ control_action :: proc(s: ^Server, request: string) -> string {
                          string(p.label[:p.label_len]), net.endpoint_to_string(p.remote, context.temp_allocator),
                          pair_ticket(p))
         }
-        if stream, call := pending_share(s); request != "sessions" && call != nil {
+        if stream, call := pending_access(s); request != "sessions" && call != nil {
             key, q := stream.link.client_key, &call.request
             name := string(q.name[:q.length])
             policy, valid := server_policy(s)
@@ -81,6 +81,11 @@ control_action :: proc(s: ^Server, request: string) -> string {
             if share != nil { rights, seconds, path = rights_text(share.mask), share.ttl, share.path }
             for &entry in entries {
                 if entry.key != key || !trust_active(&entry, unix_now()) { continue }
+                if call.op == .Request_Agents {
+                    fmt.sbprintf(&b, "agents-request\t%s\t%s\t%s\t%s\n", hex_key(q.nonce)[:32],
+                                 hex_key(key), string(q.return_host[:q.return_len]), name)
+                    break
+                }
                 fmt.sbprintf(&b, "request\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n",
                              share_ticket(q, share), hex_key(key), trust_label(&entry), name,
                              rights, seconds, path)
@@ -97,6 +102,12 @@ control_action :: proc(s: ^Server, request: string) -> string {
                 if target == "" { target = REQUEST_PC if l.rights == SHARE_ALL else REQUEST_VIEW }
                 fmt.sbprintf(&b,"once\t%s\t%s\n",hex_key(l.client_key),target)
             }
+            if a := &l.binding.agent_once; a.host[0] != 0 && request == "status" {
+                fmt.sbprintf(&b, "agents-once\t%s\t%s\t%s\t%s\n", hex_key(l.client_key),
+                             strings.trim_right(string(a.share[:]), "\x00"),
+                             strings.trim_right(string(a.providers[:]), "\x00"),
+                             "no-usage" if a.no_usage else "usage")
+            }
         }
         result := strings.to_string(b)
         return result if result != "" else "none\n"
@@ -107,11 +118,13 @@ control_action :: proc(s: ^Server, request: string) -> string {
         return "ok\n" if ok else "error\tinvalid policy\n"
     }
     args := strings.split(request, "\t", context.temp_allocator)
-    if len(args) == 2 && args[0] == "end-once" {
+    if args[0] == "allow-agents" || args[0] == "reject-agents" { return agent_decision(s, args) }
+    if len(args) == 2 && (args[0] == "end-once" || args[0] == "end-agents") {
         key, valid := parse_peer(args[1])
         if !valid { return "error\tinvalid peer\n" }
         for link in s.links {
-            if link != nil && link.client_key == key && link.binding.once != 0 {
+            if link != nil && link.client_key == key &&
+               (link.binding.once != 0 if args[0] == "end-once" else link.binding.agent_once.host[0] != 0) {
                 _ = send_record(link,.Close,[]byte{0},link.remote)
                 link.closing = true
             }
@@ -200,18 +213,28 @@ poll_control :: proc(s: ^Server, ctrl: ^Control, fd, event, timeout: ^c.int) {
     }
 }
 
-control_cli :: proc(args: []string) -> int {
-    if len(args) == 0 || len(args) > 3 { return error_exit(USAGE) }
-    path := env("ECO_CONTROL_SOCKET")
-    if !valid_local_path(path) { return error_exit("set ECO_CONTROL_SOCKET to a private endpoint") }
+tray_control_path :: proc(home: string) -> string {
+    if path := env("ECO_CONTROL_SOCKET"); path != "" { return path }
+    when ODIN_OS == .Windows { return fmt.tprintf("%s-control", default_pipe_name()) }
+    else { return fmt.tprintf("%s/control", home) }
+}
+
+control_exchange :: proc(path, request: string) -> (reply, error: string) {
+    if !valid_local_path(path) { return "", "set ECO_CONTROL_SOCKET to a private endpoint" }
     fd := eco_connect_local(strings.clone_to_cstring(path, context.temp_allocator))
-    if fd < 0 { return error_exit("control endpoint unavailable") }
+    if fd < 0 { return "", "control endpoint unavailable" }
     defer close_fd(&fd)
+    if !send_local(fd, .Session, transmute([]byte)request) { return "", "cannot send control request" }
+    buf := make([]byte, 8192, context.temp_allocator)
+    return string(read_local(fd, buf)), ""
+}
+
+control_cli :: proc(args: []string) -> int {
+    if len(args) == 0 || len(args) > 5 { return error_exit(USAGE) }
     for arg in args { if !valid_field(arg) { return error_exit(USAGE) } }
     request := strings.join(args, "\t", context.temp_allocator)
-    if !send_local(fd, .Session, transmute([]byte)request) { return error_exit("cannot send control request") }
-    buf: [8192]byte
-    reply := string(read_local(fd, buf[:]))
+    reply, error := control_exchange(env("ECO_CONTROL_SOCKET"),request)
+    if error != "" { return error_exit(error) }
     if reply == "" || strings.has_prefix(reply, "error\t") { return error_exit("control request failed", reply) }
     fmt.print(reply)
     return 0

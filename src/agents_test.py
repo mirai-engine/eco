@@ -15,7 +15,7 @@ import unittest
 from urllib.parse import urlsplit
 
 from extended_test import endpoint, port_for, wait_ready
-from shares_test import selection, output, rejected
+from shares_test import selection, output, rejected, wait_for
 from smoke import BINARY, background, cli
 
 sys.path.insert(0, str(Path(__file__).parent / "agents"))
@@ -24,6 +24,7 @@ from common import Child, Error
 
 class Pair:
     def __init__(self, stack, overrides=None, rendezvous=False):
+        self.stack = stack
         base = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="eco-ag-", dir="/tmp"))).resolve()
         self.base = base
         self.project = base / "Project"
@@ -46,7 +47,8 @@ class Pair:
             home = base / alias
             home.mkdir(mode=0o700)
             (home / "private").mkdir()
-            env = dict(HOME=str(home), PATH=os.environ["PATH"], ECO_HOME=str(home), TMPDIR=str(base),
+            env = dict(HOME=str(home), PATH=os.environ["PATH"], ECO_HOME=str(home), TMPDIR=str(base), HOSTNAME=alias,
+                       ECO_CONTROL_SOCKET=str(home / "control"),
                        ECO_LAN="0", ECO_JOBS="", LANG="en_US.UTF-8", **self.cli)
             key = output(env, "keygen", home / "server.key").strip()
             return env, key
@@ -69,14 +71,11 @@ class Pair:
             unused.bind(("127.0.0.1", 0))
             return endpoint(unused.getsockname()[1])
 
-        def start(env, peer, mode):
+        def start(env, mode):
             home = Path(env["HOME"])
             addr = endpoint(port_for())
-            output(env, "trust", "add", home / "clients", peer)
-            output(env, "access", "set", peer, "guest")
             if mode == "run":
                 output(env, "share", "add", "mirai", self.project)
-                output(env, "access", "grant", peer, "mirai", "rwx", "3600")
             p = stack.enter_context(background("serve", addr, home / "server.key", home / "clients",
                                                home / "private", mode, env=env))
             assert b"listening" in p.stderr.readline()
@@ -85,21 +84,42 @@ class Pair:
         def connect(env, alias, addr, key, share=None):
             home = Path(env["HOME"])
             keyfile = home / "server.key"
-            if not share:
-                output(env, "host", "add", alias, addr, keyfile)
-                output(env, "trust", "add", home / "servers", key, addr)
             flags = ["--host", alias] + (["--share", share] if share else [])
             spec = selection(env, *flags)
+            assert spec["addr"] == addr and spec["peer"] == key
             proc = stack.enter_context(background("client", spec["socket"], addr, keyfile, key,
                                                   env=dict(env, ECO_SHARE=share or "")))
             wait_ready(Path(spec["socket"]), proc)
+            return proc
 
-        mac = start(self.client, self.hostkey, "run")
-        casa = start(self.host, self.clientkey, "read")
+        mac = start(self.client, "run")
+        casa = start(self.host, "read")
+        # Pair at a reachable address before simulating a move to another network.
+        with subprocess.Popen([BINARY, "pair", casa, "casa", "--both", mac.split(":")[1]],
+                              env=self.client, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as pairing:
+            try:
+                row = wait_for(lambda: next((r for r in output(self.host, "control", "pending").splitlines()
+                                            if r.startswith("pending\t")), None))
+                _, code, key, label, _, ticket = row.split("\t")
+                assert code in pairing.stdout.readline() and key == self.clientkey and label.endswith(":mac")
+                output(self.host, "control", "approve", code + "@" + ticket, "both")
+                assert pairing.wait(timeout=5) == 0, pairing.stderr.read()
+            finally:
+                if pairing.poll() is None:
+                    pairing.kill()
+        for env, peer in [(self.client, self.hostkey), (self.host, self.clientkey)]:
+            assert output(env, "access", "list", peer).strip() == f"peer\t{peer}\tguest"
+        output(self.client, "access", "grant", self.hostkey, "mirai", "rwx", "3600")
         if rendezvous:
             # Neither saved address can reach the listener without the coordinator.
             mac, casa = stale_address(), stale_address()
-        connect(self.client, "casa", casa, self.hostkey)
+            for env, alias, addr, key in [(self.client, "casa", casa, self.hostkey),
+                                          (self.host, "mac", mac, self.clientkey)]:
+                home = Path(env["HOME"])
+                output(env, "host", "add", alias, addr, home / "server.key")
+                output(env, "trust", "add", home / "servers", key, addr)
+        self.daemon = connect(self.client, "casa", casa, self.hostkey)
+        self.connect = lambda: connect(self.client, "casa", casa, self.hostkey)
         connect(self.host, "mac", mac, self.clientkey)
         connect(self.host, "mac", mac, self.clientkey, "mirai")
 
@@ -108,6 +128,35 @@ class Pair:
 
     def revoke(self):
         output(self.host, "--host", "mac", "agents", "revoke")
+
+    def reconnect(self):
+        self.daemon.terminate()
+        self.daemon.wait(timeout=5)
+        self.daemon = self.connect()
+
+    def request(self):
+        p = self.stack.enter_context(subprocess.Popen(
+            [BINARY, *self.flags, "--share", "mirai", "agents", "request"],
+            env=self.client, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+        self.stack.callback(lambda: p.kill() if p.poll() is None else None)
+
+        def pending():
+            if p.poll() is not None:
+                raise AssertionError(p.communicate())
+            row = output(self.host, "control", "pending").strip()
+            if row == "none":
+                return
+            kind, ticket, key, name, folder = row.split("\t")
+            assert (kind, key, name, folder) == ("agents-request", self.clientkey, "mac", "mirai"), row
+            return ticket
+        return p, wait_for(pending, 10)
+
+    def approve(self, duration, providers="codex,claude,agy", usage="usage"):
+        p, ticket = self.request()
+        output(self.host, "control", "allow-agents", ticket, duration, providers, usage)
+        result, err = p.communicate(timeout=5)
+        assert p.returncode == 0 and providers in result and duration in result and usage in result, (result, err)
+        return ticket
 
 
 class Tests(unittest.TestCase):
@@ -335,10 +384,137 @@ class Tests(unittest.TestCase):
     def test_coordinator_both_directions(self):
         with ExitStack() as stack:
             p = self.pair = Pair(stack, rendezvous=True)
-            p.allow("codex")
+            p.approve("12h", "codex")
             with self.session() as channel:
                 self.prompt(channel, "go")
             self.assertEqual((p.project / "codex.copy").read_text(), "hola ☀\n")
+
+    def test_request_denial_and_cancel(self):
+        p = self.pair
+        rejected(p.client, *p.flags, "agents", "request")
+        rejected(p.client, *p.flags, "--share", "other", "agents", "request")
+        request, ticket = p.request()
+        rejected(p.host, "control", "allow-share", ticket, "always")
+        rejected(p.host, "control", "reject-share", ticket)
+        rejected(p.host, "control", "allow-agents", ticket, "2d", "codex", "usage")
+        rejected(p.host, "control", "allow-agents", ticket, "1d", "agy,agy", "usage")
+        rejected(p.host, "control", "allow-agents", ticket, "1d", "codex", "yes")
+        rejected(p.client, *p.flags, "--share", "mirai", "agents", "request")
+        output(p.host, "control", "reject-agents", ticket)
+        self.assertIn("declined", request.communicate(timeout=5)[1])
+        request, other = p.request()
+        self.assertNotEqual(ticket, other)
+        rejected(p.host, "control", "allow-agents", ticket, "always", "agy", "usage")
+        request.kill()
+        request.wait(timeout=5)
+        wait_for(lambda: output(p.host, "control", "pending") == "none\n")
+        rejected(p.host, "control", "allow-agents", other, "always", "agy", "usage")
+        rejected(p.client, *p.flags, "agents")
+        self.assertNotIn("agents\t", output(p.host, "access", "list"))
+
+    def test_once(self):
+        p = self.pair
+        p.approve("once", "claude,agy", "no-usage")
+        self.assertNotIn("agents\t", output(p.host, "access", "list"))
+        self.assertIn("agents-once\t" + p.clientkey + "\tmirai\tclaude,agy\tno-usage",
+                      output(p.host, "control", "status"))
+        self.assertEqual([r["id"] for r in json.loads(output(p.client, *p.flags, "agents", "--json"))],
+                         ["claude", "agy"])
+        self.assertIn(b"not shared", rejected(p.client, *p.flags, "usage"))
+        self.prompt(self.session("claude"), "go")
+        rejected(p.client, *p.flags, "request", "--pc")
+        p.reconnect()
+        rejected(p.client, *p.flags, "agents")
+        p.approve("once", "codex")
+        output(p.host, "control", "end-agents", p.clientkey)
+        rejected(p.client, *p.flags, "agents")
+        p.approve("once", "codex")
+        p.revoke()
+        rejected(p.client, *p.flags, "agents")
+
+    def test_changed_return_route(self):
+        p = self.pair
+        request, ticket = p.request()
+        output(p.host, "host", "remove", "mac")
+        rejected(p.host, "control", "allow-agents", ticket, "1d", "codex", "usage")
+        self.assertIn("changed", request.communicate(timeout=5)[1])
+        self.assertNotIn("agents\t", output(p.host, "access", "list"))
+        rejected(p.client, *p.flags, "--share", "mirai", "agents", "request")
+
+    def test_local_grant_while_pending(self):
+        p = self.pair
+        request, ticket = p.request()
+        rejected(p.host, "--host", "mac", "agents", "allow", "--for", "once")
+        rejected(p.host, "--host", "mac", "agents", "allow", "--for", "0")
+        p.allow("--for", "1w", "--no-usage", "claude")
+        rejected(p.host, "control", "allow-agents", ticket, "always", "agy", "usage")
+        self.assertIn("changed", request.communicate(timeout=5)[1])
+        self.assertIn("claude", output(p.client, *p.flags, "agents", "--json"))
+        self.assertIn(b"not shared", rejected(p.client, *p.flags, "usage"))
+
+    def test_preauthorize_one_folder(self):
+        p = self.pair
+        rejected(p.host, "--host", "mac", "--pc", "agents", "allow")
+        rejected(p.host, "--host", "mac", "--share", "mirai", "agents", "revoke")
+        output(p.host, "--host", "mac", "--share", "mirai", "agents", "allow",
+               "--for", "12h", "--no-usage", "codex")
+        self.assertIn("\tcodex\tmirai\t", output(p.host, "access", "list"))
+        self.prompt(self.session(), "go")
+        output(p.client, "share", "add", "other", p.base / "mac/private")
+        output(p.client, "access", "grant", p.hostkey, "other", "rw")
+        with Child([BINARY, *p.flags, "--share", "other", "acp", "codex"], env=p.client) as other:
+            other.write({"jsonrpc": "2.0", "id": 1, "method": "session/new",
+                         "params": {"cwd": str(p.base / "mac/private"), "mcpServers": []}})
+            self.assertIn("different folder", other.next()["error"]["message"])
+
+    def test_timed_approval(self):
+        p = self.pair
+        for value, seconds in (("12h", 43200), ("1d", 86400), ("1w", 604800), ("always", 0)):
+            start = int(time.time())
+            ticket = p.approve(value, "codex")
+            row = next(r for r in output(p.host, "access", "list").splitlines() if r.startswith("agents\t"))
+            _, key, name, own, providers, share, expiry, usage = row.split("\t")
+            self.assertEqual((key, name, own, providers, share, usage),
+                             (p.clientkey, "mac", p.hostkey, "codex", "mirai", "usage"))
+            if seconds:
+                self.assertTrue(start + seconds <= int(expiry) <= int(time.time()) + seconds)
+            else:
+                self.assertEqual(expiry, "0")
+            rejected(p.host, "control", "allow-agents", ticket, "always", "agy", "usage")
+            rejected(p.client, *p.flags, "--share", "mirai", "agents", "request")
+            self.assertIn(row, output(p.host, "access", "list"))
+            p.reconnect()
+            self.assertIn("codex", output(p.client, *p.flags, "agents", "--json"))
+            p.revoke()
+            p.reconnect()
+            rejected(p.client, *p.flags, "agents")
+
+    def test_expire_active(self):
+        p = self.pair
+        p.approve("12h", "codex", "no-usage")
+        p.daemon.terminate()
+        p.daemon.wait(timeout=5)
+        # Shorten only the disposable policy, before connecting. Do not change
+        # the policy or clock while the session is running.
+        policy = Path(p.host["HOME"]) / "policy.conf"
+        row = next(r for r in policy.read_text().splitlines() if r.startswith("agents\t"))
+        deadline = int(time.time()) + 4
+        policy.write_text(policy.read_text().replace(row.split("\t")[6], str(deadline)))
+        p.daemon = p.connect()
+        channel = self.session()
+        self.assertIn(b"not shared", rejected(p.client, *p.flags, "usage"))
+        with Child([BINARY, *p.flags, "--share", "elsewhere", "acp", "codex"], env=p.client) as other:
+            other.write({"jsonrpc": "2.0", "id": 1, "method": "session/new",
+                         "params": {"cwd": str(p.project), "mcpServers": []}})
+            self.assertIn("different folder", other.next()["error"]["message"])
+        self.assertLess(time.time(), deadline)
+        wait_for(lambda: time.time() > deadline + 0.5, 6)
+        with self.assertRaisesRegex(Error, "channel|closed"):
+            self.prompt(channel, "go")
+        rejected(p.client, *p.flags, "agents")
+        self.assertFalse((p.project / "codex.txt").exists())
+        p.approve("1d", "claude")
+        self.assertIn("claude", output(p.client, *p.flags, "agents", "--json"))
 
 
 if __name__ == "__main__":

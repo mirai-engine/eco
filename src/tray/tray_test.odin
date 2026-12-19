@@ -86,7 +86,11 @@ ui_actions :: proc(t: ^testing.T) {
     dispatch(&a, {kind=.TTL,index=1})
     args := grant_args("key","work",a.rights,a.ttl)
     testing.expect_value(t, strings.join(args," ",context.temp_allocator), "access grant key work rg 21600")
-    testing.expect(t, len(grant_args("key","work",a.rights,3)) == 5)
+    for seconds, i in grant_seconds {
+        grant := grant_args("key","work",a.rights,i)
+        if seconds == 0 { testing.expect(t,len(grant)==5) }
+        else { testing.expect_value(t,grant[5],fmt.tprintf("%d",seconds)) }
+    }
     testing.expect(t, len(grant_args("key","work",0,0)) == 0)
     dispatch(&a, {kind=.Access,index=2})
     testing.expect(t, a.custom && a.rights == eco.CAP_READ|eco.CAP_GPU)
@@ -96,4 +100,40 @@ ui_actions :: proc(t: ^testing.T) {
     testing.expect(t, !a.custom && a.rights == eco.CAP_READ)
     dispatch(&a, {kind=.Quit})
     testing.expect(t, a.quit)
+}
+
+@(test)
+agent_requests_and_presets :: proc(t: ^testing.T) {
+    ticket := "1234567890abcdef1234567890abcdef"
+    key := fmt.tprintf("%s%s",ticket,ticket)
+    row := fmt.tprintf("agents-request\t%s\t%s\tmac\tmirai\n",ticket,key)
+    once := fmt.tprintf("agents-once\t%s\tmirai\tcodex,agy\tno-usage\n",key)
+    status, ok := parse_status(fmt.tprintf("running\tRead\n%s%s",row,once))
+    q := status.access
+    testing.expect(t,ok && q.agents && q.name=="mirai" && q.label=="mac" && q.key==key)
+    testing.expect(t,status.agent_once[key].no_usage && status.agent_once[key].providers=="codex,agy")
+    a := App{}
+    agent_choices(&a,q.ticket)
+    testing.expect_value(t,agent_answer(q,a.agent_mask,a.agent_period),
+                         fmt.tprintf("allow-agents\t%s\tonce\tcodex,claude,agy\tusage",ticket))
+    dispatch(&a,{kind=.AgentChoice,index=1})
+    dispatch(&a,{kind=.AgentChoice,index=3})
+    for period,i in agent_periods {
+        dispatch(&a,{kind=.AgentPeriod,index=i})
+        agent_choices(&a,q.ticket)
+        testing.expect_value(t,agent_answer(q,a.agent_mask,a.agent_period),
+                             fmt.tprintf("allow-agents\t%s\t%s\tcodex,agy\tno-usage",ticket,period))
+    }
+    agent_choices(&a,"0123456789abcdef0123456789abcdef")
+    testing.expect(t,a.agent_mask==15 && a.agent_period==0)
+    testing.expect(t,agent_answer(q,8,1)=="" && agent_answer(q,1,5)=="" && agent_answer({},1,0)=="")
+    for bad in ([]string{fmt.tprintf("%s%s",row,row),fmt.tprintf("agents-request\t%s\t%s\tmac\t--pc\n",ticket,key),
+                         fmt.tprintf("agents-once\t%s\tmirai\tcodex\tunknown\n",key)}) {
+        _, valid := parse_status(fmt.tprintf("running\tRead\n%s",bad))
+        testing.expect(t,!valid)
+    }
+    testing.expect_value(t,time_left(0,4),"No expiry")
+    testing.expect_value(t,time_left(100,100),"Expired")
+    testing.expect_value(t,time_left(43300,100),"12h left")
+    testing.expect_value(t,time_left(604900,100),"7d left")
 }

@@ -84,13 +84,17 @@ def run_session(req, host, identity, peer, allowed):
             send({"type": "done"})
 
 
-def serve(host, identity, peer, providers):
+def serve(host, identity, peer, providers, share, usage):
     req = read(sys.stdin.buffer)
     if (req.get("version") != PROTOCOL or req.get("peer") != identity or
             req.get("identity") != peer or target(host) != (identity, peer)):
         raise Error("Pair both ways and verify the matching server keys")
     allowed = providers.split(",")
     op = req.get("op")
+    if op == "usage" and usage != "usage":
+        raise Error("Subscription statistics are not shared by this computer")
+    if op == "acp" and share != "*" and req.get("share") != share:
+        raise Error("Agent access was granted for a different folder")
     if op in ("agents", "usage"):
         with ThreadPoolExecutor(max_workers=3) as pool:
             records = list(pool.map(lambda p: inspect_agent(p, op == "usage"), allowed))

@@ -17,7 +17,7 @@ Op :: enum u8 {
     Desktop_Capture = 24, Desktop_Stream, Desktop_Input, Command_Spec, Arguments, Snapshot,
     Desktop_Query = 30, Desktop_Control,
     Stdout = 32, Stderr, Entry, Info, Digest, Done, Failure, Ready, Output_End,
-    Shares = 41, Request_Share, Route, Job_Send, Job_Wait, Agent,
+    Shares = 41, Request_Share, Route, Job_Send, Job_Wait, Agent, Request_Agents,
 }
 
 Access :: enum { Read, Write, Run, Tunnel }
@@ -339,6 +339,7 @@ allow_command :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call) -> b
 open_operation :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body: []byte) {
     stream.bulk = call.op == .Read || call.op == .Write
     if call.op == .Agent { open_agent(server, stream, call, body); return }
+    if call.op == .Request_Agents { request_agents(server, stream, call, string(body)); return }
     if call.op == .Shares { list_shares(server, stream, call, body); return }
     if call.op == .Request_Share { request_share(server, stream, call, string(body)); return }
     if call.op == .Ping {
@@ -572,8 +573,8 @@ pump_run :: proc(stream: ^Stream, call: ^Server_Call, buffer: []byte) -> bool {
 
 pump_call :: proc(stream: ^Stream, call: ^Server_Call, buffer: []byte) -> bool {
     #partial switch call.op {
-    case .Request_Share:
-        if time.tick_since(call.deadline) >= 0 { fail_call(stream, call, "share request expired") }
+    case .Request_Share, .Request_Agents:
+        if time.tick_since(call.deadline) >= 0 { fail_call(stream, call, "access request expired") }
     case .Desktop_Capture, .Desktop_Stream, .Desktop_Input, .Desktop_Query, .Desktop_Control:
         return pump_desktop(stream, call)
     case .Attach, .Snapshot, .Job_Send, .Job_Wait:

@@ -646,7 +646,11 @@ them.
 
 The [remote agents adapter](agents.md) runs the provider CLI on a paired guest device,
 routes project tools back to a named share here and serves a local ACP command for T3 Code.
-It includes an optional loopback source for subscription limits. See the
+After granting the device access to a local folder, choose **Devices → computer → Request
+agents** or use `eco --host casa --share mirai agents request`. The agent computer chooses
+the providers, whether to share subscription limits, and a duration of one connection,
+12 hours, one day, one week or permanent access. The local folder grant remains independent.
+The adapter includes an optional loopback source for subscription limits. See the
 [Spanish quick start](agentes.md) for setup with Eco Control.
 
 Run `eco --host studio tools` to expose the selected computer to a local MCP client over
