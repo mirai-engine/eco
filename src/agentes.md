@@ -20,8 +20,9 @@ las sesiones de los proveedores. Usá la misma cuenta del sistema que ya tiene l
   Conservá `eco.exe`, `eco-agents` y las DLL juntos. Python debe estar en el PATH como
   `python.exe`. Usá las versiones nativas de los agentes. Git Bash hace falta si Windows
   también va a ejecutar comandos del proyecto.
-- El paquete de Linux incluye la CLI. Para usar la bandeja en Linux, compilala según la
-  [guía de Eco](README.md#eco-tray-and-login).
+- En Linux x64, extraé el archivo y ejecutá `./eco-tray`. El paquete incluye la CLI,
+  la bandeja, el visor y el servidor de escritorio. Consultá las dependencias en
+  `Start.txt`. El paquete Linux ARM64 para el coordinador incluye solo la CLI.
 - Si la app no encuentra un ejecutable, podés indicarle una ruta absoluta en el entorno del
   proceso que inicia Eco con `ECO_AGENT_PYTHON`, `ECO_AGENT_CODEX`, `ECO_AGENT_CLAUDE` o
   `ECO_AGENT_AGY`. Reiniciá el proceso después del cambio.
@@ -55,7 +56,7 @@ poder leerla y operar Eco durante esos minutos. **Cancel code** retira la invita
 El emparejamiento agrega los equipos nuevos como **Guest**. Los permisos para usar
 carpetas y agentes se otorgan aparte. Reemplazá `casa` y `mac` por los nombres de **Devices**.
 
-**Configuración inicial entre casas.** La VM de Kai puede actuar como coordinador si
+**Configuración inicial entre casas.** Una VM puede actuar como coordinador si
 ejecuta esta versión de Eco y admite las claves públicas de ambos servidores. En cada
 PC, `eco identity` muestra la clave pública después de iniciar el servidor. Conservá
 `server.key` en su equipo. Seguí la [guía de red](relay.md) para admitir las claves,
@@ -65,7 +66,11 @@ entre las PCs. Si los routers impiden el UDP directo, la VM no retransmite la se
 Una vez vinculadas, verificá `eco --host casa --pc route` en la Mac y
 `eco --host mac --pc route` en la otra PC.
 
-Si ya conocés una dirección accesible, sigue disponible **Pair computer → IP address**.
+Si la red o el firewall bloquea las respuestas a la difusión local, usá **Pair computer →
+IP address** con una dirección accesible. Para la conexión en ambos sentidos, cada equipo
+debe poder recibir tráfico del otro en su puerto de Eco. Si ambas PCs están detrás del
+mismo router, la conexión por Internet también depende de que el router admita el retorno
+hacia su propia IP pública.
 
 ## 3. Pedí los agentes desde tu Mac
 
@@ -148,9 +153,9 @@ Para asociar los límites a un hilo específico o exigir un token local, consult
   proveedor del modelo. Las CLI pueden guardar historial, caché o registros allí. Eco no
   necesita exportar las credenciales. El acceso dura mientras la sesión del proveedor siga
   vigente. Conviene recuperar las cuentas por sus canales oficiales.
-- Antigravity es experimental. Se verificó el arranque con perfil temporal y permisos
-  estrictos. El ciclo completo se probó con un simulador. Para una primera prueba usá
-  Codex o Claude.
+- Antigravity es experimental. Se probó con una sesión real de la CLI 1.6.1 y el modelo
+  Gemini Neon (Low) en macOS. Eco admite únicamente respuestas estructuradas del perfil
+  temporal. Si el proveedor responde con texto libre, Eco detiene la operación.
 - Para cortar el acceso a las cuentas, en la otra PC abrí **Devices → mac → Access to
   this computer** y elegí **End agent access** para una conexión o **Revoke agents**
   para un permiso guardado. También podés ejecutar `eco --host mac agents revoke`.

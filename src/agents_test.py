@@ -20,6 +20,7 @@ from smoke import BINARY, background, cli
 
 sys.path.insert(0, str(Path(__file__).parent / "agents"))
 from common import Child, Error
+from agy import Agy
 
 
 class Pair:
@@ -194,6 +195,15 @@ class Pair:
         result, err = p.communicate(timeout=5)
         assert p.returncode == 0 and providers in result and duration in result and usage in result, (result, err)
         return ticket
+
+
+class AntigravityTests(unittest.TestCase):
+    def test_agy_trusts_physical_temporary_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            alias = root / "alias"
+            alias.symlink_to(root, target_is_directory=True)
+            self.assertEqual(Agy("agy", str(alias)).cwd, str(root.resolve()))
 
 
 class Tests(unittest.TestCase):
@@ -400,6 +410,12 @@ class Tests(unittest.TestCase):
         self.pair.allow("agy")
         with self.assertRaisesRegex(Error, "native tool"):
             self.prompt(self.session("agy"), "native")
+
+    def test_agy_rejects_plain_text_actions(self):
+        self.pair.allow("agy")
+        with self.assertRaisesRegex(Error, "structured decision"):
+            self.prompt(self.session("agy"), "plain")
+        self.assertFalse((self.pair.project / "unsafe").exists())
 
     def test_role_and_identity(self):
         p = self.pair

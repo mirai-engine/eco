@@ -194,10 +194,11 @@ same file. [Scoped execution](README.md#scoped-execution-and-gpu-access) still a
   The app-server receives only the five dynamic tools and an empty environment list.
 - Claude Code runs in restricted mode with built-in tools disabled and one in-process
   MCP server. Its tools use the same five operations.
-- Antigravity is **experimental**. Eco uses a temporary primary agent with an empty tool
-  list, strict permissions, deny rules and structured decisions. It checks the startup
-  profile, mode, schema and directory and stops on reported native actions. The CLI can
-  advertise its general tool registry even when the profile is restricted. This is a
+- Antigravity is **experimental**. Eco uses a temporary primary agent with only the
+  `finish` tool for returning structured decisions, strict permissions and deny rules.
+  It checks the startup profile, mode, schema and directory and stops on reported
+  native actions. The CLI can advertise its general tool registry even when the
+  profile is restricted. This is a
   policy boundary inside the CLI. The CLI runs under the agent computer's user account.
   Start a fresh session to change the Antigravity model.
 

@@ -70,8 +70,8 @@ def build(app):
     with Path(__file__).with_name("Eco-Info.plist").open("rb") as f:
         info = plistlib.load(f)
     identity = os.getenv("ECO_CODESIGN_IDENTITY", "-")
-    if identity != "-":
-        version, number = os.getenv("ECO_VERSION", ""), os.getenv("ECO_BUILD", "")
+    version, number = os.getenv("ECO_VERSION", ""), os.getenv("ECO_BUILD", "")
+    if identity != "-" or version or number:
         if not re.fullmatch(r"\d+\.\d+\.\d+", version) or not re.fullmatch(r"[1-9]\d*", number):
             raise ValueError("Set ECO_VERSION=x.y.z and ECO_BUILD to a positive build number")
         info.update(CFBundleShortVersionString=version, CFBundleVersion=number)

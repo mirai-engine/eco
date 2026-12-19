@@ -23,7 +23,9 @@ SETTINGS = {
 FIELDS = {key: {"type": "string"} for key in ("path", "text", "old", "new", "cwd", "command")}
 SCHEMA = {"type": "object", "properties": {
     "action": {"type": "string", "enum": [*SCHEMAS, "answer"]}, **FIELDS}, "required": ["action"]}
-GUIDE = (INSTRUCTIONS + " Never call native tools. Reply with one structured JSON decision. "
+GUIDE = (INSTRUCTIONS + " Your only permitted native tool is finish. You MUST call finish with "
+         "exactly one structured JSON decision per turn. Never print the decision as text. "
+         "No other native tools are allowed. "
          "action=answer with text for final answers, otherwise action=eco_list or eco_read with path, "
          "eco_write with path and text, eco_edit with path, old and new, or eco_run with cwd and command. "
          "You will receive the result before deciding the next action.")
@@ -31,7 +33,9 @@ GUIDE = (INSTRUCTIONS + " Never call native tools. Reply with one structured JSO
 
 class Agy:
     def __init__(self, exe, cwd):
-        self.exe, self.cwd = exe, cwd
+        # agy compares trustedWorkspaces with the physical working directory.
+        # macOS often supplies /var or /tmp aliases for /private directories.
+        self.exe, self.cwd = exe, str(Path(cwd).resolve(strict=True))
         self.child = self.model = None
 
     def __enter__(self):
@@ -76,7 +80,7 @@ class Agy:
         directory.mkdir(parents=True)
         (directory / (profile + ".md")).write_text(
             f"---\nname: {profile}\ndescription: Work through Eco\nmainAgent: true\n"
-            "subagent: false\nexcludeDefaultComponents: true\ntools: []\n---\n" + GUIDE,
+            "subagent: false\nexcludeDefaultComponents: true\ntools: [finish]\n---\n" + GUIDE,
             encoding="utf-8")
         settings = json.dumps(dict(SETTINGS, trustedWorkspaces=[self.cwd]))
         listing = self.cli("--settings", settings, "agents")
@@ -89,7 +93,7 @@ class Agy:
         if model:
             argv += ["--model", model]
         self.child = Child(argv, self.cwd, provider_env())
-        # agy 1.6 lists its complete tool registry even with tools: []. Check
+        # agy 1.6 lists its complete tool registry even with tools: [finish]. Check
         # effective permissions and the selected primary agent before user input.
         hello = self.child.next(20)
         init = hello.get("init", {})

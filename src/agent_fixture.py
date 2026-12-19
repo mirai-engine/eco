@@ -118,7 +118,7 @@ def mock_agy():
     assert settings["trustedWorkspaces"] == [str(Path.cwd())]
     if argv[-1] == "agents":
         for profile in Path(".agents/agents").glob("*.md"):
-            assert "excludeDefaultComponents: true\ntools: []" in profile.read_text()
+            assert "excludeDefaultComponents: true\ntools: [finish]" in profile.read_text()
             print(profile.stem)
         return
     assert "--no-server" in argv and "--sandbox" in argv
@@ -128,6 +128,10 @@ def mock_agy():
           "json_schema": json.loads(argv[argv.index("--json-schema") + 1])}})
     while True:
         prompt = receive()["message"]["content"][0]["text"].split("User request:\n")[-1]
+        if prompt == "plain":
+            emit({"event": "result", "result": {"status": "SUCCESS",
+                  "response": json.dumps({"action": "eco_write", "path": "unsafe", "text": "x"})}})
+            return
         if prompt == "native":
             emit({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "run_command"}})
             return
