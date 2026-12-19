@@ -18,8 +18,8 @@ relay_control_is_separate :: proc(t: ^testing.T) {
         write_header(data[:], kind, 7, 0)
         _, control := parse_header(data[:], true)
         _, session := parse_header(data[:])
-        testing.expect(t, control == (kind >= .Hub_Start && kind <= .Hub_Route))
-        testing.expect(t, session == (kind >= .Hello && kind <= .Desktop_IDR))
+        testing.expect(t, control == (kind >= .Hub_Start && kind <= .Hub_Match))
+        testing.expect(t, session == (kind >= .Hello && kind <= .Code_Pair))
         testing.expect(t, !control || !session)
     }
     write_header(data[:], .Hub_Start, 0, 0)

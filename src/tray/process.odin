@@ -9,7 +9,7 @@ import s "vendor:sdl3"
 import eco ".."
 
 Child :: enum {Server, Helper, Query, Detached}
-Remote :: enum {None, Pair, Shares, Agent, Request, PC, Control, View, DiscoverAgents, RequestAgents}
+Remote :: enum {None, Pair, Join, Shares, Agent, Request, PC, Control, View, DiscoverAgents, RequestAgents}
 Task :: struct {
     process: ^s.Process,
     kind: Remote,
@@ -20,7 +20,7 @@ Task :: struct {
 
 z :: proc(value: string) -> cstring { return strings.clone_to_cstring(value, context.temp_allocator) }
 
-spawn :: proc(a: ^App, kind: Child, args: []string) -> ^s.Process {
+spawn :: proc(a: ^App, kind: Child, args: []string, with_input := false) -> ^s.Process {
     argv := make([]cstring, len(args)+1, context.temp_allocator)
     for arg, i in args { argv[i] = z(arg) }
     props := s.CreateProperties()
@@ -30,7 +30,8 @@ spawn :: proc(a: ^App, kind: Child, args: []string) -> ^s.Process {
     defer s.DestroyEnvironment(env)
     if !s.SetPointerProperty(props, s.PROP_PROCESS_CREATE_ARGS_POINTER, raw_data(argv)) ||
        !s.SetPointerProperty(props, s.PROP_PROCESS_CREATE_ENVIRONMENT_POINTER, env) ||
-       !s.SetNumberProperty(props, s.PROP_PROCESS_CREATE_STDIN_NUMBER, i64(s.ProcessIO.STDIO_NULL)) { return nil }
+       !s.SetNumberProperty(props, s.PROP_PROCESS_CREATE_STDIN_NUMBER,
+                            i64(s.ProcessIO.STDIO_APP if with_input else s.ProcessIO.STDIO_NULL)) { return nil }
     if (kind == .Query || kind == .Detached) &&
        !s.SetEnvironmentVariable(env, "ECO_KEY", z(a.client_key), true) { return nil }
     switch kind {
@@ -202,6 +203,11 @@ query :: proc(a: ^App, kind: Remote, host: string, share := "") {
     exe := eco.sibling("eco")
     args: []string
     switch kind {
+    case .Join:
+        if _, valid := eco.parse_invite(a.invite_input); !valid { notice(a, "Enter the eight-character code."); return }
+        if host != "" && !eco.valid_name(host) { notice(a, "Choose a short computer name without spaces."); return }
+        args = {exe, "join"}
+        if host != "" { args = {exe, "join", host} }
     case .Pair:
         if !eco.valid_host({name = host, address = a.address}) { notice(a, "Use an alias and numeric IP:port"); return }
         if a.server != nil && a.status.mode != "" {
@@ -225,8 +231,19 @@ query :: proc(a: ^App, kind: Remote, host: string, share := "") {
     case .Shares: args = {exe, "--host", host, "shares"}
     case .None: return
     }
-    a.task.process = spawn(a, .Query, args)
+    a.task.process = spawn(a, .Query, args, kind == .Join)
     if a.task.process == nil { notice(a, "Cannot launch eco"); return }
+    if kind == .Join {
+        input := s.GetProcessInput(a.task.process)
+        code, _ := eco.parse_invite(a.invite_input)
+        data := fmt.tprintf("%s\n", eco.invite_text(code))
+        if input == nil || s.WriteIO(input, raw_data(data), uint(len(data))) != uint(len(data)) || !s.CloseIO(input) {
+            stop(&a.task.process)
+            notice(a, "Cannot pass the invitation to Eco.")
+            return
+        }
+        replace(&a.invite_input, "")
+    }
     a.task.kind, a.task.used = kind, 0
     replace(&a.task.host, host)
     message := "Connecting..."
@@ -248,6 +265,18 @@ drain :: proc(task: ^Task) {
     }
 }
 
+verification_digits :: proc(message: string) -> string {
+    prefix :: "verification code "
+    at := strings.index(message, prefix)
+    if at < 0 { return "" }
+    rest := message[at+len(prefix):]
+    if len(rest) < 9 || rest[4] != '-' { return "" }
+    for ch, i in rest[:9] {
+        if i != 4 && (ch < '0' || ch > '9') { return "" }
+    }
+    return rest[:9]
+}
+
 poll_task :: proc(a: ^App) {
     task := &a.task
     if task.process == nil { return }
@@ -264,6 +293,13 @@ poll_task :: proc(a: ^App) {
     }
     if !done && task.used == old { return }
     output := strings.trim_space(string(task.bytes[:task.used]))
+    if task.kind == .Join {
+        output = strings.trim_space(strings.trim_prefix(output, "Enter the invitation code from the other computer"))
+        if done && code != 0 && strings.has_prefix(output, "verification code ") {
+            if line := strings.index_byte(output, '\n'); line >= 0 { output = strings.trim_space(output[line+1:]) }
+        }
+        if output == "" { output = "Finding the other computer…" }
+    }
     replace(&a.result, fmt.tprintf("%s   %s", task.host, output))
     a.dirty = true
     if !done { return }
@@ -292,7 +328,7 @@ poll_task :: proc(a: ^App) {
         replace(&a.result,"Full computer access approved.")
         a.refresh = 0
     }
-    else if task.kind == .Pair {
+    else if task.kind == .Pair || task.kind == .Join {
         a.adding, a.refresh, a.focus = false, 0, nil
         replace(&a.alias, "")
         replace(&a.address, "")

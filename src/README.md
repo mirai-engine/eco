@@ -247,13 +247,13 @@ to recover a connection. Use detached jobs for work that must survive a lost ses
 
 This requires a broadcast-capable LAN and a server listening on the unchanged port on all
 IPv4 interfaces. Network isolation, firewalls and interface selection can prevent discovery.
-Set `ECO_LAN=0` to disable it. Pairing, explicit numeric targets without aliases, IPv6,
+Set `ECO_LAN=0` to disable it. Pairing by IP, explicit numeric targets without aliases, IPv6,
 `ping-early` and the optional bulk TCP path use the configured address directly.
 
 ### Across networks
 
-An optional [self-hosted coordinator](relay.md) introduces paired IPv4 peers for UDP hole
-punching. Use `eco relay set UDP RELAY_PUB --map` to also request a temporary UDP port from
+An optional [self-hosted coordinator](relay.md) can introduce admitted IPv4 peers for first-time
+pairing by invitation and for UDP hole punching after pairing. Use `eco relay set UDP RELAY_PUB --map` to also request a temporary UDP port from
 the local gateway via PCP or NAT-PMP. Use `eco relay status` to inspect the configuration
 and `eco --host studio route` to check the actual direct connection. If direct UDP fails,
 the coordinator does not forward session traffic, even for terminals.
@@ -406,11 +406,26 @@ inspect its owner and directory. **Stop job** requests cancellation using the sa
 
 ### Devices
 
-With both managed servers running, choose **Pair computer** and enter an alias and numeric
-IP:port. Compare the code and choose **Pair both ways**. Each PC uses its server identity in
-both directions and saves the other as a guest. The return address uses the observed IP and
-advertised listening port. Both addresses must be reachable. A two-way row matches paired
-public keys. Its **Access to this computer** section controls what the other PC can do here.
+With both managed servers running, choose **Devices → Pair computer → Create code**.
+**Same network** uses local IPv4 broadcast on the listener port without a coordinator.
+**Another network** requires [a configured coordinator](relay.md) running this build and
+both server identities admitted. On the second computer choose **Enter code**, type the
+eight characters and select **Connect**. The name is optional. Compare the separate
+verification digits on both screens and select **Pair both ways** on the first computer
+only if they match. A code is single use and expires in five minutes including approval.
+
+The CLI equivalents use the running managed listeners and their server identities.
+Run `eco invite` for LAN or `eco invite internet` for an internet code. Use `eco join` on
+the other computer and enter the code at the prompt. `eco join NAME LAN_PORT` overrides
+the default name and destination port. Approve the matching request in Eco Control.
+Use `eco invite cancel` to withdraw the invitation. `ECO_LAN=0` disables LAN discovery.
+
+For manual pairing select **IP address** and enter an alias and a reachable numeric
+IP:port. Compare the digits and choose **Pair both ways**. Each PC uses its server identity
+in both directions and saves the new peer as a guest. The return address uses the observed
+IP and advertised listening port. Both addresses must be reachable for direct access.
+
+A two-way row matches paired public keys. Its **Access to this computer** section controls what the other PC can do here.
 Older one-way pairings stay separate. Pair both ways to add the missing direction.
 With the local server stopped, pairing only connects out using `ECO_KEY` or a local client key.
 

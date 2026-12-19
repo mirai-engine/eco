@@ -46,6 +46,9 @@ Pair_Check :: enum { Ok, Invalid, Mismatch }
 
 Pairing :: struct {
     id, send_number: u64,
+    socket: net.UDP_Socket,
+    invited: bool,
+    invite_started: time.Tick,
     remote: net.Endpoint,
     handshake: noise.Handshake_State,
     cipher: noise.Cipher_States,
@@ -260,14 +263,14 @@ send_pair_status :: proc(udp: net.UDP_Socket, p: ^Pairing) {
     _, _ = net.send_udp(udp, packet[:], p.remote)
 }
 
-receive_pair :: proc(server: ^Server, packet: []byte, header: Record, from: net.Endpoint) {
+receive_pair :: proc(server: ^Server, udp: net.UDP_Socket, packet: []byte, header: Record, from: net.Endpoint) {
     p := server.pairing
     if header.nonce == 0 {
         if len(packet) != PAIR_FIRST { return }
         if p.active {
             if p.id == header.id && !p.completed && same_endpoint(from, p.remote) &&
                string(packet) == string(p.first[:]) {
-                _, _ = net.send_udp(server.udp, p.reply[:p.reply_len], from)
+                _, _ = net.send_udp(udp, p.reply[:p.reply_len], from)
                 return
             }
             // A resolved request lingers only to report its outcome; a new one replaces it.
@@ -293,13 +296,16 @@ receive_pair :: proc(server: ^Server, packet: []byte, header: Record, from: net.
         copy(p.first[:], packet)
         p.reply_len = HEADER_SIZE+len(reply)
         p.id, p.remote, p.started, p.active = header.id, from, time.tick_now(), true
-        _, _ = net.send_udp(server.udp, p.reply[:p.reply_len], from)
+        p.socket, p.invited = udp, header.kind == .Code_Pair
+        if p.invited { p.invite_started = server.invite.started }
+        _, _ = net.send_udp(udp, p.reply[:p.reply_len], from)
         return
     }
-    if header.nonce != 1 || !p.active || p.id != header.id || !same_endpoint(from, p.remote) { return }
+    if header.nonce != 1 || !p.active || p.id != header.id || !same_endpoint(from, p.remote) ||
+       udp != p.socket || p.invited != (header.kind == .Code_Pair) { return }
     if p.completed {
         // The client resends its final message to ask for the outcome.
-        if string(packet) == string(p.final[:p.final_len]) { send_pair_status(server.udp, p) }
+        if string(packet) == string(p.final[:p.final_len]) { send_pair_status(udp, p) }
         return
     }
     if len(packet) < PAIR_FINAL_MIN || len(packet) > PAIR_FINAL_MAX { return }
@@ -312,21 +318,34 @@ receive_pair :: proc(server: ^Server, packet: []byte, header: Record, from: net.
     }
     p.final_len = copy(p.final[:], packet)
     p.completed, p.started = true, time.tick_now()
+    ecdh.public_key_bytes(&p.handshake.rs, p.client[:])
+    if p.invited {
+        v := &server.invite
+        claim := p.client if v.wan else invite_identity(p.client, p.id)
+        matched := v.started == p.invite_started && v.peer == claim && invite_live(v) &&
+                   return_port(string(p.label[:label_len])) != 0
+        server.invite = {}
+        if !matched {
+            noise.handshake_reset(&p.handshake)
+            pair_failed(p)
+            send_pair_status(udp, p)
+            return
+        }
+    }
     if check == .Mismatch {
         noise.handshake_reset(&p.handshake)
         pair_failed(p)
         fmt.println("eco: pairing rejected because the client did not open its commitment")
-        send_pair_status(server.udp, p)
+        send_pair_status(udp, p)
         return
     }
     p.code = pair_session_code(&p.handshake, n_i[:], p.nonce[:])
-    ecdh.public_key_bytes(&p.handshake.rs, p.client[:])
     noise.handshake_reset(&p.handshake)
     p.label_len = label_len
     sync.atomic_store(&p.serial, p.serial+1)
     p.title_len = len(fmt.bprintf(p.title[:], "eco pairing %s", string(p.code[:])))
     if !server.controlled && !start_pair_approval(p) { p.status, p.resolved = .Denied, time.tick_now() }
-    send_pair_status(server.udp, p)
+    send_pair_status(udp, p)
 }
 
 tick_pair :: proc(server: ^Server) {
@@ -343,7 +362,7 @@ tick_pair :: proc(server: ^Server) {
     posted := sync.atomic_exchange(&p.answer, 0)
     answer := Pair_Answer(posted & 0xff) if posted >> 8 == p.serial else .None
     switch {
-    case time.tick_since(p.started) >= PAIR_WAIT:
+    case !pair_pending(p):
         pair_failed(p)
         when ODIN_OS != .Linux { if !server.controlled { close_pair_approval(string(p.title[:p.title_len])) } }
         fmt.println("eco: pairing request timed out")
@@ -422,7 +441,9 @@ remember_guest :: proc(key: [32]byte, label: string) -> bool {
     return save_policy(path,&policy) && trust_put(clients,trust_entry(key[:],label),false)
 }
 
-pair_client :: proc(address: string, name: string, port := 0) -> int {
+pair_client :: proc(address: string, name: string, port := 0, invite: Invite_Code = {}, lan := net.Endpoint{}) -> int {
+    address := address
+    name := name
     endpoint, ok := net.parse_endpoint(address)
     if !ok || endpoint.port <= 0 || endpoint.port > 65535 { return error_exit("expected a numeric IP:port") }
     own: ecdh.Private_Key
@@ -445,10 +466,29 @@ pair_client :: proc(address: string, name: string, port := 0) -> int {
     sid: [8]byte
     random_bytes(sid[:])
     id := get_u64(sid[:]) | 1
+    expected: [32]byte
+    kind := Packet_Kind.Pair
+    if invite != {} {
+        kind = .Code_Pair
+        own_key: [32]byte
+        ecdh.private_key_public_bytes(&own, own_key[:])
+        if invite[0] == 'W' {
+            endpoint, expected = find_wan_invite(udp, udp_fd, &own, id, invite)
+        } else {
+            endpoint, expected = find_lan_invite(udp, udp_fd, lan, own_key, id, invite)
+        }
+        if endpoint.port == 0 || expected == own_key {
+            return error_exit("code not found. Check the code, network and coordinator settings")
+        }
+        address = net.endpoint_to_string(endpoint, context.temp_allocator)
+        if pin := client_peer(address); pin != "" && pin != hex_key(expected) {
+            return error_exit("this address already belongs to a different paired computer")
+        }
+    }
     n_i, n_r: [32]byte
     random_bytes(n_i[:])
     first: [PAIR_FIRST]byte
-    write_header(first[:], .Pair, id, 0)
+    write_header(first[:], kind, id, 0)
     handshake: noise.Handshake_State
     defer noise.handshake_reset(&handshake)
     if noise.handshake_init(&handshake, true, first[:16], &own, nil, PAIR_SUITE) != .Ok {
@@ -478,7 +518,7 @@ pair_client :: proc(address: string, name: string, port := 0) -> int {
     if server_name_len == 0 { return error_exit("no pairing reply; check the address, that the server runs and that its firewall admits UDP") }
 
     final: [PAIR_FINAL_MAX]byte
-    write_header(final[:], .Pair, id, 1)
+    write_header(final[:], kind, id, 1)
     label := name
     if port != 0 {
         local := machine_name()
@@ -493,6 +533,16 @@ pair_client :: proc(address: string, name: string, port := 0) -> int {
     code := pair_session_code(&handshake, n_i[:], n_r[:])
     server_key: [32]byte
     ecdh.public_key_bytes(&handshake.rs, server_key[:])
+    if invite != {} && expected != server_key { return error_exit("invitation identity changed") }
+    if invite != {} && name == "" {
+        name = string(server_name[:server_name_len])
+        fallback := fmt.tprintf("pc-%s", hex_key(server_key)[:12])
+        if !valid_name(name) || name == "server" || name == "peer" { name = fallback }
+        hosts, valid := load_hosts(fmt.tprintf("%s/hosts.conf", eco_home()))
+        if !valid { return error_exit("cannot read computer names") }
+        for h in hosts { if h.name == name { name = fallback; break } }
+        for h in hosts { if h.name == name { return error_exit("choose a new computer name") } }
+    }
     fmt.printfln("verification code %s from %s; approve it on the server if it shows the same code",
                  string(code[:]), string(server_name[:server_name_len]))
 
@@ -526,6 +576,9 @@ pair_client :: proc(address: string, name: string, port := 0) -> int {
             }
             if !trust_put(known, trust_entry(server_key[:], address), true) {
                 return error_exit("cannot store the server in", known)
+            }
+            if invite != {} && host_cli({"add", name, address, key_path}) != 0 {
+                return error_exit("cannot save paired computer")
             }
             fmt.printfln("paired with %s, server key %s", address, string(hex.encode(server_key[:], context.temp_allocator)))
             return 0

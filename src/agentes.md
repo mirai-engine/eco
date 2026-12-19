@@ -32,24 +32,40 @@ no entiende el registro nuevo en la política de acceso.
 
 ## 2. Conectá las dos casas
 
-Eco no genera un enlace de invitación. **Si ya figura Two-way en Devices**, conservá el
-emparejamiento. Usá los nombres que aparecen en cada equipo en lugar de `casa` y `mac`.
-Dejá ambos equipos encendidos, con Eco en ejecución y el rol **Guest** en ambos sentidos.
+Si ya ves **Two-way** en **Devices**, pasá al punto 3. Para vincularlas por primera vez,
+abrí Eco e iniciá los dos servidores. Usá la misma versión en los dos equipos.
 
-**Si es la primera vez**, las dos PCs deben poder comunicarse directamente. Podés hacerlo
-antes de llevar la otra PC a su casa o por una red privada que conecte ambos domicilios.
-Iniciá los dos servidores. En la Mac, elegí **Devices → Pair computer**, escribí un nombre
-y la IP y el puerto accesibles del servidor de la otra PC. Elegí **Pair both ways**.
-Compará los ocho dígitos en ambas pantallas y aceptá en la otra PC solo si coinciden.
-El código sirve para verificar esa conexión. No se puede ingresar más tarde como invitación.
+1. **En tu Mac**, abrí **Devices → Pair computer → Create code**.
+   - **En la misma red**, elegí **Same network**. El descubrimiento usa la red local
+     IPv4, sin la VM. Ambos servidores deben usar el mismo puerto (por defecto 8443)
+     y la red debe permitir difusión UDP entre los equipos.
+   - **En casas distintas**, elegí **Another network** después de configurar el
+     coordinador como se indica abajo.
+2. **En la PC de las cuentas**, abrí **Devices → Pair computer → Enter code**.
+   Escribí los ocho caracteres que ves en la Mac y pulsá **Connect**. Podés omitir el
+   guion y usar minúsculas. El nombre es opcional. El código se usa una sola vez y
+   vence a los cinco minutos de crearlo, incluso si te queda pendiente la aprobación.
+3. **Compará los ocho dígitos de verificación** que ahora aparecen en las dos pantallas.
+   Solo tenés que mirarlos. Si coinciden y reconocés la PC, aceptá en la Mac con
+   **Pair both ways**. Si difieren o la solicitud es inesperada, elegí **Deny**.
 
-**Si usás una VM como coordinador**, debe tener habilitadas las claves públicas de los
-dos equipos. Configurá el coordinador en ambas PCs según la [guía de red](relay.md) y
-consultá `eco relay status` en cada una. La VM ayuda a equipos ya emparejados a encontrarse.
-El tráfico del proyecto viaja por UDP directo. El puerto de registro de Internet no admite
-el emparejamiento inicial. Si un router impide la conexión directa, la VM no retransmite
-la sesión. Comprobá las dos direcciones con `eco --host casa --pc route` en la Mac y
+Podés dictar el código por teléfono y comparar los dígitos en la misma llamada. No hace
+falta pegar un enlace ni abrir WhatsApp Web. Alguien con acceso a la otra pantalla debe
+poder leerla y operar Eco durante esos minutos. **Cancel code** retira la invitación.
+El emparejamiento agrega los equipos nuevos como **Guest**. Los permisos para usar
+carpetas y agentes se otorgan aparte. Reemplazá `casa` y `mac` por los nombres de **Devices**.
+
+**Configuración inicial entre casas.** La VM de Kai puede actuar como coordinador si
+ejecuta esta versión de Eco y admite las claves públicas de ambos servidores. En cada
+PC, `eco identity` muestra la clave pública después de iniciar el servidor. Conservá
+`server.key` en su equipo. Seguí la [guía de red](relay.md) para admitir las claves,
+configurar el mismo coordinador en las dos PCs y reiniciar ambos servidores.
+Comprobá `eco relay status`. La VM ayuda a encontrarse y los datos viajan directamente
+entre las PCs. Si los routers impiden el UDP directo, la VM no retransmite la sesión.
+Una vez vinculadas, verificá `eco --host casa --pc route` en la Mac y
 `eco --host mac --pc route` en la otra PC.
+
+Si ya conocés una dirección accesible, sigue disponible **Pair computer → IP address**.
 
 ## 3. Pedí los agentes desde tu Mac
 

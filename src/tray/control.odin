@@ -14,6 +14,8 @@ Share_Request :: struct {
 }
 Status :: struct {
     mode: string,
+    invitation: string,
+    seconds: int,
     pending: Pending,
     access: Share_Request,
     sessions: map[string]int,
@@ -45,6 +47,12 @@ parse_status :: proc(text: string) -> (s: Status, ok: bool) {
             case "Read", "Write", "Tunnel", "Run": s.mode = f[1]
             case: return {}, false
             }
+        case "invite":
+            if len(f) != 3 || s.invitation != "" { return {}, false }
+            code, valid := eco.parse_invite(f[1])
+            seconds, parsed := eco.decimal_seconds(f[2])
+            if !valid || !parsed || seconds == 0 || seconds > 300 { return {}, false }
+            s.invitation, s.seconds = eco.invite_text(code), int(seconds)
         case "pending":
             if len(f) != 6 || !hex_id(f[2], 64) || !hex_id(f[5], 32) ||
                len(f[1]) != 9 || f[1][4] != '-' || s.pending.code != "" { return {}, false }
@@ -163,7 +171,17 @@ poll_control :: proc(a: ^App, now: u64) {
     if cn.action {
         cn.action, cn.next = false, 0
         a.refresh = 0
-        notice(a, "" if string(reply) == "ok\n" else "Request changed, expired or failed")
+        message := "" if string(reply) == "ok\n" else "Request changed, expired or failed"
+        if strings.has_prefix(string(reply), "error\t") {
+            message = strings.trim_space(string(reply[6:]))
+        }
+        command := string(cn.tx[3: cn.size])
+        if message == "" && a.adding && strings.has_prefix(command, "approve\t") &&
+           strings.has_suffix(command, "\tboth") {
+            a.adding, a.focus = false, nil
+            message = "Pairing approved"
+        }
+        notice(a, message)
     } else {
         _, valid := parse_status(string(reply))
         if valid { replace(&cn.last, string(reply)) }

@@ -472,25 +472,75 @@ devices_page :: proc(a: ^App, y0: int) -> int {
     return y+16
 }
 
+pair_by_code :: proc(a: ^App, y0: int, busy: bool) -> int {
+    y, w := y0, a.width
+    if a.status.invitation != "" {
+        code, seconds := a.status.invitation, a.status.seconds
+        fill(a, {36, y, w-72, 116}, panel, true, 12)
+        text(a, {56, y+14, w-306, 26}, "Internet invitation" if code[0] == 'W' else "Local network invitation", accent, 0)
+        text(a, {56, y+48, w-306, 42}, code, ink, 2)
+        text(a, {w-225, y+14, 166, 26}, fmt.tprintf("Expires in %d:%02d", seconds/60, seconds%60), muted, 0, true)
+        button(a, {w-225, y+50, 166, 38}, "Cancel code", {kind = .Answer, key = "invite\tcancel"}, danger)
+        text(a, {36, y+132, w-72, 26}, "On the other computer, open Devices > Pair computer > Enter code.", ink, 0)
+        text(a, {36, y+162, w-72, 26}, "Compare the verification digits on both screens before approving.", muted, 0)
+        return y+204
+    }
+    if a.status.pending.code != "" {
+        text(a, {36, y, w-72, 36}, "Check both screens and respond to the request above.", muted)
+        return y+56
+    }
+    if a.pair_mode == 0 {
+        text(a, {36, y, w-72, 34}, "Where is the other computer?", ink)
+        y += 48
+        row(a, y, "Same network", "Find this computer on your LAN without a coordinator.", "Create LAN code",
+            {kind = .Answer, key = "invite\tlan"})
+        row(a, y+76, "Another network", "Both devices need access to the same Eco coordinator.", "Create internet code",
+            {kind = .Answer, key = "invite\tinternet"})
+        text(a, {36, y+172, w-72, 26}, "Each code works once and expires in five minutes. Pairing grants guest access only.", muted, 0)
+        return y+216
+    }
+    if busy { return y }
+    text(a, {36, y, 140, 42}, "Code", muted)
+    field(a, {176, y, w-212, 42}, &a.invite_input, "Eight characters from the other computer")
+    y += 58
+    text(a, {36, y, 140, 42}, "Name", muted)
+    field(a, {176, y, w-212, 42}, &a.alias, "Optional name for this computer in Devices")
+    y += 62
+    text(a, {36, y, w-254, 40}, "You’ll verify the pairing on the other computer.", muted, 0)
+    button(a, {w-196, y, 160, 40}, "Connect", {kind = .Join}, ink, true)
+    return y+56
+}
+
 remote_page :: proc(a: ^App, y0: int) -> int {
     if a.settings { return settings_page(a,y0) }
     y,w := y0,a.width
     back := Intent{kind=.Page,index=int(Page.Devices)}
     busy := a.task.process != nil
     if a.adding {
-        heading(a,y,"Pair a computer","Cancel", {kind=.Cancel} if busy else back)
+        heading(a, y, "Pair a computer", "Cancel" if busy else "All devices", {kind = .Cancel} if busy else back)
         y += 72
-        text(a,{36,y,140,42},"Name",muted)
-        field(a,{176,y,w-212,42},&a.alias,"Computer alias")
-        y += 60
-        text(a,{36,y,140,42},"Address",muted)
-        field(a,{176,y,w-212,42},&a.address,"IP:port")
         both := a.server != nil && a.status.mode != ""
-        if !busy {
-            text(a,{36,y+68,w-256,40},"Each side approves access separately." if both else "Start your server to pair both ways.",muted,0)
-            button(a,{w-200,y+68,164,40},"Pair both ways" if both else "Pair",{kind=.Pair},ink,true)
+        if both {
+            if a.status.invitation == "" && a.status.pending.code == "" && !busy {
+                segment(a, {36, y, w-72, 44}, {"Create code", "Enter code", "IP address"}, a.pair_mode, .PairMode)
+                y += 68
+            }
+            if a.pair_mode != 2 || a.status.invitation != "" || a.status.pending.code != "" {
+                y = pair_by_code(a, y, busy)
+            }
         }
-        y += 130
+        if !both || a.pair_mode == 2 && a.status.invitation == "" && a.status.pending.code == "" {
+            text(a, {36, y, 140, 42}, "Name", muted)
+            field(a, {176, y, w-212, 42}, &a.alias, "Computer alias")
+            y += 60
+            text(a, {36, y, 140, 42}, "Address", muted)
+            field(a, {176, y, w-212, 42}, &a.address, "IP:port")
+            if !busy {
+                text(a, {36, y+68, w-256, 40}, "Each side approves access separately." if both else "Start your server to pair by code.", muted, 0)
+                button(a, {w-200, y+68, 164, 40}, "Pair both ways" if both else "Pair", {kind = .Pair}, ink, true)
+            }
+            y += 130
+        }
     } else if a.host != "" {
         heading(a,y,a.host,"All devices",back)
         y += 46
@@ -556,7 +606,15 @@ remote_page :: proc(a: ^App, y0: int) -> int {
     }
     if a.task.kind == .RequestAgents && a.task.host == a.host && !a.adding { return y+16 }
     if busy && !a.adding { button(a,{w-164,y,128,36},"Cancel",{kind=.Cancel},danger) }
-    if busy || a.task.host==a.host || a.adding && a.task.kind==.Pair {
+    if busy || a.task.host == a.host || a.adding && (a.task.kind == .Pair || a.task.kind == .Join) {
+        if busy && a.task.kind == .Join {
+            if code := verification_digits(a.result); code != "" {
+                fill(a, {36, y, w-72, 116}, panel, true, 12)
+                text(a, {56, y+14, w-112, 32}, "Compare these digits before approving on the other computer.", muted, 0)
+                text(a, {56, y+48, w-112, 44}, code, ink, 2)
+                return y+132
+            }
+        }
         result := a.result
         for part in strings.split_iterator(&result,"\n") {
             if part=="" { continue }

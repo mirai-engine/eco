@@ -13,6 +13,7 @@ Action :: enum {
     Provider, Preset, Request, Scope, New, Settings, Host, Access, PC,
     DiscoverAgents, ConfirmAgents, AllowAgents, RevokeAgents, Quotas, CopyQuotaURL,
     RequestAgents, AgentChoice, AgentPeriod, ManualPeriod,
+    PairMode, Join,
 }
 Intent :: struct {
     kind: Action,
@@ -109,7 +110,17 @@ dispatch :: proc(a: ^App, i: Intent) {
     case .New:
         a.adding, a.scroll = true, 0
         a.focus = &a.share if a.page == .Shares else &a.alias
+        if a.page == .Devices && a.server != nil && a.status.mode != "" {
+            a.pair_mode, a.focus = 0, nil
+        }
         return
+    case .PairMode:
+        if a.task.process != nil { return }
+        a.pair_mode, a.scroll = i.index, 0
+        a.focus = &a.invite_input if i.index == 1 else (&a.alias if i.index == 2 else nil)
+        replace(&a.result, "")
+        return
+    case .Join: query(a, .Join, a.alias); return
     case .Host:
         a.choosing_agent_folder = false
         replace(&a.host, i.key)

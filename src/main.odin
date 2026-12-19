@@ -35,6 +35,9 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   serve UDP KEY CLIENTS ROOT [read|write|run|tunnel] [ISSUER_PUBLIC_KEY]
                                      CLIENTS is the trust store of client keys; approved pairings add to it
   pair UDP [NAME [--both PORT]]      pair a client or two devices with a return port
+  identity                           print the local managed server public key
+  invite [lan|internet|cancel]       create or cancel a five-minute pairing code
+  join [NAME [LAN_PORT]]             enter the other computer's code on stdin
   trust add STORE PUBLIC_KEY [LABEL [TTL_SECONDS]] | revoke STORE PUBLIC_KEY | list STORE
   issuer-keygen KEY
   grant ISSUER_KEY SERVER_KEY CLIENT_KEY RWXT TTL_SECONDS PATH
@@ -108,6 +111,18 @@ process_exit :: proc(code: u32) -> int {
         when ODIN_OS != .Windows { return 125 }
     }
     return int(code)
+}
+
+local_identity :: proc() -> int {
+    key: ecdh.Private_Key
+    defer ecdh.private_key_clear(&key)
+    if !load_private(fmt.tprintf("%s/server.key", eco_home()), &key) {
+        return error_exit("start the managed Eco server to create its identity first")
+    }
+    public: [32]byte
+    ecdh.private_key_public_bytes(&key, public[:])
+    fmt.println(hex_key(public))
+    return 0
 }
 
 keygen :: proc(path: string) -> int {
@@ -723,6 +738,11 @@ main :: proc() {
     }
     switch args[0] {
     case "agents", "acp", "usage": os.exit(agent_cli(alias, share, args))
+    case "identity":
+        if len(args) != 1 || alias != "" || share != "" { os.exit(error_exit(USAGE)) }
+        os.exit(local_identity())
+    case "invite": os.exit(invite_cli(args))
+    case "join": os.exit(join_cli(args))
     case "relay": os.exit(relay_cli(args[1:]))
     case "autostart": os.exit(autostart_cli(args[1:]))
     case "control": os.exit(control_cli(args[1:]))

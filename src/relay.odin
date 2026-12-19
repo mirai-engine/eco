@@ -143,6 +143,9 @@ Relay_Dial :: struct {
     ready: time.Tick,
     session: u64,
     probe: time.Tick,
+    published, lookup: Invite_Code,
+    announced: time.Tick,
+    found: [32]byte,
 }
 
 relay_clear :: proc(d: ^Relay_Dial) {
@@ -153,7 +156,8 @@ relay_clear :: proc(d: ^Relay_Dial) {
 
 // A zero target registers a listener. A lookup binds one data session to a server public key.
 relay_begin :: proc(d: ^Relay_Dial, cfg: ^Relay_Config, udp: net.UDP_Socket,
-                    own: ^ecdh.Private_Key, target: ^ecdh.Public_Key = nil, sid: u64 = 0) -> bool {
+                    own: ^ecdh.Private_Key, target: ^ecdh.Public_Key = nil, sid: u64 = 0,
+                    lookup: Invite_Code = {}) -> bool {
     relay_clear(d)
     d.session, d.mapping = sid, cfg.mapping
     portmap_start(cfg.mapping, udp, cfg.endpoint)
@@ -168,7 +172,13 @@ relay_begin :: proc(d: ^Relay_Dial, cfg: ^Relay_Config, udp: net.UDP_Socket,
         return false
     }
     data: [41]byte
-    if target != nil {
+    if lookup != {} {
+        if target != nil || sid == 0 { return false }
+        d.lookup = lookup
+        copy(data[:], d.lookup[:])
+        put_u64(data[32:], sid)
+        data[40] = 2
+    } else if target != nil {
         ecdh.public_key_bytes(target, data[:32])
         put_u64(data[32:], sid)
         data[40] = byte(cfg.only)
@@ -201,7 +211,7 @@ relay_send :: proc(d: ^Relay_Dial, interval: time.Duration) {
     }
 }
 
-relay_input :: proc(d: ^Relay_Dial, packet: []byte, clients := "") {
+relay_input :: proc(d: ^Relay_Dial, packet: []byte, clients := "", invite: ^Invitation = nil) {
     h, ok := parse_header(packet, true)
     link := &d.link
     if !ok || h.id != link.id { return }
@@ -221,6 +231,11 @@ relay_input :: proc(d: ^Relay_Dial, packet: []byte, clients := "") {
     scratch: [KCP_MTU]byte
     body, valid := unseal(link, h, packet, scratch[:])
     if !valid { return }
+    if h.kind == .Hub_Match {
+        receive_invite_match(d, invite, body)
+        return
+    }
+    if d.lookup != {} { return }
     if clients == "" && h.kind == .Hub_Route && (len(body) == 6 || len(body) == 8) {
         if d.ready == {} { d.ready = time.tick_now() }
         d.direct = relay_endpoint(body)
@@ -253,6 +268,8 @@ Relay_Slot :: struct {
     mapped_port: u16,
     only: bool,
     last_invite: time.Tick,
+    published, lookup: Invite_Code,
+    published_at: time.Tick,
 }
 
 Relay_Hub :: struct {
@@ -276,7 +293,7 @@ relay_expire :: proc(hub: ^Relay_Hub) {
     now := unix_now()
     for &slot in hub.slots {
         if slot.link.id == 0 { continue }
-        allowed, target := false, slot.sid == 0
+        allowed, target := false, slot.sid == 0 || slot.lookup != {}
         if valid {
             for &entry in entries {
                 if !trust_active(&entry, now) { continue }
@@ -287,6 +304,7 @@ relay_expire :: proc(hub: ^Relay_Hub) {
         ttl := 5*time.Second
         if slot.link.verified {
             ttl = 45*time.Second if slot.sid == 0 else 90*time.Second
+            if slot.lookup != {} { ttl = INVITE_MATCH }
         }
         if !allowed || !target || time.tick_since(slot.link.seen) > ttl { relay_forget(&slot) }
     }
@@ -302,14 +320,20 @@ relay_start :: proc(hub: ^Relay_Hub, slot: ^Relay_Slot, h: Record, packet: []byt
     if noise.handshake_init(&hs, false, packet[:16], &hub.own, nil, NOISE_SUITE) != .Ok { return }
     request: [41]byte
     body, status := noise.handshake_read_message(&hs, packet[HEADER_SIZE:], request[:])
-    if status != .Handshake_Pending || len(body) != len(request) || body[40] > 1 ||
-       (!TERMINAL_RELAY && body[40] != 0) { return }
+    if status != .Handshake_Pending || len(body) != len(request) || body[40] > 2 ||
+       (!TERMINAL_RELAY && body[40] == 1) { return }
     peer, target: [32]byte
     ecdh.public_key_bytes(&hs.rs, peer[:])
     copy(target[:], body[:32])
     sid := get_u64(body[32:])
-    if (target == {}) != (sid == 0) || peer == target || !trust_permits(hub.clients, peer[:]) ||
-       (sid != 0 && !trust_permits(hub.clients, target[:])) { return }
+    if !trust_permits(hub.clients, peer[:]) { return }
+    lookup: Invite_Code
+    if body[40] == 2 {
+        copy(lookup[:], target[:8])
+        if !valid_wan_code(lookup) || sid == 0 { return }
+        target = {}
+    } else if (target == {}) != (sid == 0) || peer == target ||
+              (sid != 0 && !trust_permits(hub.clients, target[:])) { return }
     link := &slot.link
     write_header(link.server_hello[:], .Hub_Ack, h.id, 0)
     ack, result := noise.handshake_write_message(&hs, []byte{1}, link.server_hello[HEADER_SIZE:])
@@ -318,6 +342,7 @@ relay_start :: proc(hub: ^Relay_Hub, slot: ^Relay_Slot, h: Record, packet: []byt
     link.hello_len = copy(link.client_hello[:], packet)
     link.welcome_len = HEADER_SIZE+len(ack)
     slot.peer, slot.target, slot.sid, slot.only = peer, target, sid, body[40] == 1
+    slot.lookup = lookup
     _, _ = net.send_udp(hub.udp, link.server_hello[:link.welcome_len], from)
 }
 
@@ -331,6 +356,14 @@ relay_control :: proc(hub: ^Relay_Hub, slot: ^Relay_Slot, h: Record, packet: []b
     scratch: [KCP_MTU]byte
     body, ok := unseal(link, h, packet, scratch[:])
     if !ok { return }
+    if h.kind == .Hub_Publish && link.verified && slot.sid == 0 && len(body) == 8 {
+        code: Invite_Code
+        copy(code[:], body)
+        if code == {} || valid_wan_code(code) {
+            slot.published, slot.published_at = code, time.tick_now()
+        }
+        return
+    }
     if h.kind == .Hub_Proof && (len(body) == 1 || len(body) == 7) && body[0] == 1 {
         // Only advertise an alternate port on the proven source IP.
         slot.mapped_port = 0
@@ -351,6 +384,10 @@ relay_control :: proc(hub: ^Relay_Hub, slot: ^Relay_Slot, h: Record, packet: []b
         }
         if slot.last_invite != {} &&
            time.tick_since(slot.last_invite) < 100*time.Millisecond { return }
+        if slot.lookup != {} {
+            introduce_invitation(hub, slot)
+            return
+        }
         for &host in hub.slots {
             if host.sid != 0 || host.peer != slot.target || !host.link.verified { continue }
             invite: [48]byte
@@ -404,7 +441,7 @@ relay_packet :: proc(hub: ^Relay_Hub, packet: []byte, from: net.Endpoint) {
     }
     if !TERMINAL_RELAY { return }
     h, ok := parse_header(packet)
-    if !ok || h.kind == .Pair || h.kind == .Pair_Reply ||
+    if !ok || h.kind == .Pair || h.kind == .Pair_Reply || h.kind >= .Find_Code ||
        h.kind == .Desktop_Frame || h.kind == .Desktop_IDR { return }
     for &slot in hub.slots {
         if slot.sid != h.id || slot.other.port == 0 || !slot.link.verified { continue }

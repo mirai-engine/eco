@@ -35,6 +35,8 @@ App :: struct {
     task, quotas: Task,
     message, result, address, alias, share, folder, peer, grant, inspected: string,
     request_host, request_name: string,
+    invite_input: string,
+    pair_mode: int,
     host, draft_address, draft_path: string,
     adding, custom, settings, confirm_agents: bool,
     choosing_agent_folder: bool,

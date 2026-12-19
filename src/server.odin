@@ -32,6 +32,8 @@ SHELL_MISSING :: "Git Bash is required on Windows: install Git for Windows " +
 
 Server :: struct {
     udp: net.UDP_Socket,
+    listen: net.Endpoint,
+    invite: Invitation,
     relay: net.Endpoint,
     own: ecdh.Private_Key,
     // Trust store of client keys, read on every handshake so a revocation applies at once.
@@ -673,8 +675,21 @@ receive_server :: proc(server: ^Server, udp: net.UDP_Socket, packet, scratch: []
                        from: net.Endpoint) {
     header, ok := parse_header(packet)
     if !ok { return }
-    if header.kind == .Pair {
-        if udp == server.udp { receive_pair(server, packet, header, from) }
+    if header.kind == .Find_Code {
+        if udp == server.udp { lan_invite(server, packet, header, from) }
+        return
+    }
+    if header.kind == .Found_Code { return }
+    if header.kind == .Pair || header.kind == .Code_Pair {
+        p := server.pairing
+        if header.kind == .Code_Pair {
+            // After consuming the code only the original final packet may
+            // retrieve the pending or resolved decision.
+            retry := p.active && p.invited && p.completed && header.nonce == 1 &&
+                     p.id == header.id && udp == p.socket && same_endpoint(p.remote, from)
+            if !retry && !invite_route(&server.invite, header.id, from, udp != server.udp) { return }
+        } else if udp != server.udp || invite_live(&server.invite) { return }
+        receive_pair(server, udp, packet, header, from)
         return
     }
     for link in server.links {
@@ -777,6 +792,7 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
     defer relay_clear(&registration)
     server := Server{udp = udp, own = own^, clients = clients, root = fd, access = access, policy = policy, root_path = root, jobs = jobs}
     server.policy_file = policy_path()
+    server.listen = endpoint
     server.relay = relay.endpoint
     server.policy_required = env("ECO_POLICY") != ""
     if _, valid := server_policy(&server); !valid { return error_exit("invalid or missing policy") }
@@ -818,6 +834,7 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
     scratch: [KCP_MTU]byte
     for eco_stopping() == 0 {
         _ , _ = runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+        if server.invite.code != {} && !invite_live(&server.invite) { server.invite = {} }
         if relay.endpoint.port != 0 {
             if registration.link.id == 0 ||
                time.tick_since(registration.link.born) >= 15*time.Second {
@@ -830,6 +847,7 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
             recent := last_direct != {} && time.tick_since(last_direct) < 4*time.Second
             slow := registration.link.verified && !recent
             relay_send(&registration, 5*time.Second if slow else time.Second)
+            publish_invite(&registration, &server.invite)
         }
         for eco_read(children, raw_data(buffer[:]), c.int(len(buffer))) > 0 {}
         for sock in sockets[:socket_count] {
@@ -838,7 +856,7 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
                 if read_err != nil { break }
                 if sock != udp && same_endpoint(from, relay.endpoint) &&
                    n >= HEADER_SIZE && buffer[4] >= 128 {
-                    relay_input(&registration, buffer[:n], clients)
+                    relay_input(&registration, buffer[:n], clients, &server.invite)
                     continue
                 }
                 if !TERMINAL_RELAY && same_endpoint(from, relay.endpoint) { continue }

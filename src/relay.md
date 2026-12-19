@@ -7,10 +7,11 @@ connection failure. The coordinator never carries terminal, file or desktop traf
 
 ## Setup
 
-1. [Pair the devices directly](README.md#build-and-pair). Use the same Eco build on both ends
-   and the coordinator. For bidirectional access, pair both ways and configure both listeners.
-   Check `eco --host mac whoami` on the client. The identity and peer fields are public keys.
-   If a machine uses different client and listener identities, admit each key it uses.
+1. Use this build on both computers and the coordinator. To pair by invitation across
+   networks, start both managed servers and run `eco identity` on each to obtain its public
+   key. Admit both public keys in step 2 before pairing. Leave each `server.key` in place.
+   If you already [paired directly](README.md#build-and-pair), you can also get the keys
+   from `eco --host mac whoami`. Admit each identity used as either client or listener.
 2. On the coordinator, as an unprivileged account in a private directory, create a separate
    relay identity once. Save the printed public key for the endpoints. Substitute the actual
    public keys for the two variables. Keep each private key on its own machine.
@@ -32,7 +33,10 @@ connection failure. The coordinator never carries terminal, file or desktop traf
 
 4. Restart the existing Eco listener on each computer when active work can be interrupted.
    Use its existing identity, permissions and folders. No extra listener is needed on the PC.
-   Check the actual route from the client.
+   For new devices, choose **Devices → Pair computer → Create code → Another network**
+   on one computer. On the other, use **Enter code → Connect**. Compare the eight digits
+   on both screens and approve **Pair both ways** on the first computer only if they match.
+   Check the actual route from the client using the saved alias.
 
    ```sh
    eco --host mac route
@@ -90,7 +94,12 @@ idle for two minutes and check the route again.
 The coordinator uses separate Noise IK control sessions. It sees public identities, addresses,
 session IDs and the timing of introductions. Both endpoints still enforce pairing and grants.
 Use `eco trust revoke peers "$MAC_PUB"` on the coordinator to remove admission. Manage device
-trust and folder permissions on the host separately. Pairing is disabled on the WAN socket.
+trust and folder permissions on the host separately. Address-based pairing is disabled on the WAN
+socket. An internet invitation publishes a temporary code to the coordinator over the
+authenticated connection. The coordinator can see this code and introduces admitted
+devices. The listener accepts an invitation handshake only for a matching live invitation,
+endpoint and session. One code allows a single verification request within five minutes.
+The coordinator cannot approve it. The owner still compares the digits and confirms.
 
 ## Local verification
 

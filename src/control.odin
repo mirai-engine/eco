@@ -39,7 +39,8 @@ stop_control :: proc(ctrl: ^Control) {
 }
 
 pair_pending :: proc(p: ^Pairing) -> bool {
-    return p.active && p.completed && p.status == .Pending && time.tick_since(p.started) < PAIR_WAIT
+    return p.active && p.completed && p.status == .Pending && time.tick_since(p.started) < PAIR_WAIT &&
+           (!p.invited || time.tick_since(p.invite_started) < INVITE_LIFE)
 }
 
 // UI actions can outlive a server restart. Bind them to the responder's fresh nonce
@@ -65,6 +66,10 @@ control_action :: proc(s: ^Server, request: string) -> string {
         b: strings.Builder
         strings.builder_init(&b, context.temp_allocator)
         if request == "status" { fmt.sbprintf(&b, "running\t%v\n", s.access) }
+        if request == "status" && invite_live(&s.invite) {
+            left := (INVITE_LIFE-time.tick_since(s.invite.started)+time.Second-1)/time.Second
+            fmt.sbprintf(&b, "invite\t%s\t%d\n", invite_text(s.invite.code), int(left))
+        }
         if request != "sessions" && pair_pending(p) {
             fmt.sbprintf(&b, "pending\t%s\t%s\t%s\t%s\t%s\n", string(p.code[:]), hex_key(p.client),
                          string(p.label[:p.label_len]), net.endpoint_to_string(p.remote, context.temp_allocator),
@@ -118,6 +123,7 @@ control_action :: proc(s: ^Server, request: string) -> string {
         return "ok\n" if ok else "error\tinvalid policy\n"
     }
     args := strings.split(request, "\t", context.temp_allocator)
+    if len(args) == 2 && args[0] == "invite" { return invite_control(s, args[1]) }
     if args[0] == "allow-agents" || args[0] == "reject-agents" { return agent_decision(s, args) }
     if len(args) == 2 && (args[0] == "end-once" || args[0] == "end-agents") {
         key, valid := parse_peer(args[1])
@@ -149,6 +155,7 @@ control_action :: proc(s: ^Server, request: string) -> string {
         pair_failed(p)
     } else if args[0] == "approve" && len(args) == 3 &&
               (args[2] == "trusted" || args[2] == "guest" || args[2] == "both") {
+        if p.invited && args[2] != "both" { return "error\tinvitation requires two-way guest pairing\n" }
         lock := config_lock(s.policy_file)
         if lock < 0 { return "error\tpolicy busy\n" }
         defer close_fd(&lock)
@@ -179,7 +186,7 @@ control_action :: proc(s: ^Server, request: string) -> string {
         }
         if args[2] == "both" { p.status = .Both }
     } else { return "error\tinvalid control action\n" }
-    send_pair_status(s.udp, p)
+    send_pair_status(p.socket, p)
     return "ok\n"
 }
 

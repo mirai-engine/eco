@@ -22,16 +22,17 @@ direction reuses Eco's client daemon. There is no project mount or sync step.
   `ECO_AGENT_AGY` on that listener to an absolute executable path. Windows requires a native
   executable. The project computer does not need those CLIs. The agent computer does not
   need T3 Code.
-- For separate networks, see [UDP rendezvous](relay.md). First pair using the reachable
-  IP and port of the regular listener, for instance on a private network connecting both
-  houses. The WAN registration socket does not accept first-time pairing. Eco has no web
-  invitation link. A configured coordinator can introduce already paired devices admitted
-  by their public keys. Both connections still need a direct UDP path.
+- For separate networks, configure [UDP rendezvous](relay.md) on both computers.
+  First-time internet invitations require a coordinator on the same build with both
+  public keys admitted. Both connections still need a direct UDP path.
 
 ## Permissions
 
-Use **Devices → Pair computer → Pair both ways** with both listeners running and verify the
-code on both screens. For these examples, `casa` is the agent computer's alias on the project
+Start both managed servers. On the project computer select **Devices → Pair computer →
+Create code** and choose **Same network** or **Another network**. On the agent computer
+select **Enter code**, type the eight characters and choose **Connect**. Compare the
+verification digits on both screens before selecting **Pair both ways** on the project
+computer. You can also pair by IP address. For these examples, `casa` is the agent computer's alias on the project
 computer. `mac` is the project computer's alias on the agent computer. Substitute the actual
 aliases. Both directions must use the saved server keys and pins. Check the two `whoami`
 outputs. Each `identity` must equal the other computer's `peer`.

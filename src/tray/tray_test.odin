@@ -137,3 +137,17 @@ agent_requests_and_presets :: proc(t: ^testing.T) {
     testing.expect_value(t,time_left(43300,100),"12h left")
     testing.expect_value(t,time_left(604900,100),"7d left")
 }
+
+@(test)
+invite_display :: proc(t: ^testing.T) {
+    prefix :: "running\tRead\n"
+    line :: "invite\tWABC-DEF2\t300\n"
+    status, valid := parse_status(prefix+line)
+    testing.expect(t, valid && status.invitation == "WABC-DEF2" && status.seconds == 300)
+    for data in ([]string{line+line, "invite\tLABC-DEF2\t301\n", "invite\tLABC-DEFO\t60\n", "invite\tLABC-DEF2\t0\n"}) {
+        _, ok := parse_status(fmt.tprintf("%s%s",prefix,data))
+        testing.expect(t, !ok)
+    }
+    testing.expect(t, verification_digits("mac   verification code 1234-5678 from guest") == "1234-5678")
+    testing.expect(t, verification_digits("verification code 1234-") == "")
+}

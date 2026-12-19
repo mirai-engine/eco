@@ -23,7 +23,7 @@ from common import Child, Error
 
 
 class Pair:
-    def __init__(self, stack, overrides=None, rendezvous=False):
+    def __init__(self, stack, overrides=None, rendezvous=False, invite=False):
         self.stack = stack
         base = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="eco-ag-", dir="/tmp"))).resolve()
         self.base = base
@@ -49,8 +49,9 @@ class Pair:
             (home / "private").mkdir()
             env = dict(HOME=str(home), PATH=os.environ["PATH"], ECO_HOME=str(home), TMPDIR=str(base), HOSTNAME=alias,
                        ECO_CONTROL_SOCKET=str(home / "control"),
-                       ECO_LAN="0", ECO_JOBS="", LANG="en_US.UTF-8", **self.cli)
+                       ECO_LAN="1" if invite and not rendezvous else "0", ECO_JOBS="", LANG="en_US.UTF-8", **self.cli)
             key = output(env, "keygen", home / "server.key").strip()
+            assert output(env, "identity").strip() == key
             return env, key
 
         self.client, self.clientkey = computer("mac")
@@ -94,23 +95,28 @@ class Pair:
 
         mac = start(self.client, "run")
         casa = start(self.host, "read")
-        # Pair at a reachable address before simulating a move to another network.
-        with subprocess.Popen([BINARY, "pair", casa, "casa", "--both", mac.split(":")[1]],
-                              env=self.client, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as pairing:
-            try:
-                row = wait_for(lambda: next((r for r in output(self.host, "control", "pending").splitlines()
-                                            if r.startswith("pending\t")), None))
-                _, code, key, label, _, ticket = row.split("\t")
-                assert code in pairing.stdout.readline() and key == self.clientkey and label.endswith(":mac")
-                output(self.host, "control", "approve", code + "@" + ticket, "both")
-                assert pairing.wait(timeout=5) == 0, pairing.stderr.read()
-            finally:
-                if pairing.poll() is None:
-                    pairing.kill()
+        if invite:
+            self.invite_pair(mac, rendezvous)
+            mac = selection(self.host, "--host", "mac")["addr"]
+            casa = selection(self.client, "--host", "casa")["addr"]
+        else:
+            # Pair at a reachable address before simulating a move to another network.
+            with subprocess.Popen([BINARY, "pair", casa, "casa", "--both", mac.split(":")[1]],
+                                  env=self.client, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as pairing:
+                try:
+                    row = wait_for(lambda: next((r for r in output(self.host, "control", "pending").splitlines()
+                                                if r.startswith("pending\t")), None))
+                    _, code, key, label, _, ticket = row.split("\t")
+                    assert code in pairing.stdout.readline() and key == self.clientkey and label.endswith(":mac")
+                    output(self.host, "control", "approve", code + "@" + ticket, "both")
+                    assert pairing.wait(timeout=5) == 0, pairing.stderr.read()
+                finally:
+                    if pairing.poll() is None:
+                        pairing.kill()
         for env, peer in [(self.client, self.hostkey), (self.host, self.clientkey)]:
             assert output(env, "access", "list", peer).strip() == f"peer\t{peer}\tguest"
         output(self.client, "access", "grant", self.hostkey, "mirai", "rwx", "3600")
-        if rendezvous:
+        if rendezvous and not invite:
             # Neither saved address can reach the listener without the coordinator.
             mac, casa = stale_address(), stale_address()
             for env, alias, addr, key in [(self.client, "casa", casa, self.hostkey),
@@ -122,6 +128,37 @@ class Pair:
         self.connect = lambda: connect(self.client, "casa", casa, self.hostkey)
         connect(self.host, "mac", mac, self.clientkey)
         connect(self.host, "mac", mac, self.clientkey, "mirai")
+
+    def invite_pair(self, mac, internet):
+        owner, joining = self.client, self.host
+        mode = "internet" if internet else "lan"
+        _, locator, seconds = output(owner, "invite", mode).strip().split("\t")
+        assert 290 <= int(seconds) <= 300 and len(locator) == 9
+        rejected(owner, "invite", mode)
+        assert "pending\t" not in output(owner, "control", "pending")
+        args = [BINARY, "join"] if internet else [BINARY, "join", "mac", mac.split(":")[1]]
+        with subprocess.Popen(args, env=joining, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as pairing:
+            try:
+                pairing.stdin.write(locator.lower().replace("-", "") + "\n")
+                pairing.stdin.flush()
+                def pending():
+                    if pairing.poll() is not None:
+                        raise AssertionError(pairing.communicate())
+                    return next((r for r in output(owner, "control", "pending").splitlines()
+                                 if r.startswith("pending\t")), None)
+                row = wait_for(pending, 15)
+                _, code, key, label, _, ticket = row.split("\t")
+                assert code in pairing.stdout.readline() and key == self.hostkey and label.endswith(":casa")
+                assert "invite\t" not in output(owner, "control", "status")
+                assert not output(owner, "host", "list") and not output(joining, "host", "list")
+                rejected(owner, "control", "approve", code + "@" + ticket, "trusted")
+                output(owner, "control", "approve", code + "@" + ticket, "both")
+                assert pairing.wait(timeout=5) == 0, pairing.stderr.read()
+            finally:
+                if pairing.poll() is None:
+                    pairing.kill()
+        assert "invite\t" not in output(owner, "control", "status")
 
     def allow(self, *providers):
         output(self.host, "--host", "mac", "agents", "allow", *providers)
@@ -380,6 +417,73 @@ class Tests(unittest.TestCase):
         rejected(p.host, "--host", "mac", "agents", "allow")
         output(p.host, "access", "set", p.clientkey, "guest")
         self.assertNotIn("agents\t", output(p.host, "access", "list", p.clientkey))
+
+    def test_invite_lan(self):
+        with ExitStack() as stack:
+            p = self.pair = Pair(stack, invite=True)
+            rejected(p.client, "invite", "internet")
+            p.approve("once", "codex")
+            self.prompt(self.session(), "go")
+            self.assertTrue((p.project / "codex.copy").exists())
+
+    def test_invite_cancel_deny_and_reuse(self):
+        with ExitStack() as stack:
+            p = Pair(stack, invite=True)
+            owner, joining = p.client, p.host
+            addr = output(owner, "control", "invite", "join-info")
+            args = ["join", "unused", addr.split(":")[1]]
+            before = [output(env, "host", "list") for env in (owner, joining)]
+
+            def refused(code):
+                r = cli(*args, env=joining, data=(code+"\n").encode(), check=False)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertEqual(output(owner, "control", "pending"), "none\n")
+
+            first = output(owner, "invite").split("\t")[1]
+            output(owner, "invite", "cancel")
+            refused(first)
+            for action in ("deny", "cancel"):
+                locator = output(owner, "invite").split("\t")[1]
+                self.assertNotEqual(locator, first)
+                refused("not a valid code")
+                refused(locator[:-1] + ("A" if locator[-1] != "A" else "B"))
+                self.assertIn(locator, output(owner, "control", "status"))
+                with subprocess.Popen([BINARY, *args], env=joining, stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+                    try:
+                        proc.stdin.write(locator+"\n")
+                        proc.stdin.flush()
+                        row = wait_for(lambda: next((r for r in output(owner, "control", "pending").splitlines()
+                                                     if r.startswith("pending\t")), None))
+                        _, code, _, _, _, ticket = row.split("\t")
+                        if action == "deny":
+                            output(owner, "control", "deny", code+"@"+ticket)
+                        else:
+                            output(owner, "invite", "cancel")
+                        self.assertNotEqual(proc.wait(5), 0)
+                        rejected(owner, "control", "approve", code+"@"+ticket, "both")
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                refused(locator)
+            self.assertEqual(before, [output(env, "host", "list") for env in (owner, joining)])
+
+    def test_invite_requires_coordinator_admission(self):
+        with ExitStack() as stack:
+            p = Pair(stack, rendezvous=True, invite=True)
+            output(p.host, "trust", "revoke", p.base / "peers", p.hostkey)
+            code = output(p.client, "invite", "internet").split("\t")[1]
+            result = cli("join", "other", env=p.host, data=(code + "\n").encode(), check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(output(p.client, "control", "pending"), "none\n")
+            self.assertIn(code, output(p.client, "control", "status"))
+
+    def test_invite_internet(self):
+        with ExitStack() as stack:
+            p = self.pair = Pair(stack, rendezvous=True, invite=True)
+            p.approve("12h", "claude")
+            self.prompt(self.session("claude"), "go")
+            self.assertTrue((p.project / "claude.copy").exists())
 
     def test_coordinator_both_directions(self):
         with ExitStack() as stack:

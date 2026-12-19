@@ -103,7 +103,9 @@ POLL_CLOSED :: 8 | 16 | 32
 Packet_Kind :: enum u8 {
     Hello = 1, Welcome, Data, Path_Challenge, Path_Response, Confirm, Keepalive, Close, Query, Query_Result,
     Pair, Pair_Reply, Desktop_Frame, Stream_Alive, Desktop_IDR,
+    Find_Code, Found_Code, Code_Pair,
     Hub_Start = 128, Hub_Ack, Hub_Proof, Hub_Invite, Hub_Accept, Hub_Route,
+    Hub_Publish, Hub_Match,
 }
 
 Record :: struct {
@@ -192,8 +194,8 @@ parse_header :: proc(data: []byte, hub := false) -> (Record, bool) {
     }
     kind := Packet_Kind(data[4])
     id, nonce := get_u64(data[8:]), get_u64(data[16:])
-    valid := kind >= .Hello && kind <= .Desktop_IDR
-    if hub { valid = kind >= .Hub_Start && kind <= .Hub_Route }
+    valid := kind >= .Hello && kind <= .Code_Pair
+    if hub { valid = kind >= .Hub_Start && kind <= .Hub_Match }
     if !valid || id == 0 {
         return {}, false
     }
