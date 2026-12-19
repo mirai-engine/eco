@@ -50,6 +50,8 @@ def main(home):
     install(APP)
     assert cli.resolve() == target / "Contents/MacOS/eco"
     assert (target / "Contents/Resources/LICENSE").is_file()
+    assert (target / "Contents/Resources/eco-agents/__main__.py").is_file()
+    assert "usage:" in run(cli, "--host", "test", "agents", "--help")
     assert run(cli, "autostart", "status") == "disabled\n"
     run(cli, "autostart", "enable")
     previous_login = login.read_bytes()
@@ -88,6 +90,8 @@ def main(home):
 
     assert login.read_bytes() == previous_login
     assert (state / "sentinel").read_text() == "keep"
+    assert (target / "Contents/Resources/eco-agents/__main__.py").is_file()
+    assert "usage:" in run(cli, "--host", "test", "agents", "--help")
     assert run(cli, "autostart", "status") == "enabled\n"
     run(cli, "help")
     for directory in ("Frameworks", "MacOS"):

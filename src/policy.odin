@@ -31,7 +31,7 @@ set_preset :: proc(share: ^Share, rights, seconds: string) -> bool {
     }
     return false
 }
-Peer :: struct {key: [32]byte, trusted, view_only: bool}
+Peer :: struct {key: [32]byte, trusted, view_only: bool, agents: Agent_Grant}
 Rule :: struct {key: [32]byte, name: string, mask: u8, expiry: u64}
 Sharing :: struct {
     enabled: bool,
@@ -159,7 +159,15 @@ parse_policy :: proc(text: string) -> (p: Sharing, ok: bool) {
             view := f[2] == "view" || f[2] == "desktop"
             if len(f) != 3 || !valid || (f[2] != "trusted" && f[2] != "guest" && !view) ||
                peer_index(&p, key) >= 0 || len(p.peers) >= 4096 { return {}, false }
-            append(&p.peers, Peer{key, f[2] == "trusted", view})
+            append(&p.peers, Peer{key = key, trusted = f[2] == "trusted", view_only = view})
+        case "agents":
+            if len(f) != 5 { return {}, false }
+            key, valid := parse_peer(f[1])
+            _, identity := parse_peer(f[3])
+            i := peer_index(&p, key)
+            if !valid || !identity || i < 0 || p.peers[i].trusted || p.peers[i].view_only ||
+               p.peers[i].agents != {} || !valid_name(f[2]) || !valid_providers(f[4]) { return {}, false }
+            p.peers[i].agents = {f[2], f[3], f[4]}
         case "grant":
             if len(f) != 5 { return {}, false }
             key, valid := parse_peer(f[1])
@@ -221,6 +229,9 @@ policy_text :: proc(p: ^Sharing, filter := "", section := "") -> string {
             if filter == "" || filter == key {
                 role := "trusted" if peer.trusted else ("view" if peer.view_only else "guest")
                 fmt.sbprintf(&b, "peer\t%s\t%s\n", key, role)
+                if g := peer.agents; g != {} {
+                    fmt.sbprintf(&b, "agents\t%s\t%s\t%s\t%s\n", key, g.host, g.identity, g.providers)
+                }
             }
         }
         for rule in p.rules {
@@ -242,7 +253,7 @@ save_policy :: proc(path: string, p: ^Sharing) -> bool {
 set_peer :: proc(p: ^Sharing, key: [32]byte, trusted: bool) {
     i := peer_index(p, key)
     if i < 0 { append(&p.peers, Peer{key = key, trusted = trusted}) }
-    else { p.peers[i].trusted, p.peers[i].view_only = trusted, false }
+    else { p.peers[i] = Peer{key = key, trusted = trusted} }
     // Changing presets cannot resurrect old grants.
     for j := len(p.rules)-1; j >= 0; j -= 1 {
         if p.rules[j].key == key { ordered_remove(&p.rules, j) }

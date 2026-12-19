@@ -46,6 +46,11 @@ PCP or NAT-PMP. If no direct path works, the connection fails.
 
 ## Use ECO from an agent
 
+To keep Codex, Claude Code or Antigravity signed in on a second computer and work in
+a local folder from T3 Code, see [remote agents over ACP](src/agents.md) or the
+[quick start in Spanish](src/agentes.md). This preview requires the matching build on
+both computers and Python 3.9 or newer.
+
 For a paired host, `eco --host mac shell` opens an interactive remote shell. Run
 `eco --host mac route` to see the authenticated UDP endpoint and ping time.
 

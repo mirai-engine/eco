@@ -40,6 +40,11 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   relay UDP KEY CLIENTS              coordinate paired devices for direct UDP
   relay set UDP RELAY_PUB [--map] | relay status | relay clear
   --map                              request temporary UDP mapping via PCP or NAT-PMP
+  agents [--json]                    discover allowed agents on --host NAME
+  agents allow [codex] [claude] [agy] | agents revoke
+                                     manage LOCAL agent access for the paired --host NAME
+  acp codex|claude|agy               serve ACP for --host NAME, operating on --share LOCAL_FOLDER
+  usage [--serve PORT]               T3 subscription limits from --host NAME
   tools                              expose the named target over MCP stdio
   ping                               request via the local daemon
   route                              show the active UDP endpoint and ping time
@@ -430,6 +435,9 @@ command_cli :: proc(args: []string) -> int {
     case "request":
         if len(args) != 2 || !valid_request(args[1]) { return error_exit("expected a folder, --pc or --view") }
         op, payload = .Request_Share, transmute([]byte)args[1]
+    case "agent-channel":
+        if len(args) != 1 || env("ECO_SHARE") != "" { return error_exit(USAGE) }
+        op = .Agent
     case "shares":
         if len(args) != 1 { return error_exit(USAGE) }
         op = .Shares
@@ -579,7 +587,7 @@ command_cli :: proc(args: []string) -> int {
     if command_data != nil {
         if error := send_command(fd, op, payload); error != "" { return error_exit(error) }
     } else if !send_local(fd, op, payload) { return error_exit("cannot send local request") }
-    if (op == .Run || op == .Tty) && payload[4] & RUN_STDIN != 0 {
+    if op == .Agent || (op == .Run || op == .Tty) && payload[4] & RUN_STDIN != 0 {
         return run_interactive(fd, op == .Tty, term_rows, term_cols)
     }
 
@@ -708,6 +716,7 @@ main :: proc() {
         if !load_relay_settings() { os.exit(error_exit("invalid relay configuration")) }
     }
     switch args[0] {
+    case "agents", "acp", "usage": os.exit(agent_cli(alias, share, args))
     case "relay": os.exit(relay_cli(args[1:]))
     case "autostart": os.exit(autostart_cli(args[1:]))
     case "control": os.exit(control_cli(args[1:]))

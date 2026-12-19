@@ -205,6 +205,10 @@ use_cli :: proc(args: []string) -> int {
 configure_target :: proc(alias, share: string, show: bool) -> bool {
     t, ok := resolve_target(alias, share, alias != "")
     if !ok { return false }
+    if expected := env("ECO_AGENT_EXPECT"); expected != "" &&
+       (t.identity == "" || t.pin == "" || expected != fmt.tprintf("%s:%s", t.identity, t.pin)) {
+        return false
+    }
     if show {
         fmt.printfln("host\t%s\nshare\t%s\naddr\t%s\nsocket\t%s\nidentity\t%s\npeer\t%s",
                      t.name, t.share, t.address, t.socket, t.identity, t.pin)

@@ -85,6 +85,8 @@ try {
     if ($Test) {
         Invoke-Checked $Compiler (@('test') + $Options + @('-out:bin/eco-windows-tests.exe'))
     } else {
+        $null = New-Item -ItemType Directory -Force -Path 'bin/eco-agents'
+        Copy-Item 'src/agents/*.py' 'bin/eco-agents/'
         Invoke-Checked $Compiler (@('build') + $Options + @('-o:speed', '-out:bin/eco.exe'))
     }
 } finally {

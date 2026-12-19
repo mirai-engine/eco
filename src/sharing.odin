@@ -23,7 +23,7 @@ client_grant :: proc() -> ([]byte, bool) {
 
 Binding :: struct {
     policy, clients: string,
-    key, fingerprint: [32]byte,
+    key, fingerprint, agents: [32]byte,
     name: [NAME_MAX]byte,
     length: int,
     checked: time.Tick,
@@ -42,6 +42,12 @@ binding_valid :: proc(b: ^Binding, force := false) -> bool {
     _ , _ = runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
     p, ok := load_policy(b.policy)
     if !ok || !trust_permits(b.clients, b.key[:]) { return false }
+    if b.agents != {} {
+        i := peer_index(&p, b.key)
+        if i < 0 || p.peers[i].agents == {} || agent_fingerprint(p.peers[i].agents) != b.agents {
+            return false
+        }
+    }
     g := share_grant(&p, b.key, binding_name(b), unix_now())
     if b.once != 0 {
         i := peer_index(&p, b.key)
@@ -244,7 +250,9 @@ share_decision :: proc(s: ^Server, ticket: string, decision: Share_Decision) -> 
     } else {
         switch name {
         case REQUEST_PC: set_peer(&p,key,true)
-        case REQUEST_VIEW: p.peers[i].view_only = true
+        case REQUEST_VIEW:
+            p.peers[i].agents = {}
+            p.peers[i].view_only = true
         case:
             if decision == .Preset && share.ttl != 0 { grant.expiry = unix_now()+share.ttl }
             rule := Rule{key,name,grant.mask,grant.expiry}

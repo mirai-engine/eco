@@ -126,4 +126,6 @@ if [ "${1:-}" = test ]; then
     fi
     exec "${ODIN:-odin}" test src "$lock_flags" ${link_flags:+"$link_flags"} "$@"
 fi
+mkdir -p bin/eco-agents
+cp src/agents/*.py bin/eco-agents/
 exec "${ODIN:-odin}" build src "$lock_flags" ${link_flags:+"$link_flags"} -o:speed -out:bin/eco "$@"

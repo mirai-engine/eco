@@ -72,6 +72,8 @@ elif [ "$mode" = tray ]; then
         "$target/cross_crt.obj" "$target/eco_platform.lib" -L"$SDL3_ROOT/lib" -lSDL3_ttf -lSDL3 \
         -luser32 -lshell32 $libraries
 else
+    mkdir -p bin/eco-agents
+    cp src/agents/*.py bin/eco-agents/
     "$compiler" -municode -Wl,--subsystem,console -o bin/eco.exe "$target/eco.obj" \
         "$target/cross_crt.obj" "$target/eco_platform.lib" $libraries
 fi

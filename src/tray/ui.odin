@@ -334,6 +334,30 @@ device_page :: proc(a: ^App, y0: int, peer: ^eco.Trust_Entry, trusted: bool) -> 
         button(a,{w-220,y,184,38},"Revoke view",{kind=.RevokeView,key=key},danger)
         y += 52
     }
+    if i := eco.peer_index(&a.policy,peer.key); i>=0 && !trusted && !a.policy.peers[i].view_only {
+        grant := a.policy.peers[i].agents
+        alias := ""
+        for h in a.hosts {
+            if a.peer_by_address[h.address] == key { alias = h.name; break }
+        }
+        if grant != {} || alias != "" {
+            text(a,{36,y,w-72,26},"Agents on this computer",accent)
+            y += 32
+            if grant != {} {
+                text(a,{36,y,w-260,38},fmt.tprintf("Shared with %s   ·   %s",grant.host,grant.providers))
+                button(a,{w-220,y,184,38},"Revoke agents",{kind=.RevokeAgents,key=key},danger)
+            } else if a.confirm_agents {
+                text(a,{36,y,w-72,26},"This guest can send prompts, spend quota and see subscription limits.",warn,0)
+                y += 34
+                button(a,{36,y,120,38},"Cancel",{kind=.Select,key=key})
+                button(a,{w-220,y,184,38},"Allow all three",{kind=.AllowAgents,key=key,value=alias},ink,true)
+            } else {
+                text(a,{36,y,w-260,38},"Codex, Claude Code and Antigravity")
+                button(a,{w-220,y,184,38},"Share agents…",{kind=.ConfirmAgents,key=key})
+            }
+            y += 64
+        }
+    }
     if trusted {
         text(a,{36,y,w-72,32},"Trusted devices have access up to the server’s access mode.",muted)
         y += 54
@@ -476,6 +500,21 @@ remote_page :: proc(a: ^App, y0: int) -> int {
             }
             y += 54
             if key := a.peer_by_address[h.address]; key != "" {
+                row(a,y,"Agents for T3 Code","Check sign-in and models on the other computer","List agents",
+                    {kind=.DiscoverAgents,key=h.name})
+                y += 76
+                if a.quotas.process == nil {
+                    row(a,y,"Subscription limits for T3","Start a local HTTP source on 127.0.0.1:" + QUOTA_PORT,
+                        "Start source",{kind=.Quotas,key=h.name})
+                } else {
+                    text(a,{36,y,w-310,38},fmt.tprintf("Limits from %s",a.quotas.host),accent)
+                    text(a,{36,y+34,w-72,26},QUOTA_URL,muted,0)
+                    if strings.contains(string(a.quotas.bytes[:a.quotas.used]),QUOTA_URL) {
+                        button(a,{w-288,y,122,38},"Copy URL",{kind=.CopyQuotaURL,key=a.quotas.host})
+                    }
+                    button(a,{w-154,y,118,38},"Stop source",{kind=.Quotas,key=a.quotas.host},danger)
+                }
+                y += 76
                 row(a,y,"Access to this computer","Manage permissions and sessions","",{kind=.Select,key=key})
                 y += 76
             }

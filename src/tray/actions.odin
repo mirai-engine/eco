@@ -11,6 +11,7 @@ Action :: enum {
     Answer, Browse, Add, Remove, Select, Role, Forget, Right, TTL, Grant, Revoke,
     Inspect, Kill, Pair, Default, Control, View, Agent, Shell, Shares, Cancel, Attach,
     Provider, Preset, Request, Scope, New, Settings, Host, Access, PC,
+    DiscoverAgents, ConfirmAgents, AllowAgents, RevokeAgents, Quotas, CopyQuotaURL,
 }
 Intent :: struct {
     kind: Action,
@@ -90,6 +91,8 @@ grant_args :: proc(key, name: string, mask: u8, ttl: int) -> []string {
 dispatch :: proc(a: ^App, i: Intent) {
     a.dirty = true
     ok := true
+    confirmed := a.confirm_agents && a.peer == i.key
+    a.confirm_agents = false
     switch i.kind {
     case .Page:
         a.page, a.scroll, a.refresh = Page(i.index), 0, 0
@@ -200,6 +203,19 @@ dispatch :: proc(a: ^App, i: Intent) {
     case .Control: query(a,.Control,i.key); return
     case .View: query(a,.View,i.key); return
     case .Agent: query(a, .Agent, i.key); return
+    case .DiscoverAgents: query(a, .DiscoverAgents, i.key); return
+    case .Quotas: toggle_quotas(a, i.key); return
+    case .CopyQuotaURL:
+        if a.quotas.process != nil && a.quotas.host == i.key && s.SetClipboardText(z(QUOTA_URL)) {
+            notice(a, "URL copied. In T3, add an HTTP source under Usage providers.")
+        }
+        return
+    case .ConfirmAgents: a.confirm_agents = a.peer == i.key; return
+    case .AllowAgents:
+        ok = confirmed && eco.agent_admin(i.value, {"allow"}, i.key) == 0
+    case .RevokeAgents:
+        pub, valid := eco.parse_peer(i.key)
+        ok = valid && a.peer == i.key && eco.save_agent_grant(pub, {})
     case .Provider:
         previous := a.cfg.agent
         a.cfg.agent = Agent(i.index)

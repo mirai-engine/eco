@@ -32,11 +32,11 @@ App :: struct {
     jobs: []Job,
     load_error: string,
     refresh, focus_check: u64,
-    task: Task,
+    task, quotas: Task,
     message, result, address, alias, share, folder, peer, grant, inspected: string,
     request_host, request_name: string,
     host, draft_address, draft_path: string,
-    adding, custom, settings: bool,
+    adding, custom, settings, confirm_agents: bool,
     notice_until: u64,
     rights: u8,
     ttl: int,
@@ -199,6 +199,7 @@ run :: proc(a: ^App) {
     when ODIN_OS == .Linux { a.icon.item = eco_sni_open() }
     defer destroy_icon(&a.icon)
     defer stop(&a.task.process)
+    defer stop(&a.quotas.process)
     defer stop_server(a)
     if a.cfg.server { start_server(a) }
     for !a.quit && eco.eco_stopping() == 0 {

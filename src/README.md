@@ -644,6 +644,11 @@ them.
 
 ## Adapters for agents and tools
 
+The [remote agents adapter](agents.md) runs the provider CLI on a paired guest device,
+routes project tools back to a named share here and serves a local ACP command for T3 Code.
+It includes an optional loopback source for subscription limits. See the
+[Spanish quick start](agentes.md) for setup with Eco Control.
+
 Run `eco --host studio tools` to expose the selected computer to a local MCP client over
 stdio. A named folder exposes only file operations. See [Eco tools](tools.md) for setup,
 desktop permissions, screenshot coordinates and the JSON-RPC contract.

@@ -1,0 +1,106 @@
+"""Fixed agent worker on the computer that owns the CLI logins."""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from agy import Agy
+from claude import Claude
+from codex import Codex
+from common import Error, MAX_PROMPT, PROTOCOL, PROVIDERS, provider_env, read, send, target
+from limits import windows
+from workspace import Workspace
+
+DRIVERS = {"codex": Codex, "claude": Claude, "agy": Agy}
+PROBE_ERRORS = (Error, EOFError, KeyError, TypeError, ValueError, AttributeError, OSError, subprocess.TimeoutExpired)
+
+
+def binary(provider):
+    if provider not in PROVIDERS:
+        raise Error("Unsupported provider")
+    # No executable or path is ever accepted from the remote request.
+    override = os.environ.get("ECO_AGENT_" + provider.upper())
+    exe = provider + (".exe" if os.name == "nt" else "")
+    candidates = [Path(override)] if override else (Path(p) / exe for p in os.get_exec_path(provider_env()))
+    for path in candidates:
+        if (path.is_absolute() and path.is_file() and os.access(path, os.X_OK)
+                and (os.name != "nt" or path.suffix.lower() == ".exe")):
+            return str(path)
+    return None
+
+
+def model_list(items):
+    result = {"default": "CLI default"}
+    for key, value in items:
+        if (isinstance(key, str) and key.strip() and len(key) <= 160 and key.isprintable() and
+                not key.startswith("-") and isinstance(value, str) and value.strip() and value.isprintable()):
+            result[key] = value.strip()[:160]
+    return [{"modelId": k, "name": v} for k, v in result.items()]
+
+
+def inspect_agent(provider, usage):
+    exe = binary(provider)
+    status = {"id": provider, "installed": bool(exe), "authenticated": None,
+              "models": [], "windows": []}
+    if not exe:
+        return status
+    try:
+        with tempfile.TemporaryDirectory(prefix="eco-probe-") as cwd, DRIVERS[provider](exe, cwd) as proc:
+            proc.initialize()
+            if usage:
+                status["windows"] = windows(provider, proc.usage())
+            else:
+                status["authenticated"], models = proc.discover()
+                status["models"] = model_list(models)
+    except PROBE_ERRORS:
+        status["unavailable"] = True
+    return status
+
+
+def run_session(req, host, identity, peer, allowed):
+    provider = req.get("provider")
+    if provider not in allowed:
+        raise Error("This agent is not enabled for your device")
+    exe = binary(provider)
+    if not exe:
+        raise Error("Agent executable not found on that computer")
+    workspace = Workspace(host, identity, peer, req.get("share"))
+    with tempfile.TemporaryDirectory(prefix="eco-agent-") as cwd, DRIVERS[provider](exe, cwd) as proc:
+        proc.initialize()
+        models = model_list(proc.models())
+        send({"type": "ready", "models": models})
+        while True:
+            msg = read(sys.stdin.buffer)
+            prompt, model = msg.get("text"), msg.get("model")
+            if (msg.get("type") != "prompt" or not isinstance(prompt, str) or
+                    not prompt.strip() or len(prompt.encode()) > MAX_PROMPT or
+                    model not in [m["modelId"] for m in models]):
+                raise Error("Invalid prompt or unavailable model")
+            proc.prompt(prompt, None if model == "default" else model, workspace)
+            send({"type": "done"})
+
+
+def serve(host, identity, peer, providers):
+    req = read(sys.stdin.buffer)
+    if (req.get("version") != PROTOCOL or req.get("peer") != identity or
+            req.get("identity") != peer or target(host) != (identity, peer)):
+        raise Error("Pair both ways and verify the matching server keys")
+    allowed = providers.split(",")
+    op = req.get("op")
+    if op in ("agents", "usage"):
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            records = list(pool.map(lambda p: inspect_agent(p, op == "usage"), allowed))
+        send({"type": op, "agents": records})
+    elif op == "acp":
+        try:
+            run_session(req, host, identity, peer, allowed)
+        except (Error, EOFError):
+            raise
+        except PROBE_ERRORS:
+            raise Error("Agent protocol failed. Check the CLI version and login on the agent computer.") from None
+    else:
+        raise Error("Unknown agent operation")

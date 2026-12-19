@@ -128,3 +128,30 @@ control_frames_and_pending_code :: proc(t: ^testing.T) {
     p.started = time.tick_add(time.tick_now(), -PAIR_WAIT)
     testing.expect(t, !matches_pending(&p, "01234567"))
 }
+
+@(test)
+policy_agents_require_guest_and_reset_with_role :: proc(t: ^testing.T) {
+    guest, self: [32]byte = 7, 8
+    key := hex_key(guest)
+    head := fmt.tprintf("%speer\t%s\tguest\n", POLICY_HEADER, key)
+    line := fmt.tprintf("agents\t%s\tmac\t%s\tcodex,claude,agy\n", key, hex_key(self))
+    text := fmt.tprintf("%s%s", head, line)
+    p, ok := parse_policy(text)
+    testing.expect(t, ok)
+    if !ok { return }
+    testing.expect_value(t, policy_text(&p), text)
+    testing.expect_value(t, share_grant(&p, guest, "", 10), Grant{})
+    testing.expect_value(t, p.peers[0].agents.providers, string(AGENT_PROVIDERS))
+    set_peer(&p, guest, true)
+    set_peer(&p, guest, false)
+    testing.expect_value(t, policy_text(&p), head)
+    for bad in ([]string{"", "codex,", "claude,claude", "agy,cmd", "codex,agy,claude,codex", " agy"}) {
+        testing.expectf(t, !valid_providers(bad), "accepted provider list %q", bad)
+    }
+    for bad in ([]string{fmt.tprintf("%s%s", POLICY_HEADER, line), fmt.tprintf("%s%s", text, line),
+                         fmt.tprintf("%speer\t%s\ttrusted\n%s", POLICY_HEADER, key, line),
+                         fmt.tprintf("%speer\t%s\tview\n%s", POLICY_HEADER, key, line)}) {
+        _, accepted := parse_policy(bad)
+        testing.expect(t, !accepted)
+    }
+}

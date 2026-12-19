@@ -6,3 +6,4 @@
 
 /.eco-deps/
 /src/__pycache__/
+/src/agents/__pycache__/

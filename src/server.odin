@@ -17,7 +17,7 @@ Op :: enum u8 {
     Desktop_Capture = 24, Desktop_Stream, Desktop_Input, Command_Spec, Arguments, Snapshot,
     Desktop_Query = 30, Desktop_Control,
     Stdout = 32, Stderr, Entry, Info, Digest, Done, Failure, Ready, Output_End,
-    Shares = 41, Request_Share, Route, Job_Send, Job_Wait,
+    Shares = 41, Request_Share, Route, Job_Send, Job_Wait, Agent,
 }
 
 Access :: enum { Read, Write, Run, Tunnel }
@@ -338,6 +338,7 @@ allow_command :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call) -> b
 
 open_operation :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body: []byte) {
     stream.bulk = call.op == .Read || call.op == .Write
+    if call.op == .Agent { open_agent(server, stream, call, body); return }
     if call.op == .Shares { list_shares(server, stream, call, body); return }
     if call.op == .Request_Share { request_share(server, stream, call, string(body)); return }
     if call.op == .Ping {

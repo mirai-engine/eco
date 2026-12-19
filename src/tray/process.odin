@@ -9,7 +9,7 @@ import s "vendor:sdl3"
 import eco ".."
 
 Child :: enum {Server, Helper, Query, Detached}
-Remote :: enum {None, Pair, Shares, Agent, Request, PC, Control, View}
+Remote :: enum {None, Pair, Shares, Agent, Request, PC, Control, View, DiscoverAgents}
 Task :: struct {
     process: ^s.Process,
     kind: Remote,
@@ -98,8 +98,44 @@ start_server :: proc(a: ^App) {
     notice(a, "Desktop helper unavailable" if a.cfg.mode == "run" && a.helper == nil else "")
 }
 
+QUOTA_PORT :: "9843"
+QUOTA_URL :: "http://127.0.0.1:" + QUOTA_PORT + "/usage"
+
+// Launch the interpreter directly so the tray owns the listener on Windows too.
+toggle_quotas :: proc(a: ^App, host: string) {
+    task := &a.quotas
+    if task.process != nil {
+        stop(&task.process)
+        replace(&task.host, "")
+        notice(a, "Local quota source stopped")
+        return
+    }
+    prefix, ok := eco.agent_command(eco.sibling("eco"))
+    if !ok { notice(a, "Check Python 3.9+ and the eco-agents directory"); return }
+    args := make([dynamic]string, context.temp_allocator)
+    append(&args, ..prefix)
+    append(&args, "client", host, "", "usage", "--serve", QUOTA_PORT)
+    task.used = 0
+    task.process = spawn(a, .Query, args[:])
+    if task.process == nil { notice(a, "Cannot start the quota source"); return }
+    replace(&task.host, host)
+    notice(a, "Starting local quota source…")
+}
+
 watch_children :: proc(a: ^App) {
     code: c.int
+    if task := &a.quotas; task.process != nil {
+        n := task.used
+        drain(task)
+        if s.WaitProcess(task.process, false, &code) {
+            s.DestroyProcess(task.process)
+            task.process = nil
+            replace(&task.host, "")
+            notice(a, "Quota source exited. Check Python, pairing and port " + QUOTA_PORT + ".")
+        } else if n != task.used && strings.contains(string(task.bytes[:task.used]), QUOTA_URL) {
+            notice(a, "Local quota source started. Copy the URL for T3 Code.")
+        }
+    }
     if a.server != nil && s.WaitProcess(a.server, false, &code) {
         s.DestroyProcess(a.server)
         a.server = nil
@@ -179,6 +215,7 @@ query :: proc(a: ^App, kind: Remote, host: string) {
     case .PC, .Control: args = {exe,"--host",host,"request",eco.REQUEST_PC}
     case .View: args = {exe,"--host",host,"request",eco.REQUEST_VIEW}
     case .Agent: args = {exe, "--host", host, "start", "--tty", "--", agent_command(a.cfg.agent)}
+    case .DiscoverAgents: args = {exe, "--host", host, "agents"}
     case .Request:
         if !eco.valid_name(a.request_name) { notice(a, "Enter the name of the shared folder."); return }
         args = {exe, "--host", host, "request", a.request_name}
