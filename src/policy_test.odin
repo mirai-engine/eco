@@ -130,7 +130,7 @@ control_frames_and_pending_code :: proc(t: ^testing.T) {
 }
 
 @(test)
-policy_agents_require_guest_and_reset_with_role :: proc(t: ^testing.T) {
+policy_agents_are_a_separate_permission :: proc(t: ^testing.T) {
     guest, self: [32]byte = 7, 8
     key := hex_key(guest)
     head := fmt.tprintf("%speer\t%s\tguest\n", POLICY_HEADER, key)
@@ -142,15 +142,24 @@ policy_agents_require_guest_and_reset_with_role :: proc(t: ^testing.T) {
     testing.expect_value(t, policy_text(&p), text)
     testing.expect_value(t, share_grant(&p, guest, "", 10), Grant{})
     testing.expect_value(t, p.peers[0].agents.providers, string(AGENT_PROVIDERS))
-    set_peer(&p, guest, true)
+    // Full access and screen viewing neither include nor remove the agents.
+    set_role(&p, guest, true)
+    both := fmt.tprintf("%speer\t%s\ttrusted\n%s", POLICY_HEADER, key, line)
+    testing.expect_value(t, policy_text(&p), both)
+    set_role(&p, guest, false)
+    testing.expect_value(t, policy_text(&p), text)
+    for role in ([]string{"trusted", "view"}) {
+        combined := fmt.tprintf("%speer\t%s\t%s\n%s", POLICY_HEADER, key, role, line)
+        q, accepted := parse_policy(combined)
+        testing.expect(t, accepted && policy_text(&q) == combined)
+    }
+    // Pairing a device again starts from nothing.
     set_peer(&p, guest, false)
     testing.expect_value(t, policy_text(&p), head)
     for bad in ([]string{"", "codex,", "claude,claude", "agy,cmd", "codex,agy,claude,codex", " agy"}) {
         testing.expectf(t, !valid_providers(bad), "accepted provider list %q", bad)
     }
-    for bad in ([]string{fmt.tprintf("%s%s", POLICY_HEADER, line), fmt.tprintf("%s%s", text, line),
-                         fmt.tprintf("%speer\t%s\ttrusted\n%s", POLICY_HEADER, key, line),
-                         fmt.tprintf("%speer\t%s\tview\n%s", POLICY_HEADER, key, line)}) {
+    for bad in ([]string{fmt.tprintf("%s%s", POLICY_HEADER, line), fmt.tprintf("%s%s", text, line)}) {
         _, accepted := parse_policy(bad)
         testing.expect(t, !accepted)
     }

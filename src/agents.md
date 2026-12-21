@@ -46,15 +46,16 @@ eco share add mirai /absolute/path/to/project
 eco access list
 ```
 
-Use the tray's **Devices → casa → What casa can do here → mirai** or grant the guest
+Use the tray's **Devices → casa → What you allow casa → mirai** or grant the guest
 the minimum rights needed. Set `CASA_PUB` to the `peer` field above. For example, to allow
 read, write and scoped command execution for one hour, use
 `eco access grant "$CASA_PUB" mirai rwx 3600`. Use the listener's Run mode for commands.
 For file-only work use `r` or `rw` and the corresponding listener mode. A timed or persistent
 grant is required. **Allow once** does not survive client reconnections.
 
-On the **agent computer**, leave the listener in Read mode and give the other computer the
-Guest role without watching the screen. Agents and full access do not combine for one device. It needs no share there. Verify the return path.
+On the **agent computer**, the listener can stay in Read mode. Agents are a permission of their
+own. The other computer needs no share there, and it can also have full access or watch the
+screen. Verify the return path.
 
 ```sh
 eco --host mac --pc whoami
@@ -75,14 +76,14 @@ On the **agent computer**, open Eco Control when its icon turns amber. Check the
 requesting device and folder. Select Codex, Claude Code or Antigravity in any combination.
 **Share limits** controls access to subscription statistics. Sending prompts can spend
 quota even when this switch is off. Choose a duration and approve or deny the request.
-An approval covers the selected agents for that guest and folder. It adds no file,
+An approval covers the selected agents for that device and folder. It adds no file,
 desktop or shell permissions on either computer.
 
 | Duration | Effect |
 | --- | --- |
 | Once | Held in memory for this authenticated connection, which can carry multiple prompts. A new connection requires approval. |
 | 12 hours, 1 day, 1 week | 12, 24 or 168 hours from approval on the agent computer. Reconnecting preserves the original deadline. |
-| Always | Saved until revoked or the guest role changes. |
+| Always | Saved until you revoke it or remove the device. |
 
 Timed grants stop active agent channels at expiry. Already completed actions and quota
 consumed remain in effect. Each side manages its own deadline. If the folder expires first,
@@ -105,7 +106,7 @@ grant, run `eco control end-agents "$MAC_PUB"` with the requesting device's publ
 
 ### Preauthorize an unattended agent computer
 
-On the agent computer, **Devices → mac → What mac can do here → Let it use them…** lets
+On the agent computer, **Devices → mac → What you allow mac → Let it use them…** lets
 you select a duration for all three CLIs and usage reporting. Set **Its folder** to
 `mirai` to limit the approval to that name. The default in this dialog is 12 hours.
 For specific providers use `eco --host mac --share mirai agents allow --for 1d --no-usage codex claude`.
@@ -156,7 +157,7 @@ without shell quoting. Create one entry for each provider you want.
 Choose the model in T3. Start with **Supervised**. Eco requests permission for each edit
 and command. T3 can answer automatically in other permission modes. Use the exact project
 root shared as `mirai`. T3 can probe available models in a temporary directory, but Eco
-checks the folder, local guest grant and device identity before sending a prompt and
+checks the folder, local permission and device identity before sending a prompt and
 before approving each tool. A worktree in another directory needs its own named share
 and matching command.
 
@@ -233,8 +234,8 @@ On the agent computer use **End agent access** for a one-time connection or **Re
 agents** for a saved permission. The CLI command `eco --host mac agents revoke` clears
 the saved authorization and asks the local control endpoint to end one-time approvals.
 For a custom endpoint, set `ECO_CONTROL_SOCKET` in the terminal too. Revoking a saved
-grant closes active channels on the next policy check. Changing the guest's role or forgetting
-the device clears the grant too. Revoke the independent project grant on the project
+grant closes active channels on the next policy check. Changing full access keeps it. Forgetting the
+device clears it. Other work open on the same connection continues. Revoke the independent project grant on the project
 computer with `eco access revoke "$CASA_PUB" mirai`. Stopping a session cannot undo completed
 writes or quota consumption. Before returning to Eco 0.11, remove all `agents` grants with
 this build. Earlier versions reject policy files with the new record type.

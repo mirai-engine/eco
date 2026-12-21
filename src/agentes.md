@@ -75,7 +75,7 @@ hacia su propia IP pública.
 ## 3. Pedí los agentes desde tu Mac
 
 1. **En la Mac**, elegí **Folders → Add folder** y agregá la raíz del proyecto con el
-   nombre `mirai`. En **Devices → casa → What casa can do here → mirai**, otorgale a
+   nombre `mirai`. En **Devices → casa → What you allow casa → mirai**, otorgale a
    esa PC el permiso de carpeta. Elegí **Read only** para probar. Para editar y correr
    tests elegí **Custom** y activá lectura, escritura y ejecución. Si el límite de tu Mac
    lo impide, Eco te lo avisa ahí mismo y podés subirlo con **Raise limit**. Dejá túneles y GPU
@@ -100,7 +100,7 @@ no reinicia el plazo. Al vencer se corta la sesión de agentes aunque esté abie
 Si vence primero, los agentes pierden el acceso al proyecto aunque sigan visibles.
 
 **Si va a quedar sola la otra PC**, podés habilitar el acceso de antemano en
-**Devices → mac → What mac can do here → Let it use them…**. En **Its folder** poné
+**Devices → mac → What you allow mac → Let it use them…**. En **Its folder** poné
 `mirai`, elegí el plazo y presioná **Allow all three**. El plazo empieza en ese momento.
 Para elegir agentes por terminal, por ejemplo por 12 horas sin compartir las cuotas, usá
 `eco --host mac --share mirai agents allow --for 12h --no-usage codex claude`. La
@@ -158,8 +158,9 @@ Para asociar los límites a un hilo específico o exigir un token local, consult
 ## Qué conviene tener presente
 
 - Los permisos son por equipo. Una PC puede controlarte y otra no. En **This PC** ves qué puede
-  hacer cada una. Una PC con acceso completo (**Full access**) no puede además prestarte sus
-  agentes: apagá el acceso completo y dale solo la carpeta.
+  hacer cada una. El acceso completo, ver la pantalla, las carpetas y los agentes son permisos
+  separados que podés combinar. Si `casa` ya tiene acceso completo a tu Mac no hace falta darle
+  la carpeta aparte, pero sí tenerla en **Folders**. Sus agentes igual trabajan solo en ella.
 - El permiso de carpeta es común a los agentes de la otra PC. Si le habilitás ejecución,
   quien use esa PC puede abrir la carpeta y ejecutar comandos en ella incluso por fuera de T3.
   Dalo solo a gente de confianza. Si puede escribir, podría cambiar un script que después ejecutes
@@ -171,8 +172,8 @@ Para asociar los límites a un hilo específico o exigir un token local, consult
 - Antigravity es experimental. Se probó con una sesión real de la CLI 1.6.1 y el modelo
   Gemini Neon (Low) en macOS. Eco admite únicamente respuestas estructuradas del perfil
   temporal. Si el proveedor responde con texto libre, Eco detiene la operación.
-- Para cortar el acceso a las cuentas, en la otra PC abrí **Devices → mac → What mac
-  can do here** y elegí **End agent access** para una conexión o **Revoke agents**
+- Para cortar el acceso a las cuentas, en la otra PC abrí **Devices → mac → What you
+  allow mac** y elegí **End agent access** para una conexión o **Revoke agents**
   para un permiso guardado. También podés ejecutar `eco --host mac agents revoke`.
   Para cortar el acceso al proyecto, revocá la carpeta en la Mac. Hacé ambas cosas si
   dejás de usar la conexión.

@@ -130,6 +130,8 @@ def folder(host, granted, chosen):
         return name(granted)
     peer = target(host)[1]
     rows = [line.split("\t") for line in eco_info("access", "list", peer)]
+    if ["peer", peer, "trusted"] in rows:
+        rows = [["grant", peer, line.split("\t")[1]] for line in eco_info("share", "list")]
     names = [row[2] for row in rows if row[0] == "grant"]
     if len(names) != 1:
         raise Error("Choose the project with --share FOLDER" if names else

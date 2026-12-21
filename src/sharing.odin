@@ -23,7 +23,7 @@ client_grant :: proc() -> ([]byte, bool) {
 
 Binding :: struct {
     policy, clients: string,
-    key, fingerprint, agents: [32]byte,
+    key, fingerprint: [32]byte,
     name: [NAME_MAX]byte,
     length: int,
     checked: time.Tick,
@@ -43,14 +43,6 @@ binding_valid :: proc(b: ^Binding, force := false) -> bool {
     _ , _ = runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
     p, ok := load_policy(b.policy)
     if !ok || !trust_permits(b.clients, b.key[:]) { return false }
-    if b.agents != {} {
-        i := peer_index(&p, b.key)
-        if !p.enabled || i < 0 || p.peers[i].trusted || p.peers[i].view_only ||
-           (b.agent_once.host[0] == 0 && !agent_active(p.peers[i].agents, unix_now())) ||
-           agent_fingerprint(p.peers[i].agents) != b.agents {
-            return false
-        }
-    }
     g := share_grant(&p, b.key, binding_name(b), unix_now())
     if b.once != 0 {
         i := peer_index(&p, b.key)
@@ -115,11 +107,25 @@ authorize :: proc(s: ^Server, peer: ^ecdh.Public_Key, token: []byte, b: ^Binding
 }
 
 list_shares :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body: []byte) {
-    if len(body) != 0 { fail_call(stream, call, "invalid shares request"); return }
+    everything := string(body) == PERMISSIONS
+    if len(body) != 0 && !everything { fail_call(stream, call, "invalid shares request"); return }
     p, ok := server_policy(server)
     if !ok { fail_call(stream, call, "policy unavailable"); return }
     if !server.policy.required {
         now := unix_now()
+        if everything {
+            // What the owner allows this device, for its own screens. Every use is still checked.
+            link := stream.link
+            g := share_grant(&p, link.client_key, "", now)
+            if link.binding.length == 0 && link.binding.once != 0 { g.mask = link.binding.once }
+            name := REQUEST_PC if g.mask & (CAP_ALL|CAP_VIEW) == CAP_ALL|CAP_VIEW else (REQUEST_VIEW if g.mask & CAP_VIEW != 0 else "")
+            if name != "" { reply(stream, .Entry, transmute([]byte)fmt.tprintf("%s\t%s\t0", name, rights_text(g.mask))) }
+            if agents, _, allowed := active_agents(server, link, &p); allowed {
+                ttl := agents.expiry-now if agents.expiry != 0 else 0
+                reply(stream, .Entry, transmute([]byte)fmt.tprintf("%s\t%s\t%d\t%s", PERMISSION_AGENTS, agents.providers, ttl, agents.share))
+            }
+            reply(stream, .Entry, transmute([]byte)fmt.tprintf("%s\t%v\t0", PERMISSION_LIMIT, server.access))
+        }
         for s in p.shares {
             g := share_grant(&p, stream.link.client_key, s.name, now)
             if g.mask == 0 { continue }
@@ -164,6 +170,10 @@ pending_access :: proc(s: ^Server, peer: [32]byte = {}) -> (^Stream, ^Server_Cal
 RAISING :: "Allowed. That computer is applying the change.\n"
 REQUEST_PC :: "--pc"
 REQUEST_VIEW :: "--view"
+// Rows of "eco permissions" besides folders. Folder names cannot start with "--".
+PERMISSIONS :: "permissions"
+PERMISSION_AGENTS :: "--agents"
+PERMISSION_LIMIT :: "--limit"
 
 valid_request :: proc(name: string) -> bool {
     return valid_name(name) || name == REQUEST_PC || name == REQUEST_VIEW
@@ -181,7 +191,7 @@ request_share :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, name: str
     link := stream.link
     key := link.client_key
     folder := valid_name(name)
-    if link.binding.agents != {} || !valid_request(name) ||
+    if !valid_request(name) ||
        binding_name(&link.binding) != (name if folder else "") {
         fail_call(stream, call, "request access on the matching connection")
         return
@@ -252,7 +262,7 @@ share_decision :: proc(s: ^Server, ticket: string, decision: Share_Decision) -> 
     }
     i := peer_index(&p,key)
     link := stream.link
-    if !p.enabled || i < 0 || p.peers[i].trusted || share == nil || link.binding.agents != {} ||
+    if !p.enabled || i < 0 || p.peers[i].trusted || share == nil ||
        !binding_valid(&link.binding,true) || time.tick_since(call.deadline) >= 0 ||
        !valid_name(name) && decision == .Preset { return "error\taccess changed\n" }
     limited := !valid_name(name) && s.access != .Run
@@ -271,10 +281,8 @@ share_decision :: proc(s: ^Server, ticket: string, decision: Share_Decision) -> 
         link.binding.once = grant.mask
     } else {
         switch name {
-        case REQUEST_PC: set_peer(&p,key,true)
-        case REQUEST_VIEW:
-            p.peers[i].agents = {}
-            p.peers[i].view_only = true
+        case REQUEST_PC: set_role(&p,key,true)
+        case REQUEST_VIEW: p.peers[i].view_only = true
         case:
             if decision == .Preset && share.ttl != 0 { grant.expiry = unix_now()+share.ttl }
             rule := Rule{key,name,grant.mask,grant.expiry}

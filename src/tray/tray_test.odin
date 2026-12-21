@@ -210,3 +210,24 @@ t3_computers :: proc(t: ^testing.T) {
     entries := load_t3(dir)
     testing.expect(t, len(entries) == 2 && entries[0] == {"casa", "mirai", true} && entries[1] == {"office", "work", false})
 }
+
+@(test)
+remote_permissions :: proc(t: ^testing.T) {
+    a := App{allowed_host = "linux"}
+    line :: proc(a: ^App, text: string) -> string {
+        a.allowed = text
+        return allowed_line(a, "linux", remote_allowed(a, "linux"))
+    }
+    testing.expect_value(t, line(&a, ""), "Checking what linux allows you…")
+    a.allowed_known = true
+    testing.expect_value(t, line(&a, ""), "linux did not answer. It may be off, or run an older Eco.")
+    testing.expect_value(t, line(&a, "--limit\tRun\t0\n"), "linux has not given you access. You can ask, and its owner decides.")
+    testing.expect_value(t, line(&a, "--view\tv\t0\n--limit\tRun\t0\ndocs\trw\t60\n"), "linux lets you watch its screen and use its folder docs.")
+    full := "--pc\trwxtvg\t0\n--agents\tcodex,agy\t60\tmirai\n--future\tx\t0\n--limit\tRead\t0\n"
+    testing.expect_value(t, line(&a, full), "linux gives you full access. It is limited to “Read files” for now.")
+    r := parse_allowed(full)
+    testing.expect(t, r.full && r.view && r.agents == "codex,agy" && r.agents_folder == "mirai" && r.agents_left == 60)
+    testing.expect(t, len(r.folders) == 0 && !parse_allowed("--agents\tcurl\t60\tmirai\n").known)
+    // Another device never shows these permissions.
+    testing.expect(t, !remote_allowed(&a, "office").known)
+}

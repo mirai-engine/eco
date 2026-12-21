@@ -9,7 +9,8 @@ import "core:strings"
 import "core:time"
 
 // The agent transport has no client-supplied argv, environment or working directory.
-// Only a paired guest explicitly enabled on this computer can open it. The return
+// Only a paired device explicitly enabled on this computer can open it, whatever
+// other access it has. The return
 // alias and both identities come from a local grant, never from the ACP client.
 AGENT_PROVIDERS :: "codex,claude,agy"
 Agent_Grant :: struct {
@@ -59,8 +60,8 @@ agent_fingerprint :: proc(g: Agent_Grant) -> [32]byte {
                                 g.host, g.identity, g.providers, g.share, g.expiry, usage_flag(g)))
 }
 
-// Keep the opt-in with the guest. Resetting its role or forgetting the device
-// clears the opt-in along with other grants. No agent permission implies a folder right.
+// A permission of its own. Changing full access or screen viewing keeps it, forgetting
+// the device clears it. It implies no right to files, screen or commands on this computer.
 save_agent_grant :: proc(key: [32]byte, grant: Agent_Grant) -> bool {
     path := policy_path()
     lock := config_lock(path)
@@ -68,7 +69,7 @@ save_agent_grant :: proc(key: [32]byte, grant: Agent_Grant) -> bool {
     defer close_fd(&lock)
     p, ok := load_policy(path)
     i := peer_index(&p, key)
-    if !ok || !p.enabled || i < 0 || p.peers[i].trusted || p.peers[i].view_only { return false }
+    if !ok || !p.enabled || i < 0 { return false }
     p.peers[i].agents = grant
     return save_policy(path, &p)
 }
@@ -116,7 +117,7 @@ agent_admin :: proc(host: string, args: []string, expected_peer := "", share := 
         return error_exit("ECO_HOME must be private and owned by you")
     }
     if !save_agent_grant(key, g) {
-        return error_exit("cannot save grant; use a paired guest without desktop access")
+        return error_exit("cannot save grant; pair this device first")
     }
     fmt.printfln("Allowed %s to use %s for %s (%s)", host, g.providers,
                  g.share if g.share != "" else "any granted folder", usage_flag(g))
@@ -177,30 +178,45 @@ agent_cli :: proc(host, share: string, args: []string) -> int {
     return agent_exec(argv[:])
 }
 
-open_agent :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, body: []byte) {
-    _ , _ = runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-    link := stream.link
-    if len(body) != 0 || !agent_connection(s, stream) {
-        fail_call(stream, call, "agents require an unscoped guest connection")
-        return
-    }
-    p, valid := server_policy(s)
-    i := peer_index(&p, link.client_key)
+// The approval for this connection, or else the saved one.
+active_agents :: proc(s: ^Server, link: ^Link, p: ^Sharing) -> (g: Agent_Grant, once, ok: bool) {
+    i := peer_index(p, link.client_key)
+    if !p.enabled || i < 0 { return }
     own: [32]byte
     ecdh.private_key_public_bytes(&s.own, own[:])
-    if !valid || !p.enabled || i < 0 || p.peers[i].trusted || p.peers[i].view_only {
-        fail_call(stream, call, "agent access not granted on this computer")
-        return
-    }
-    g := p.peers[i].agents
-    digest := agent_fingerprint(g)
+    g = p.peers[i].agents
     if a := &link.binding.agent_once; a.host[0] != 0 {
+        once = true
         g = Agent_Grant{host = strings.trim_right(string(a.host[:]), "\x00"), identity = hex_key(own),
                         providers = strings.trim_right(string(a.providers[:]), "\x00"),
                         share = strings.trim_right(string(a.share[:]), "\x00"), no_usage = a.no_usage}
     }
-    if !agent_active(g, unix_now()) || g.identity != hex_key(own) ||
-       link.binding.agents != {} && link.binding.agents != digest {
+    return g, once, agent_active(g, unix_now()) && g.identity == hex_key(own)
+}
+
+// Ends only the agent when its permission ends. The device can keep other work open
+// on the same connection.
+agent_call_valid :: proc(s: ^Server, link: ^Link, call: ^Server_Call) -> bool {
+    if call.poll_at != {} && time.tick_since(call.poll_at) < 200*time.Millisecond { return true }
+    _ , _ = runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+    call.poll_at = time.tick_now()
+    p, loaded := server_policy(s)
+    if !loaded { return false }
+    g, _, ok := active_agents(s, link, &p)
+    return ok && agent_fingerprint(g) == call.agent
+}
+
+open_agent :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, body: []byte) {
+    _ , _ = runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+    link := stream.link
+    if len(body) != 0 || !agent_connection(s, stream) {
+        fail_call(stream, call, "agents require the device connection, without a folder")
+        return
+    }
+    p, valid := server_policy(s)
+    g: Agent_Grant
+    if valid { g, _, valid = active_agents(s, link, &p) }
+    if !valid {
         fail_call(stream, call, "agent access not granted on this computer")
         return
     }
@@ -223,7 +239,6 @@ open_agent :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, body: []byte
     if call.pid < 0 { fail_call(stream, call, "cannot launch agent runtime"); return }
     // Reuse the ordinary stdin, cancellation, exit, timeout and process-tree handling.
     call.op = .Run
-    link.binding.agents = digest
-    link.grant_expiry = g.expiry
+    call.agent = agent_fingerprint(g)
     call.deadline = time.tick_add(time.tick_now(), 24*time.Hour)
 }

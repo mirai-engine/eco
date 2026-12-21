@@ -20,9 +20,8 @@ agent_request_cli :: proc(host, share: string) -> int {
     }
     p, loaded := load_policy(policy_path())
     i := peer_index(&p, key)
-    if !loaded || !p.enabled || i < 0 || p.peers[i].trusted || p.peers[i].view_only ||
-       share_grant(&p, key, share, unix_now()).mask == 0 {
-        return error_exit("grant this guest access to that local folder first")
+    if !loaded || !p.enabled || i < 0 || share_grant(&p, key, share, unix_now()).mask == 0 {
+        return error_exit("give this device access to that local folder first")
     }
     expected := fmt.tprintf("%s:%s", t.identity, t.pin)
     if (env("ECO_AGENT_EXPECT") != "" && env("ECO_AGENT_EXPECT") != expected) ||
@@ -34,8 +33,7 @@ agent_request_cli :: proc(host, share: string) -> int {
 
 agent_connection :: proc(s: ^Server, stream: ^Stream) -> bool {
     l := stream.link
-    return !s.policy.required && l.binding.length == 0 && l.rights == 0 &&
-           l.binding.once == 0 && l.scope < 0
+    return !s.policy.required && l.binding.length == 0
 }
 
 // Select an existing return route by the verified peer and the listener's
@@ -65,7 +63,7 @@ request_agents :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, name: st
     link := stream.link
     key := link.client_key
     if !agent_connection(s, stream) || !valid_name(name) {
-        fail_call(stream, call, "request agents for a named folder as a guest")
+        fail_call(stream, call, "request agents on the device connection and name a folder")
         return
     }
     if !s.controlled {
@@ -78,8 +76,8 @@ request_agents :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, name: st
     }
     p, ok := server_policy(s)
     i := peer_index(&p, key)
-    if !ok || !p.enabled || i < 0 || p.peers[i].trusted || p.peers[i].view_only {
-        fail_call(stream, call, "only paired guests can request agents")
+    if !ok || !p.enabled || i < 0 {
+        fail_call(stream, call, "only paired devices can request agents")
         return
     }
     if agent_active(p.peers[i].agents, unix_now()) || link.binding.agent_once.host[0] != 0 {
@@ -121,10 +119,10 @@ agent_decision :: proc(s: ^Server, args: []string) -> string {
     p, ok := server_policy(s)
     i := peer_index(&p, key)
     host, identity := agent_return_host(s, key)
-    if !ok || !p.enabled || i < 0 || p.peers[i].trusted || p.peers[i].view_only ||
+    if !ok || !p.enabled || i < 0 ||
        !agent_connection(s, stream) || !binding_valid(&link.binding, true) ||
        host == "" || host != string(q.return_host[:q.return_len]) ||
-       time.tick_since(call.deadline) >= 0 || link.binding.agents != {} ||
+       time.tick_since(call.deadline) >= 0 || link.binding.agent_once.host[0] != 0 ||
        agent_fingerprint(p.peers[i].agents) != q.previous || agent_active(p.peers[i].agents, unix_now()) {
         fail_call(stream, call, "access changed, request agents again")
         return "error\taccess changed\n"
@@ -140,13 +138,10 @@ agent_decision :: proc(s: ^Server, args: []string) -> string {
         copy(a.providers[:], g.providers)
         copy(a.share[:], g.share)
         a.no_usage = g.no_usage
-        link.binding.agents = q.previous
     } else {
         if ttl != 0 { g.expiry = unix_now()+ttl }
         p.peers[i].agents = g
         if !save_policy(s.policy_file, &p) { return "error\tcannot save agent access\n" }
-        link.binding.agents = agent_fingerprint(g)
-        link.grant_expiry = g.expiry
     }
     receipt := fmt.tprintf("Approved %s for %s (%s, %s)\n", g.providers, g.share, args[2], args[4])
     reply(stream, .Stdout, transmute([]byte)receipt)

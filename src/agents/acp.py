@@ -69,10 +69,11 @@ class Session:
             raise Error("Agent computer changed, reconnect")
         peer = self.keys[1]
         policy = [line.split("\t") for line in eco_info("access", "list", peer)]
-        if (["peer", peer, "guest"] not in policy or
+        # Full access already covers every shared folder. The tools still get only this one.
+        if (["peer", peer, "trusted"] not in policy and
                 not any(row[:3] == ["grant", peer, self.owner.share]
                         and (int(row[4]) == 0 or int(row[4]) > time.time()) for row in policy)):
-            raise Error("Grant this guest access to " + self.owner.share + " in Eco first")
+            raise Error("Give that computer access to " + self.owner.share + " in Eco first")
         for line in eco_info("share", "list"):
             row = line.split("\t")
             if (row[:2] == ["share", self.owner.share] and self.cwd.is_absolute()

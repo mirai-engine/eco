@@ -134,7 +134,7 @@ dispatch :: proc(a: ^App, i: Intent) {
         replace(&a.peer, "")
         replace(&a.grant, "")
         replace(&a.host, i.key)
-        a.scroll = 0
+        a.scroll, a.ask_next = 0, 0
         return
     case .Settings:
         a.settings, a.scroll = !a.settings, 0

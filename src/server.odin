@@ -78,6 +78,7 @@ Server_Call :: struct {
     relay_in: [FRAME_MAX]byte,
     relay_used: int,
     terminal: [4]byte,
+    agent: [32]byte, // The permission an agent worker started with.
 }
 
 CALL_QUEUE :: 8
@@ -643,6 +644,11 @@ process_stream :: proc(server: ^Server, slot: ^^Stream) -> bool {
             if call.pid > 0 { eco_child_kill(call.pid) }
             call.pid = -1
             fail_call(stream, call, "execution timed out")
+        }
+        if call.agent != {} && !call.done && !agent_call_valid(server, stream.link, call) {
+            if call.pid > 0 { eco_child_kill(call.pid) }
+            call.pid = -1
+            fail_call(stream, call, "agent access ended")
         }
         for i in 0..<window_for(stream) {
             if call.done { break }

@@ -379,7 +379,7 @@ class Tests(unittest.TestCase):
         p.allow()
         self.prompt(channel, "go", reconnect=True)
         output(p.client, "access", "revoke", p.hostkey, "mirai")
-        with self.assertRaisesRegex(Error, "Grant this guest"):
+        with self.assertRaisesRegex(Error, "Give that computer access"):
             self.prompt(channel, "second")
 
     def test_model_and_provider_limits(self):
@@ -430,9 +430,9 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(Error, "changed"):
             self.prompt(channel, "go")
         output(p.host, "access", "set", p.clientkey, "trusted")
-        rejected(p.host, "--host", "mac", "agents", "allow")
+        output(p.host, "--host", "mac", "agents", "allow", "agy")
         output(p.host, "access", "set", p.clientkey, "guest")
-        self.assertNotIn("agents\t", output(p.host, "access", "list", p.clientkey))
+        self.assertIn("\tagy\n", output(p.host, "access", "list", p.clientkey))
 
     def test_invite_lan(self):
         with ExitStack() as stack:
@@ -542,7 +542,6 @@ class Tests(unittest.TestCase):
                          ["claude", "agy"])
         self.assertIn(b"not shared", rejected(p.client, *p.flags, "usage"))
         self.prompt(self.session("claude"), "go")
-        rejected(p.client, *p.flags, "request", "--pc")
         p.reconnect()
         rejected(p.client, *p.flags, "agents")
         p.approve("once", "codex")
@@ -695,14 +694,48 @@ class Tests(unittest.TestCase):
         self.assertIn(b"different provider", rejected(env, *p.flags, "t3", "add"))
         self.assertEqual(json.loads(settings.read_text()), mine)
 
-    def test_watching_replaces_agents(self):
+    def test_agents_with_full_access(self):
+        """Each computer controls the other and still lends its agents, as separate permissions."""
+        p = self.pair
+        allowed = lambda env, *flags: [r.split("\t") for r in output(env, *flags, "--pc", "permissions").splitlines()]
+        self.assertEqual(allowed(p.client, *p.flags), [["--limit", "Read", "0"]])
+        for env, key in ((p.client, p.hostkey), (p.host, p.clientkey)):
+            output(env, "access", "set", key, "trusted")
+        p.reconnect()
+        self.assertEqual(allowed(p.client, *p.flags)[0][0], "--pc")
+        rejected(p.client, *p.flags, "agents")  # Full access alone does not lend them.
+        p.approve("1d", "codex")
+        rows = allowed(p.client, *p.flags)
+        self.assertEqual([r[0] for r in rows], ["--pc", "--agents", "--limit"])
+        self.assertEqual((rows[1][1], rows[1][3]), ("codex", "mirai"))
+        self.assertTrue(86000 < int(rows[1][2]) <= 86400)
+        self.prompt(self.session(), "go")
+        self.assertEqual((p.project / "codex.copy").read_text(), "hola ☀\n")
+        # Ending the agents stops them, not other work on the same connection.
+        channel = self.session()
+        watch = subprocess.Popen([BINARY, *p.flags, "--pc", "watch", "."], env=p.client,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(watch.communicate, timeout=5)
+        self.addCleanup(watch.kill)
+        time.sleep(.3)
+        p.revoke()
+        time.sleep(1)
+        with self.assertRaisesRegex(Error, "channel|closed|did not open"):
+            self.prompt(channel, "second")
+        self.assertIsNone(watch.poll())
+        self.assertEqual([r[0] for r in allowed(p.client, *p.flags)], ["--pc", "--limit"])
+
+    def test_agents_with_watching(self):
         p = self.pair
         p.allow("codex")
         output(p.host, "access", "view", p.clientkey, "allow")
-        self.assertEqual(output(p.host, "access", "list", p.clientkey).strip(), f"peer\t{p.clientkey}\tview")
-        rejected(p.client, *p.flags, "agents")
+        p.reconnect()
+        self.assertIn("codex", output(p.client, *p.flags, "agents", "--json"))
+        rows = output(p.client, *p.flags, "--pc", "permissions").splitlines()
+        self.assertEqual([r.split("\t")[0] for r in rows], ["--view", "--agents", "--limit"])
+        rejected(p.client, *p.flags, "--pc", "list", ".")
         output(p.host, "access", "view", p.clientkey, "revoke")
-        self.assertEqual(output(p.host, "access", "list", p.clientkey).strip(), f"peer\t{p.clientkey}\tguest")
+        self.assertIn("agents\t", output(p.host, "access", "list", p.clientkey))
 
     def test_request_above_the_limit(self):
         """A computer limited to reading still shows the owner a request for full access."""

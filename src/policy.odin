@@ -170,8 +170,7 @@ parse_policy :: proc(text: string) -> (p: Sharing, ok: bool) {
             key, valid := parse_peer(f[1])
             _, identity := parse_peer(f[3])
             i := peer_index(&p, key)
-            if !valid || !identity || i < 0 || p.peers[i].trusted || p.peers[i].view_only ||
-               p.peers[i].agents != {} || !valid_name(f[2]) || !valid_providers(f[4]) { return {}, false }
+            if !valid || !identity || i < 0 || p.peers[i].agents != {} || !valid_name(f[2]) || !valid_providers(f[4]) { return {}, false }
             g := Agent_Grant{host = f[2], identity = f[3], providers = f[4]}
             if len(f) == 8 {
                 expiry, parsed := decimal_seconds(f[6])
@@ -276,6 +275,14 @@ set_peer :: proc(p: ^Sharing, key: [32]byte, trusted: bool) {
     }
 }
 
+// Agents are a separate permission. They stay as they are when full access changes.
+set_role :: proc(p: ^Sharing, key: [32]byte, trusted: bool) {
+    i := peer_index(p, key)
+    agents := p.peers[i].agents if i >= 0 else Agent_Grant{}
+    set_peer(p, key, trusted)
+    p.peers[peer_index(p, key)].agents = agents
+}
+
 policy_cli :: proc(args: []string) -> int {
     if len(args) < 2 { return error_exit(USAGE) }
     path := policy_path()
@@ -332,11 +339,9 @@ policy_cli :: proc(args: []string) -> int {
                 return error_exit("expected a guest and allow or revoke")
             }
             p.peers[i].view_only = args[3] == "allow"
-            // Agents need a connection without any access to this computer.
-            if p.peers[i].view_only { p.peers[i].agents = {} }
         case "set":
             if len(args) != 4 || (args[3] != "trusted" && args[3] != "guest") { return error_exit(USAGE) }
-            set_peer(&p, key, args[3] == "trusted")
+            set_role(&p, key, args[3] == "trusted")
         case "grant", "revoke":
             name := args[3]
             if share_path(&p, name) == "" { return error_exit("unknown share") }

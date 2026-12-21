@@ -26,6 +26,7 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   access revoke CLIENT_PUB SHARE | access list [CLIENT_PUB]
   control status | sessions | pending | reload | approve CODE trusted|guest | deny CODE
   shares                             list authorized share names, rights and seconds left
+  permissions                        list everything that computer allows this one
   request NAME|--pc|--view           request a folder, full access or screen viewing
   access view CLIENT_PUB allow|revoke
   control allow-share TICKET [once|always] | reject-share TICKET | end-once CLIENT_PUB
@@ -460,9 +461,10 @@ command_cli :: proc(args: []string, agent_share := "") -> int {
     case "agents":
         if !valid_name(agent_share) || env("ECO_SHARE") != "" { return error_exit(USAGE) }
         op, payload = .Request_Agents, transmute([]byte)agent_share
-    case "shares":
+    case "shares", PERMISSIONS:
         if len(args) != 1 { return error_exit(USAGE) }
         op = .Shares
+        if command == PERMISSIONS { payload = transmute([]byte)string(PERMISSIONS) }
     case "ping", "route":
         if len(args) != 1 { return error_exit(USAGE) }
         op = .Ping if command == "ping" else .Route

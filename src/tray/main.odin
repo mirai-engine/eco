@@ -35,6 +35,11 @@ App :: struct {
     load_error: string,
     refresh, focus_check: u64,
     task, quotas: Task,
+    // What the owner of the open device allows this computer. Asked in the background.
+    asking: Task,
+    allowed_host, allowed: string,
+    allowed_known: bool,
+    ask_next: u64,
     message, result, address, alias, share, folder, peer, grant, inspected: string,
     request_host, request_name: string,
     invite_input: string,
@@ -216,6 +221,7 @@ run :: proc(a: ^App) {
     defer destroy_icon(&a.icon)
     defer stop(&a.task.process)
     defer stop(&a.quotas.process)
+    defer stop(&a.asking.process)
     defer stop_server(a)
     if a.cfg.server { start_server(a) }
     a.t3 = load_t3(a.home)
@@ -232,6 +238,7 @@ run :: proc(a: ^App) {
         poll_task(a)
         poll_control(a, now)
         apply_later(a, now)
+        poll_allowed(a, now)
         if now >= a.focus_check {
             if os.remove(a.focus_path) == nil { show(a, true) }
             a.focus_check = now+200

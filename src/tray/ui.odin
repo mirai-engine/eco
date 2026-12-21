@@ -262,10 +262,10 @@ device_name :: proc(a: ^App, peer: ^eco.Trust_Entry) -> string {
 }
 
 access_summary :: proc(a: ^App, peer: ^eco.Trust_Entry) -> string {
-    if is_trusted(a,peer) { return "Full access" }
     i := eco.peer_index(&a.policy,peer.key)
-    if i < 0 { return "No access" }
+    if i < 0 { return "Full access" if is_trusted(a,peer) else "No access" }
     parts := make([dynamic]string,context.temp_allocator)
+    if is_trusted(a,peer) { append(&parts,"Full access") }
     if a.policy.peers[i].view_only { append(&parts,"Watch screen") }
     folders, now := 0, eco.unix_now()
     for rule in a.policy.rules {
@@ -304,10 +304,10 @@ server_page :: proc(a: ^App, y0: int) -> int {
         text(a,{54,y,w-108,62},"Accepting connections. Started outside Eco Control.",muted)
     } else {
         option(a,y,"Allow connections to this computer",
-               "Each device can only do what you allow it below." if on else "Off. You can still use your other computers.",
+               "Each device has only the permissions you give it below." if on else "Off. You can still use your other computers.",
                {kind=.Server},on)
     }
-    y = section(a,y+84,"What each device can do here")
+    y = section(a,y+84,"What you allow each device")
     listed := false
     for &peer in a.peers {
         if !eco.trust_active(&peer,eco.unix_now()) { continue }
@@ -321,7 +321,7 @@ server_page :: proc(a: ^App, y0: int) -> int {
         listed = true
     }
     if !listed {
-        text(a,{36,y,w-72,30},"No device can connect yet. Pair one in Devices.",muted)
+        text(a,{36,y,w-72,30},"No devices yet. Pair one in Devices.",muted)
         y += 38
     }
     y = section(a,y+22,"Startup")
@@ -489,7 +489,7 @@ device_page :: proc(a: ^App, y0: int, peer: ^eco.Trust_Entry, trusted: bool) -> 
     a.host_label = name
     if share := eco.find_share(&a.policy,a.grant); !trusted && share != nil {
         heading(a,y,share.name,"Back to device",{kind=.Select,key=key})
-        text(a,{36,y+48,w-72,30},fmt.tprintf("What %s can do in this folder",name),accent)
+        text(a,{36,y+48,w-72,30},fmt.tprintf("What you allow %s in this folder",name),accent)
         return rights_editor(a,y+96,{kind=.Grant,key=key,value=share.name},
                              eco.rule_index(&a.policy,peer.key,share.name)>=0)
     }
@@ -497,9 +497,9 @@ device_page :: proc(a: ^App, y0: int, peer: ^eco.Trust_Entry, trusted: bool) -> 
     for h in a.hosts {
         if a.peer_by_address[h.address] == key { alias = h.name; break }
     }
-    heading(a,y,fmt.tprintf("What %s can do here",name),"Back" if alias != "" else "All devices",
+    heading(a,y,fmt.tprintf("What you allow %s",name),"Back" if alias != "" else "All devices",
             {kind=.Host,key=alias} if alias != "" else {kind=.Page,index=int(Page.Devices)})
-    text(a,{36,y+42,w-72,26},fmt.tprintf("Only this device   ·   Key %s",key[:12]),muted,0)
+    text(a,{36,y+42,w-72,26},fmt.tprintf("On this computer, only for this device   ·   Key %s",key[:12]),muted,0)
     y += 84
     if scope := a.status.once[key]; scope != "" {
         text(a,{36,y,w-260,38},fmt.tprintf("Allowed for this session    ·    %s",scope),accent)
@@ -509,7 +509,7 @@ device_page :: proc(a: ^App, y0: int, peer: ^eco.Trust_Entry, trusted: bool) -> 
     i := eco.peer_index(&a.policy,peer.key)
     guest := i >= 0 && !trusted
     view := guest && a.policy.peers[i].view_only
-    grant := a.policy.peers[i].agents if guest else eco.Agent_Grant{}
+    grant := a.policy.peers[i].agents if i >= 0 else eco.Agent_Grant{}
     fill(a,{36,y,w-72,62 if trusted else 125},panel,true,12)
     option(a,y,"Full access","Control the screen, open files and run commands as you.",
            {kind=.Full,key=key,index=int(trusted)},trusted)
@@ -523,10 +523,8 @@ device_page :: proc(a: ^App, y0: int, peer: ^eco.Trust_Entry, trusted: bool) -> 
         full := a.confirm == .Full
         note := fmt.tprintf("%s will be able to control this screen, use the clipboard, open your files and run commands as your user, until you turn this off.",name) if full else
                 fmt.tprintf("%s will be able to see and capture everything on this screen, until you turn this off.",name)
-        if full && (grant != {} || eco.peer_has_rules(&a.policy,peer.key)) {
-            note = fmt.tprintf("%s Its folder and agent permissions will be removed.",note)
-        } else if !full && grant != {} {
-            note = fmt.tprintf("%s It will stop using your agents.",note)
+        if full && eco.peer_has_rules(&a.policy,peer.key) {
+            note = fmt.tprintf("%s This replaces its folder permissions.",note)
         }
         if limited_rights(a,eco.SHARE_ALL if full else eco.CAP_VIEW) != 0 {
             note = fmt.tprintf("%s %s",note,raise_note(a,len(modes)-1,key))
@@ -548,7 +546,7 @@ device_page :: proc(a: ^App, y0: int, peer: ^eco.Trust_Entry, trusted: bool) -> 
     }
     y += 24
     if trusted {
-        y += paragraph(a,36,y,w-72,"Turn off full access to choose folders, watching or agents one by one.")+16
+        y += paragraph(a,36,y,w-72,"This includes every folder and the screen. Turn it off to choose them one by one.")+22
     } else {
         y = section(a,y,"Folders")
         if len(a.policy.shares)==0 {
@@ -565,14 +563,15 @@ device_page :: proc(a: ^App, y0: int, peer: ^eco.Trust_Entry, trusted: bool) -> 
             row(a,y,share.name,access,expiry,{kind=.Select,key=key,value=share.name})
             y += 76
         }
-        y = section(a,y+22,"Agents on this computer")
+        y += 22
+    }
+    if i >= 0 {
+        y = section(a,y,"Your agents")
         once := a.status.agent_once[key]
         if once != {} {
             agent_grant_row(a,y,once,true)
         } else if grant != {} {
             agent_grant_row(a,y,grant,false)
-        } else if view {
-            y += paragraph(a,36,y,w-72,fmt.tprintf("Turn off watching the screen to let %s use your agents.",name))-40
         } else if alias == "" {
             y += paragraph(a,36,y,w-72,fmt.tprintf("Pair both ways to let %s use your agents.",name))-40
         } else if a.confirm == .Agents {
@@ -618,14 +617,14 @@ devices_page :: proc(a: ^App, y0: int) -> int {
     }
     if a.adding || a.host != "" { return remote_page(a,y0) }
     heading(a,y,"Devices","Pair computer",{kind=.New},true)
-    if len(a.hosts)+len(a.peers) > 0 { text(a,{w-332,y+46,286,24},"Can do on this computer",muted,0,true) }
+    if len(a.hosts)+len(a.peers) > 0 { text(a,{w-332,y+46,286,24},"You allow it",muted,0,true) }
     y += 74
     for h in a.hosts {
         both := a.peer_by_address[h.address]!=""
         selected := a.current==h.name || strings.has_prefix(a.current,fmt.tprintf("%s/",h.name))
         address := h.address if h.share=="" else fmt.tprintf("%s   /   %s",h.address,h.share)
         if selected { address = fmt.tprintf("%s   ·   Default",address) }
-        label := "Can’t connect here"
+        label := "Can’t connect"
         if both {
             for &peer in a.peers {
                 if eco.hex_key(peer.key) == a.peer_by_address[h.address] { label = access_summary(a,&peer) }
@@ -738,53 +737,17 @@ remote_page :: proc(a: ^App, y0: int) -> int {
             if selected { text(a,{w-184,y,148,30},"Default",accent,0,true) }
             else { button(a,{w-184,y,148,32},"Set default",{kind=.Default,key=h.name},accent) }
             y += 58
-            y = section(a,y,fmt.tprintf("What I can do on %s",h.name))
-            button(a,{36,y,176,42},"Control its screen",{kind=.Control,key=h.name},ink,true)
-            button(a,{224,y,168,42},"Watch its screen",{kind=.View,key=h.name})
-            button(a,{404,y,144,42},"Open terminal",{kind=.Shell,key=h.name})
-            y += 50
-            text(a,{36,y,w-286,34},"Its owner may have to allow it first.",muted,0)
-            button(a,{w-226,y,190,34},"Close" if a.request_host==h.name else "Ask for permission…",
-                   {kind=.Shares,key=h.name},accent)
-            y += 46
-            if a.request_host==h.name {
-                button(a,{36,y,176,40},"Ask for full access",{kind=.PC,key=h.name})
-                text(a,{228,y,w-264,40},"Its screen, files and commands.",muted,0)
-                y += 54
-                if h.share=="" {
-                    field(a,{36,y,w-414,40},&a.request_name,"Name of one of its folders")
-                    button(a,{w-366,y,140,40},"Use folder",{kind=.Scope,key=h.name})
-                    button(a,{w-212,y,176,40},"Ask for folder",{kind=.Request,key=h.name},ink,true)
-                } else {
-                    text(a,{36,y,w-280,40},fmt.tprintf("Using only its folder %s",h.share))
-                    button(a,{w-212,y,176,40},"Stop using folder",{kind=.Scope,key=h.name,value="clear"})
-                }
-                y += 58
-            }
-            text(a,{36,y,150,42},"Run an agent there")
-            segment(a,{188,y,w-406,42},{"GPT","Gemini","Claude"},int(a.cfg.agent),.Provider)
-            button(a,{w-206,y,170,42},"Open agent",{kind=.Agent,key=h.name})
-            y += 48
-            text(a,{36,y,w-242,34},fmt.tprintf("Works on the files of %s, in a terminal.",h.name),muted,0)
-            button(a,{w-206,y,170,34},"Terminal settings",{kind=.Settings},muted)
-            if a.task.kind==.Agent && a.task.host==h.name && !busy {
-                id := strings.trim_space(string(a.task.bytes[:a.task.used]))
-                if hex_id(id,32) {
-                    y += 40
-                    button(a,{w-206,y,170,38},"Resume session",{kind=.Attach,key=h.name,value=id},accent)
-                }
-            }
-            y += 52
+            y = connect_section(a,y,h,busy)
             if key := a.peer_by_address[h.address]; key != "" {
                 y = remote_agents(a,y,h.name,key)
-                y = section(a,y+14,fmt.tprintf("What %s can do here",h.name))
+                y = section(a,y+14,fmt.tprintf("What you allow %s on this computer",h.name))
                 for &peer in a.peers {
                     if eco.hex_key(peer.key) != key { continue }
-                    row(a,y,access_summary(a,&peer),"Screen, folders and agents of this computer","Change",{kind=.Select,key=key})
+                    row(a,y,access_summary(a,&peer),"Screen, folders and your agents","Change",{kind=.Select,key=key})
                 }
                 y += 84
             } else {
-                y = section(a,y+6,fmt.tprintf("What %s can do here",h.name))
+                y = section(a,y+6,fmt.tprintf("What you allow %s on this computer",h.name))
                 text(a,{36,y,w-72,30},"Nothing. It can’t connect to this computer.",muted)
                 y += 42
             }
@@ -816,52 +779,143 @@ agent_task :: proc(kind: Remote) -> bool {
     return kind == .RequestAgents || kind == .DiscoverAgents || kind == .T3Add || kind == .T3Remove
 }
 
+remote_allowed :: proc(a: ^App, host: string) -> Allowed {
+    return parse_allowed(a.allowed) if a.allowed_host == host else Allowed{}
+}
+
+// Say what the owner of the other computer decided, in one line.
+allowed_line :: proc(a: ^App, host: string, r: Allowed) -> string {
+    if a.allowed_host != host || !a.allowed_known { return fmt.tprintf("Checking what %s allows you…",host) }
+    if !r.known { return fmt.tprintf("%s did not answer. It may be off, or run an older Eco.",host) }
+    line := ""
+    if r.full { line = fmt.tprintf("%s gives you full access.",host) }
+    else {
+        parts := make([dynamic]string,context.temp_allocator)
+        if r.view { append(&parts,"watch its screen") }
+        if len(r.folders) == 1 { append(&parts,fmt.tprintf("use its folder %s",r.folders[0].name)) }
+        else if len(r.folders) > 1 { append(&parts,fmt.tprintf("use %d of its folders",len(r.folders))) }
+        if len(parts) == 0 { return fmt.tprintf("%s has not given you access. You can ask, and its owner decides.",host) }
+        line = fmt.tprintf("%s lets you %s.",host,strings.join(parts[:]," and ",context.temp_allocator))
+    }
+    if r.limit != len(modes)-1 && (r.full || r.view) {
+        labels := mode_labels
+        line = fmt.tprintf("%s It is limited to “%s” for now.",line,labels[r.limit])
+    }
+    return line
+}
+
+connect_section :: proc(a: ^App, y0: int, h: eco.Host, busy: bool) -> int {
+    y,w := section(a,y0,fmt.tprintf("Connect to %s",h.name)),a.width
+    r := remote_allowed(a,h.name)
+    y += 12+paragraph(a,36,y,w-72,allowed_line(a,h.name,r))
+    // Before an answer the buttons keep their plain names. Using one asks when needed.
+    ask := r.known
+    button(a,{36,y,176,42},"Ask to control" if ask && !r.full else "Control screen",{kind=.Control,key=h.name},ink,!ask || r.full)
+    button(a,{224,y,168,42},"Ask to watch" if ask && !r.view else "Watch screen",{kind=.View,key=h.name},ink,ask && r.view && !r.full)
+    commands := !ask || r.full
+    for folder in r.folders { commands ||= folder.name == h.share && folder.rights & eco.CAP_RUN != 0 }
+    folders := Intent{kind=.Shares,key=h.name}
+    folders_label := "Close" if a.request_host==h.name else "Ask for a folder…"
+    if commands { button(a,{404,y,144,42},"Open terminal",{kind=.Shell,key=h.name}) }
+    else { button(a,{404,y,168,42},folders_label,folders) }
+    y += 50
+    if h.share != "" {
+        text(a,{36,y,w-270,34},fmt.tprintf("Terminal and files use only its folder %s.",h.share),muted,0)
+        button(a,{w-226,y,190,34},"Stop using folder",{kind=.Scope,key=h.name,value="clear"},accent)
+        y += 46
+    } else if commands && !r.full {
+        button(a,{w-226,y,190,34},folders_label,folders,accent)
+        y += 46
+    }
+    if a.request_host==h.name && !r.full && h.share=="" {
+        field(a,{36,y,w-414,40},&a.request_name,"Name of one of its folders")
+        button(a,{w-366,y,140,40},"Use folder",{kind=.Scope,key=h.name})
+        button(a,{w-212,y,176,40},"Ask for folder",{kind=.Request,key=h.name},ink,true)
+        y += 58
+    }
+    if commands {
+        text(a,{36,y,150,42},"Run an agent there")
+        segment(a,{188,y,w-406,42},{"GPT","Gemini","Claude"},int(a.cfg.agent),.Provider)
+        button(a,{w-206,y,170,42},"Open agent",{kind=.Agent,key=h.name})
+        y += 48
+        text(a,{36,y,w-242,34},fmt.tprintf("Works on the files of %s, in a terminal.",h.name),muted,0)
+        button(a,{w-206,y,170,34},"Terminal settings",{kind=.Settings},muted)
+        if a.task.kind==.Agent && a.task.host==h.name && !busy {
+            id := strings.trim_space(string(a.task.bytes[:a.task.used]))
+            if hex_id(id,32) {
+                y += 40
+                button(a,{w-206,y,170,38},"Resume session",{kind=.Attach,key=h.name,value=id},accent)
+            }
+        }
+        y += 52
+    }
+    return y
+}
+
+provider_names :: proc(value: string) -> string {
+    names := make([dynamic]string,context.temp_allocator)
+    for part in strings.split(value,",",context.temp_allocator) {
+        switch part {
+        case "codex": append(&names,"Codex")
+        case "claude": append(&names,"Claude Code")
+        case "agy": append(&names,"Antigravity")
+        }
+    }
+    return strings.join(names[:],", ",context.temp_allocator)
+}
+
 remote_agents :: proc(a: ^App, y0: int, host, key: string) -> int {
     y,w := y0,a.width
     fill(a,{36,y,w-72,1},line)
     y = section(a,y+18,fmt.tprintf("Use the agents of %s in T3 Code",host))
-    pub,ok := eco.parse_peer(key)
-    i := eco.peer_index(&a.policy,pub)
-    if !ok || i < 0 || a.policy.peers[i].trusted || a.policy.peers[i].view_only {
-        reason := "has full access to this computer" if ok && i >= 0 && a.policy.peers[i].trusted else "can watch this screen"
-        y += 10+paragraph(a,36,y,w-72,fmt.tprintf("%s %s. Its agents only work with a folder you choose, so turn that off first.",host,reason))
-        button(a,{36,y,250,40},"Change what it can do here",{kind=.Select,key=key})
-        y += 52
-    } else {
-        y += 12+paragraph(a,36,y,w-72,fmt.tprintf("They use the accounts of %s and work on a folder of this computer.",host))
-        added := T3_Entry{}
-        for entry in a.t3 { if entry.host == host { added = entry } }
-        button(a,{36,y,176,40},"Close" if a.choosing_agent_folder else "Ask to use agents",
-               {kind=.RequestAgents,key=host},ink,!a.choosing_agent_folder && added == {})
-        button(a,{224,y,178,40},"Add to T3 Code" if added == {} else "Update T3 Code",{kind=.T3Add,key=host})
-        button(a,{414,y,178,40},"Check availability",{kind=.DiscoverAgents,key=host},muted)
-        y += 52
-        if added != {} {
-            text(a,{36,y,w-272,38},fmt.tprintf("In T3 Code   ·   Folder %s%s",added.share,
-                 "   ·   Limits shown while Eco is open" if added.usage else ""),muted,0)
-            button(a,{w-226,y,190,38},"Remove from T3 Code",{kind=.T3Remove,key=host},danger)
-            y += 46
-        }
-        if a.choosing_agent_folder {
-            any_folder := false
-            for share in a.policy.shares {
-                grant := eco.share_grant(&a.policy,pub,share.name,eco.unix_now())
-                if grant.mask == 0 { continue }
-                if !any_folder {
-                    text(a,{36,y,w-72,28},"Which folder of this computer will they work on?",ink,0)
-                    y += 30
-                    any_folder = true
-                }
-                row(a,y,share.name,fmt.tprintf("%s   ·   %s",rights_summary(grant.mask),
-                    time_left(grant.expiry,eco.unix_now())),"Send request",
-                    {kind=.RequestAgents,key=host,value=share.name})
-                y += 76
-            }
+    pub,_ := eco.parse_peer(key)
+    r := remote_allowed(a,host)
+    info := fmt.tprintf("They use the accounts of %s and work on a folder of this computer.",host)
+    if r.agents != "" {
+        until := "" if r.agents_left == 0 else fmt.tprintf(" %s.",time_left(eco.unix_now()+r.agents_left,eco.unix_now()))
+        info = fmt.tprintf("%s lets you use %s on %s.%s",host,provider_names(r.agents),
+                           fmt.tprintf("your folder %s",r.agents_folder) if r.agents_folder != "" else "any folder you share with it",until)
+    }
+    y += 12+paragraph(a,36,y,w-72,info)
+    added := T3_Entry{}
+    for entry in a.t3 { if entry.host == host { added = entry } }
+    x := 36
+    if r.agents == "" {
+        button(a,{x,y,176,40},"Close" if a.choosing_agent_folder else "Ask to use agents",
+               {kind=.RequestAgents,key=host},ink,!a.choosing_agent_folder)
+        x += 188
+    }
+    if r.agents != "" || !r.known {
+        button(a,{x,y,178,40},"Add to T3 Code" if added == {} else "Update T3 Code",{kind=.T3Add,key=host},ink,r.agents != "" && added == {})
+        x += 190
+        button(a,{x,y,178,40},"Check availability",{kind=.DiscoverAgents,key=host},muted)
+    }
+    y += 52
+    if added != {} {
+        text(a,{36,y,w-272,38},fmt.tprintf("In T3 Code   ·   Folder %s%s",added.share,
+             "   ·   Limits shown while Eco is open" if added.usage else ""),muted,0)
+        button(a,{w-226,y,190,38},"Remove from T3 Code",{kind=.T3Remove,key=host},danger)
+        y += 46
+    }
+    if a.choosing_agent_folder && r.agents == "" {
+        any_folder := false
+        for share in a.policy.shares {
+            grant := eco.share_grant(&a.policy,pub,share.name,eco.unix_now())
+            if grant.mask == 0 { continue }
             if !any_folder {
-                row(a,y,"Share a folder first",fmt.tprintf("Choose which folder %s can use.",host),
-                    "Choose folder",{kind=.Select,key=key})
-                y += 76
+                text(a,{36,y,w-72,28},"Which folder of this computer will they work on?",ink,0)
+                y += 30
+                any_folder = true
             }
+            row(a,y,share.name,"Included in its full access" if grant.mask == eco.SHARE_ALL else
+                fmt.tprintf("%s   ·   %s",rights_summary(grant.mask),time_left(grant.expiry,eco.unix_now())),"Send request",
+                {kind=.RequestAgents,key=host,value=share.name})
+            y += 76
+        }
+        if !any_folder {
+            row(a,y,"Share a folder first",fmt.tprintf("Choose which folder %s can use.",host),"Choose folder",
+                {kind=.NewShare} if len(a.policy.shares) == 0 else {kind=.Select,key=key})
+            y += 76
         }
     }
     if agent_task(a.task.kind) && a.task.host == host && a.result != "" && !a.choosing_agent_folder {
@@ -924,12 +978,8 @@ access_request :: proc(a: ^App, q: Share_Request) -> int {
     }
     note := ""
     limited := q.mask != 0 && limited_rights(a,q.mask) != 0
-    pub, _ := eco.parse_peer(q.key)
-    if i := eco.peer_index(&a.policy,pub); view && i >= 0 && a.policy.peers[i].agents != {} {
-        note = "Always allowing it stops this device from using your agents."
-    }
     if limited && (full || view) {
-        note = strings.trim_space(fmt.tprintf("%s %s",note,raise_note(a,len(modes)-1,q.key)))
+        note = raise_note(a,len(modes)-1,q.key)
     } else if limited {
         labels := mode_labels
         note = fmt.tprintf("This computer is limited to “%s”, so part of this will not work until you raise it.",labels[current_mode(a)])

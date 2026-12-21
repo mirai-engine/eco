@@ -129,8 +129,9 @@ control_action :: proc(s: ^Server, request: string) -> string {
         key, valid := parse_peer(args[1])
         if !valid { return "error\tinvalid peer\n" }
         for link in s.links {
-            if link != nil && link.client_key == key &&
-               (link.binding.once != 0 if args[0] == "end-once" else link.binding.agent_once.host[0] != 0) {
+            if link == nil || link.client_key != key { continue }
+            if args[0] == "end-agents" { link.binding.agent_once = {}; continue }
+            if link.binding.once != 0 {
                 _ = send_record(link,.Close,[]byte{0},link.remote)
                 link.closing = true
             }

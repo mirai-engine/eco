@@ -236,7 +236,7 @@ def main():
         ui.click(417, 32)
         wait(lambda: ui.pixel(417, 71) == 0x48edc4)
         ui.click(120, 190)
-        wait(lambda: ui.pixel(50, 250) == 0x48edc4)
+        wait(lambda: ui.pixel(50, 290) == 0x48edc4)
         ui.click(695, 159)
         wait(lambda: (home/"current").exists())
         assert (home/"current").read_text() == "lab"
@@ -255,23 +255,26 @@ def main():
         wait(lambda: Path(scoped["socket"]).exists())
         # Each desktop action must ask for its precise scope before opening the viewer.
         for x, scope in ((280, "--view"), (120, "--pc")):
-            ui.click(x, 257)
+            ui.click(x, 286)
             wait(lambda: watcher.badge() == "ffffba53" and ui.pixel(16,98) == 0x112e29)
             assert eco("control", "pending").split("\t")[4] == scope
             ui.click(754, 184)
             wait(lambda: watcher.badge() == "ff46dca1" and ui.pixel(16,98) != 0x112e29)
             assert f"peer\t{key}\tguest" in eco("access", "list")
-        ui.click(689, 303)
-        wait(lambda: ui.pixel(621, 406) == 0x48edc4)
-        ui.click(120, 406)
+        # The page now shows that this device has no access yet and offers to ask for it.
+        wait(lambda: ui.pixel(50, 290) == 0x1b2e30)
+        assert eco("--host", "lab", "--pc", "permissions") == "--limit\tRun\t0"
+        ui.click(484, 286)
+        wait(lambda: ui.pixel(621, 335) == 0x48edc4)
+        ui.click(120, 335)
         ui.type("docs")
-        ui.click(680, 406)
+        ui.click(680, 335)
         wait(lambda: watcher.badge() == "ffffba53" and ui.pixel(16,98) == 0x112e29)
         assert f"\t{key}\tguest\tdocs\trw\t3600\t" in eco("control", "pending")
         ui.click(420, 184)
         wait(lambda: "once\t" in eco("control","status") and watcher.badge() == "ff46dca1")
         assert "grant" not in eco("access","list")
-        ui.click(530, 406)
+        ui.click(530, 335)
         wait(lambda: "share\tdocs\n" in eco("--host", "lab", "status"))
         eco("host", "scope", "lab")
         ui.click(417, 32)
@@ -316,15 +319,15 @@ def main():
         ui.click(417, 32)
         wait(lambda: ui.pixel(417, 71) == 0x48edc4)
         ui.click(140, 190)
-        wait(lambda: ui.pixel(475, 345) == 0x28524a)
+        wait(lambda: ui.pixel(50, 290) == 0x48edc4 and ui.pixel(475, 328) == 0x28524a)
         for x, command in [(395,"gemini"), (259,"codex")]:
-            ui.click(x, 353)
+            ui.click(x, 336)
             wait(lambda: f"agent_command={command}\n" in (home/"tray.conf").read_text())
         launch = base/"launch-args"
-        ui.click(475, 257)
+        ui.click(475, 286)
         wait(lambda: launch.exists() and len(launch.read_text().splitlines()) == 4)
         assert launch.read_text().splitlines() == [str(BINARY), "--host", "lab", "shell"]
-        ui.click(700, 353)
+        ui.click(700, 336)
         wait(lambda: launch.exists() and len(launch.read_text().splitlines()) == 5)
         args = launch.read_text().splitlines()
         assert args[:4] == [str(BINARY), "--host", "lab", "attach"], args

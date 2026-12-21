@@ -130,7 +130,7 @@ eco share remove beta
 ```
 
 A grant replaces the existing rights and TTL for that key and share. Omit the positive TTL in
-seconds for permanent access. Setting a peer's role clears that peer's grants. Removing a share
+seconds for permanent access. Setting a peer's role clears that peer's folder grants. Removing a share
 clears its grants too. The server checks changes on new operations and periodically revalidates
 active sessions and jobs. Expiry and revocation terminate affected sessions. Reconnect after a
 change. Jobs are separated by client and scope.
@@ -404,7 +404,7 @@ device trusted, including commands as your account and desktop control. With a l
 request still appears, and **Always allow** raises the limit and restarts the server. To give
 access in advance, open the device under **This PC** and choose **Full access**, **Watch the
 screen**, folders or agents. Full access and watching ask for confirmation. Changing full access
-clears the device's folder and agent grants. Allowing it to watch the screen clears its agents.
+clears the device's folder grants. Agents are a separate permission and stay as they are.
 Revoke a grant or the peer itself to withdraw access. The local job list spans active workers
 in all peer and share namespaces under `ECO_JOBS` (default `ECO_HOME/jobs`). Select a row to
 inspect its owner and directory. **Stop job** requests cancellation using the same marker as
@@ -431,16 +431,18 @@ IP:port. Compare the digits and choose **Pair both ways**. Each PC uses its serv
 in both directions and saves the new peer as a guest. The return address uses the observed
 IP and advertised listening port. Both addresses must be reachable for direct access.
 
-A two-way row matches paired public keys. **What I can do on NAME** acts on the other PC. **What NAME can do here** controls its access to this one.
+A two-way row matches paired public keys. **Connect to NAME** shows what its owner allows this PC and offers to ask for the rest.
+**What you allow NAME on this computer** controls the other direction.
 Older one-way pairings stay separate. Pair both ways to add the missing direction.
 With the local server stopped, pairing only connects out using `ECO_KEY` or a local client key.
 
-**Ask for permission…** asks for a folder or full access. Folder permissions never grant
+**Ask to control** requests full access, **Ask to watch** the screen and **Ask for a folder…** one
+folder. The owner decides. Folder permissions never grant
 screen access. Both desktop actions ask the owner for approval when needed.
 
-- **Watch its screen** permits monitor information, screenshots and live video. The viewer ignores
+- **Watch screen** permits monitor information, screenshots and live video. The viewer ignores
   keyboard and mouse input, even when you already have full access.
-- **Control its screen** requires **full access**, including file access, commands as the server user,
+- **Control screen** requires **full access**, including file access, commands as the server user,
   keyboard, mouse and clipboard. The operating system can require additional consent.
 
 **Allow once** lasts for the authenticated connection. Ending a desktop stream closes a
@@ -459,7 +461,7 @@ eco access view "$GUEST_KEY" revoke
 ```
 
 Open a computer row to see its connection options. **Set default** uses
-`eco use --default`. **Ask for permission…** lists authorized names, rights and remaining seconds. Type a
+`eco use --default`. **Ask for a folder…** lists authorized names, rights and remaining seconds. `eco --host NAME --pc permissions` prints everything the owner allows. Type a
 known folder name and select **Ask for folder**. Once approved, **Use folder** saves that scope
 for the alias (`eco host scope NAME SHARE`). **Stop using folder** removes the saved scope
 (`eco host scope NAME`). This affects future calls using that alias. For per-shell selection
@@ -668,10 +670,10 @@ them.
 
 ## Adapters for agents and tools
 
-The [remote agents adapter](agents.md) runs the provider CLI on a paired guest device,
+The [remote agents adapter](agents.md) runs the provider CLI on a paired device,
 routes project tools back to a named share here and serves a local ACP command for T3 Code.
-After granting the device access to a local folder, choose **Devices → computer → Request
-agents** or use `eco --host casa --share mirai agents request`. The agent computer chooses
+After granting the device access to a local folder, choose **Devices → computer → Ask to
+use agents** or use `eco --host casa --share mirai agents request`. The agent computer chooses
 the providers, whether to share subscription limits, and a duration of one connection,
 12 hours, one day, one week or permanent access. The local folder grant remains independent.
 The adapter includes an optional loopback source for subscription limits. See the

@@ -148,6 +148,65 @@ open_desktop :: proc(a: ^App, kind: Remote, host: string) {
     detach(a,{eco.sibling("eco"),"--host",host,"--pc","desktop",mode,"--fps","60","--codec","hevc"})
 }
 
+Allowed :: struct {
+    known, full, view: bool,
+    limit: int,
+    agents, agents_folder: string,
+    agents_left: u64,
+    folders: [dynamic]Allowed_Folder,
+}
+Allowed_Folder :: struct {name: string, rights: u8, left: u64}
+
+// Rows of "eco permissions". Unknown rows are skipped so newer servers keep working.
+parse_allowed :: proc(text: string) -> (r: Allowed) {
+    r.folders = make([dynamic]Allowed_Folder, context.temp_allocator)
+    r.limit = len(modes)-1
+    rest := text
+    for line in strings.split_lines_iterator(&rest) {
+        f := strings.split(line, "\t", context.temp_allocator)
+        if len(f) < 3 { continue }
+        left, ok := eco.decimal_seconds(f[2])
+        if !ok { continue }
+        switch f[0] {
+        case eco.REQUEST_PC: r.full, r.view = true, true
+        case eco.REQUEST_VIEW: r.view = true
+        case eco.PERMISSION_LIMIT: r.known, r.limit = true, mode_index(f[1])
+        case eco.PERMISSION_AGENTS:
+            if len(f) == 4 && eco.valid_providers(f[1]) { r.agents, r.agents_folder, r.agents_left = f[1], f[3], left }
+        case:
+            if eco.valid_name(f[0]) { append(&r.folders, Allowed_Folder{f[0], eco.parse_rights(f[1]), left}) }
+        }
+    }
+    return
+}
+
+poll_allowed :: proc(a: ^App, now: u64) {
+    task := &a.asking
+    open := a.visible && a.page == .Devices && a.host != "" && a.peer == "" && !a.adding
+    if task.process != nil {
+        code: c.int
+        drain(task)
+        done := s.WaitProcess(task.process, false, &code)
+        if done { drain(task) }
+        if done && task.host == a.host {
+            answer := string(task.bytes[:task.used]) if code == 0 else ""
+            if answer != a.allowed || !a.allowed_known || a.allowed_host != a.host { a.dirty = true }
+            replace(&a.allowed_host, a.host)
+            replace(&a.allowed, answer)
+            a.allowed_known, a.ask_next = true, now+15000
+        }
+        if done { s.DestroyProcess(task.process); task.process = nil }
+        else if !open || task.host != a.host { stop(&task.process) }
+        return
+    }
+    if !open || a.allowed_host == a.host && now < a.ask_next { return }
+    if a.allowed_host != a.host { a.allowed_known = false }
+    task.used = 0
+    task.process = spawn(a, .Query, {eco.sibling("eco"), "--host", a.host, "--pc", "permissions"})
+    replace(&task.host, a.host)
+    if task.process == nil { replace(&a.allowed_host, a.host); a.allowed_known, a.ask_next = true, now+15000 }
+}
+
 // Both wait out a server restart, on this computer or on the other one.
 apply_later :: proc(a: ^App, now: u64) {
     if a.raise_at != 0 && now >= a.raise_at {
@@ -342,6 +401,7 @@ poll_task :: proc(a: ^App) {
     if !done { return }
     s.DestroyProcess(task.process)
     task.process = nil
+    a.ask_next = 0  // The answer may have changed what is allowed.
     if code != 0 {
         if task.kind == .Agent && strings.contains(output,"allow once requires a foreground terminal") {
             terminal(a,task.host,"",true)
