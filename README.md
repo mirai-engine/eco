@@ -14,10 +14,11 @@ the archive into a dedicated folder. Keep the binaries together. Start `eco-tray
 manage shared folders and approve requests. See the [tray guide](src/README.md#eco-tray-and-login)
 for setup and [Devices](src/README.md#devices) for the difference between viewing and controlling.
 
-- On macOS, install the Homebrew libraries with `brew install sdl3 sdl3_ttf ffmpeg`.
-  Allow Local Network access for Eco. If only one direction uses the LAN, check
-  [permissions and active clients](src/relay.md#macos-local-network-access).
-  For a personal build, see [local macOS installation](src/README.md#local-macos-installation).
+- On macOS, move `Eco.app` to **Applications** and open it. macOS warns before the first launch
+  because the app is not signed with an Apple developer account. See
+  [what macOS asks for and when](src/README.md#eco-on-a-mac). If only one direction uses the LAN,
+  check [permissions and active clients](src/relay.md#macos-local-network-access).
+  v0.11.0 has loose binaries that need `brew install sdl3 sdl3_ttf ffmpeg`.
 - On Windows, run the included `install-media.ps1` from PowerShell for desktop streaming. It
   downloads the matching FFmpeg build, verifies its SHA-256 and installs the four shared libraries
   next to Eco. The CLI and tray work without this download.
