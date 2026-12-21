@@ -924,10 +924,18 @@ private func servePeer(_ fd: Int32, screen: Screen, input: Input, inputQueue: Di
 private struct DesktopHelper {
     static func main() {
         let args = CommandLine.arguments
-        guard args.count == 2 else { fail("usage: eco-desktop SOCKET | --request-permissions") }
+        let usage = "usage: eco-desktop SOCKET | --permissions | --request-permissions [screen|input]"
+        guard args.count == 2 || args.count == 3 && args[1] == "--request-permissions" &&
+              ["screen", "input"].contains(args[2]) else { fail(usage) }
+        if args[1] == "--permissions" {
+            // A new process sees a change that the running helper does not.
+            print("screen\t\(CGPreflightScreenCaptureAccess())\ninput\t\(CGPreflightPostEventAccess())")
+            return
+        }
         if args[1] == "--request-permissions" {
-            print("Screen Recording: \(CGRequestScreenCaptureAccess())")
-            print("Accessibility: \(CGRequestPostEventAccess())")
+            let only = args.count == 3 ? args[2] : ""
+            if only != "input" { print("Screen Recording: \(CGRequestScreenCaptureAccess())") }
+            if only != "screen" { print("Accessibility: \(CGRequestPostEventAccess())") }
             return
         }
         eco_install_signals()

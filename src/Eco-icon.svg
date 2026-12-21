@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="eco">
+  <defs>
+    <linearGradient id="jade" x2="0" y2="1">
+      <stop stop-color="#aaffea"/>
+      <stop offset=".44" stop-color="#28f4c7"/>
+      <stop offset="1" stop-color="#00b99d"/>
+    </linearGradient>
+    <linearGradient id="night" x2="0" y2="1">
+      <stop stop-color="#1b3034"/>
+      <stop offset="1" stop-color="#0b1415"/>
+    </linearGradient>
+    <path id="antler" d="M20 37 C16 33 16.9 28.4 11.3 25.5
+      C5.8 22.7 -2.7 17.3 3.6 7.6 C3 11 4.1 12.7 6.2 14.3
+      C4.9 9 11.2 7.7 11 3 C14.8 10.1 5.9 12.5 10.2 18.2
+      C12.8 20.8 17.9 20.8 20 26 Z"/>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#night)"/>
+  <g fill="url(#jade)" transform="translate(232 232) scale(14)">
+    <use xlink:href="#antler"/>
+    <use xlink:href="#antler" transform="translate(40 0) scale(-1 1)"/>
+    <path fill="#6dffdb" d="M20 8 C20.9 12.3 22.2 13.6 26.5 14.5
+      C22.2 15.4 20.9 16.7 20 21 C19.1 16.7 17.8 15.4 13.5 14.5
+      C17.8 13.6 19.1 12.3 20 8Z"/>
+  </g>
+</svg>

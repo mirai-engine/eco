@@ -80,6 +80,7 @@ def build(app):
     resources = app / "Contents/Resources"
     resources.mkdir()
     shutil.copyfile(BIN.parent / "LICENSE", resources / "LICENSE")
+    shutil.copyfile(Path(__file__).with_name("Eco.icns"), resources / "Eco.icns")
     shutil.copytree(BIN / "eco-agents", resources / "eco-agents", ignore=shutil.ignore_patterns("__pycache__"))
     embed(app)
     sign = ["codesign", "--force", "--sign", identity]

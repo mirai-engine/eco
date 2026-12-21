@@ -132,6 +132,9 @@ def install(source, local=False, preview=False, accept=False):
                 check(exe, "autostart", "enable")
             link.replace(cli)
         except BaseException:
+            if login_data is not None:
+                # The new version may have replaced the agent file with a login item.
+                subprocess.run([exe, "autostart", "disable"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if previous:
                 replace_bundle(stage, app)
             else:

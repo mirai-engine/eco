@@ -331,6 +331,26 @@ Launching the tray again for the same Eco home brings it back. Quit stops the ma
 server and helper. It leaves an external server, independent viewers, terminals and
 persistent remote jobs running.
 
+### Eco on a Mac
+
+Move `Eco.app` to **Applications** and open it. It has a Dock icon while its window is open and
+a menu bar icon until you choose **Quit**. Quit stops everything Eco started and nothing opens
+it again. **Open Eco at login** is off by default. It uses a normal login item called Eco, which
+you can also turn off in **System Settings → General → Login Items**. Opening the app replaces
+the agent file that earlier versions used and keeps your choice.
+
+| macOS asks for | When | Needed for |
+| --- | --- | --- |
+| Local Network | You allow connections or connect to a computer on your network | Reaching your other computers |
+| Screen Recording | You press **Allow…** after letting a device watch or control this screen | That device seeing this screen |
+| Accessibility | You press **Allow…** after giving a device full access | That device using the mouse and keyboard |
+| Desktop, Documents and similar folders | A device or agent first opens a file there | Only folders you share or full access |
+
+Controlling another computer and using its agents need neither Screen Recording nor
+Accessibility on this Mac. The part of Eco that can read the screen runs only while a device has
+that permission. These builds are not signed with an Apple developer account. macOS warns before
+the first launch and can ask for permissions again after an update.
+
 ### Local macOS installation
 
 Build the CLI, tray, desktop helper and viewer on Apple Silicon. Run `./src/build.sh app` to
@@ -357,6 +377,8 @@ Eco connection. If a login entry was already loaded, the new entry takes effect 
 Check `eco --host NAME route` from both computers after launching. See
 [Local Network access](relay.md#macos-local-network-access) for permission troubleshooting.
 Run `python3 -B src/macos_app_test.py` after building to test without replacing your own app.
+`src/macos_ui_test.py` opens the app briefly in a disposable home. `src/macos_login_test.py`
+changes the account's login items and runs only in CI.
 For distribution builds, `ECO_CODESIGN_IDENTITY` selects a Developer ID Application identity.
 Set `ECO_VERSION` to a three-part version and `ECO_BUILD` to a positive integer. Distribution
 and notarization are separate from the local install workflow.
@@ -381,7 +403,7 @@ atomically replaced. Restart the tray after editing this file directly.
 **Read files**, **Read + write**, **Read + tunnel** or **Everything** (`run`). When it holds back
 a permission, Eco Control says so, names the other devices that raising it would affect and
 offers to raise it. Changing it restarts the managed server. In Run mode the tray starts
-the desktop helper automatically. On Linux the helper opens its capture backend on first use.
+the desktop helper only while a device may watch or control the screen. On Linux the helper opens its capture backend on first use.
 Trusted devices with `run` can execute commands as your account. Keep credentials, policy,
 and jobs outside the directories you share. The tray uses a private `ECO_HOME` (0700 on Unix),
 `server.key`, `clients`, `policy.conf` and `control` there. It creates a missing default server

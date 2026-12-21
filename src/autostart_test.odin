@@ -16,4 +16,9 @@ login_locations_and_escaping :: proc(t: ^testing.T) {
     testing.expect(t, strings.contains(app, "<string>com.mirai.eco</string>"))
     testing.expect(t, !strings.contains(login_text("/bin/eco-tray", true), "AssociatedBundleIdentifiers"))
     testing.expect_value(t, login_text("bad\nExec=", false), "")
+    when ODIN_OS == .Darwin {
+        testing.expect(t, !login_item_app("/Users/me/.local/opt/eco/v1/eco-tray"))
+        testing.expect(t, app_translocated("/private/var/folders/x/AppTranslocation/Y/d/Eco.app/Contents/MacOS/eco"))
+        testing.expect(t, !app_translocated("/Applications/Eco.app/Contents/MacOS/eco"))
+    }
 }

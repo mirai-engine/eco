@@ -278,6 +278,27 @@ access_summary :: proc(a: ^App, peer: ^eco.Trust_Entry) -> string {
     return strings.join(parts[:],", ",context.temp_allocator) if len(parts) > 0 else "No access"
 }
 
+// macOS keeps two switches of its own. Mention them only when a device needs them.
+mac_permissions :: proc(a: ^App, y0: int, watch, control: bool) -> int {
+    y,w := y0,a.width
+    if ODIN_OS != .Darwin || !a.mac_known || !watch || current_mode(a) != len(modes)-1 { return y }
+    screen, input := !a.mac_screen, control && !a.mac_input
+    if !screen && !input { return y }
+    height := 74+(50 if screen else 0)+(50 if input else 0)
+    fill(a,{36,y,w-72,height},0x322a20,true,12)
+    text(a,{54,y+12,w-108,26},"macOS also has to allow this",warn)
+    text(a,{54,y+38,w-108,22},"Until you turn it on, no device can see or control this screen.",ink,0)
+    y += 70
+    for missing, i in ([]bool{screen,input}) {
+        if !missing { continue }
+        text(a,{54,y,w-300,38},"Show this screen" if i == 0 else "Use the mouse and keyboard")
+        button(a,{w-244,y,190,38},"Open System Settings" if a.mac_asked[i] else "Allow…",
+               {kind=.MacAllow,key="screen" if i == 0 else "input",index=i},ink,true)
+        y += 50
+    }
+    return y0+height+14
+}
+
 advanced_page :: proc(a: ^App, y0: int) -> int {
     y,w := settings_page(a,y0)+12,a.width
     fill(a,{36,y,w-72,1},line)
@@ -307,7 +328,9 @@ server_page :: proc(a: ^App, y0: int) -> int {
                "Each device has only the permissions you give it below." if on else "Off. You can still use your other computers.",
                {kind=.Server},on)
     }
-    y = section(a,y+84,"What you allow each device")
+    watch, control := screen_devices(a)
+    y = mac_permissions(a,y+78,watch,control)
+    y = section(a,y+6,"What you allow each device")
     listed := false
     for &peer in a.peers {
         if !eco.trust_active(&peer,eco.unix_now()) { continue }
@@ -544,7 +567,7 @@ device_page :: proc(a: ^App, y0: int, peer: ^eco.Trust_Entry, trusted: bool) -> 
         button(a,{36,y,148,38},"Raise limit",{kind=.Raise,index=mode})
         y += 42
     }
-    y += 24
+    y = mac_permissions(a,y+14,trusted || view,trusted)+10
     if trusted {
         y += paragraph(a,36,y,w-72,"This includes every folder and the screen. Turn it off to choose them one by one.")+22
     } else {

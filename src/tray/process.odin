@@ -36,7 +36,7 @@ spawn :: proc(a: ^App, kind: Child, args: []string, with_input := false) -> ^s.P
        !s.SetEnvironmentVariable(env, "ECO_KEY", z(a.client_key), true) { return nil }
     switch kind {
     case .Server:
-        desktop := a.desktop_path if a.helper != nil else ""
+        desktop := a.desktop_path if a.cfg.mode == "run" else ""
         if !s.SetEnvironmentVariable(env, "ECO_CONTROL_SOCKET", a.control.path, true) ||
            !s.SetEnvironmentVariable(env, "ECO_POLICY", z(eco.policy_path()), true) ||
            !s.SetEnvironmentVariable(env, "ECO_DESKTOP_SOCKET", z(desktop), true) { return nil }
@@ -89,14 +89,70 @@ start_server :: proc(a: ^App) {
         return
     }
     if !os.exists(a.server_key) && eco.keygen(a.server_key) != 0 { notice(a, "Cannot create server key"); return }
-    if a.cfg.mode == "run" {
-        a.helper = spawn(a, .Helper, {eco.sibling("eco-desktop"), a.desktop_path})
-    }
     a.server = spawn(a, .Server, {eco.sibling("eco"), "serve", a.cfg.address, a.server_key,
                                    a.clients, a.cfg.root, a.cfg.mode})
-    if a.server == nil { stop(&a.helper); notice(a, "Cannot launch eco serve"); return }
-    a.control.next = 0
-    notice(a, "Desktop helper unavailable" if a.cfg.mode == "run" && a.helper == nil else "")
+    if a.server == nil { notice(a, "Cannot launch eco serve"); return }
+    a.control.next, a.refresh, a.helper_retry = 0, 0, 0
+    notice(a, "")
+}
+
+// The part that can read the screen runs only while a device may use it.
+screen_devices :: proc(a: ^App) -> (watch, control: bool) {
+    for peer in a.policy.peers {
+        watch ||= peer.view_only || peer.trusted
+        control ||= peer.trusted
+    }
+    for _, scope in a.status.once {
+        full := strings.contains(scope, "Full access")
+        watch ||= full || strings.contains(scope, "Watch screen")
+        control ||= full
+    }
+    return
+}
+
+sync_helper :: proc(a: ^App, now: u64) {
+    watch, _ := screen_devices(a)
+    if a.server == nil || a.cfg.mode != "run" || !watch && now >= a.helper_until {
+        stop(&a.helper)
+        return
+    }
+    if a.helper != nil || now < a.helper_retry { return }
+    a.helper_retry = now+30000
+    a.helper = spawn(a, .Helper, {eco.sibling("eco-desktop"), a.desktop_path})
+    if a.helper == nil { notice(a, "Cannot start the screen sharing part of Eco") }
+}
+
+when ODIN_OS == .Darwin {
+    // Ask a fresh process, because macOS answers a running one with its old state.
+    poll_mac :: proc(a: ^App, now: u64) {
+        task := &a.checking
+        if task.process != nil {
+            code: c.int
+            drain(task)
+            if !s.WaitProcess(task.process, false, &code) { return }
+            drain(task)
+            s.DestroyProcess(task.process)
+            task.process = nil
+            text := string(task.bytes[:task.used])
+            screen, input := strings.contains(text, "screen\ttrue"), strings.contains(text, "input\ttrue")
+            if a.mac_known && (screen && !a.mac_screen || input && !a.mac_input) {
+                // The running helper still sees the old answer.
+                stop(&a.helper)
+                a.helper_retry, a.refresh = 0, 0
+            }
+            if code == 0 {
+                if !a.mac_known || screen != a.mac_screen || input != a.mac_input { a.dirty = true }
+                a.mac_known, a.mac_screen, a.mac_input = true, screen, input
+            }
+            return
+        }
+        watch, control := screen_devices(a)
+        if !a.visible || !watch || now < a.mac_next { return }
+        missing := !a.mac_known || !a.mac_screen || control && !a.mac_input
+        a.mac_next = now+(2000 if missing else 30000)
+        task.used = 0
+        task.process = spawn(a, .Query, {eco.sibling("eco-desktop"), "--permissions"})
+    }
 }
 
 T3_Entry :: struct {host, share: string, usage: bool}
@@ -245,7 +301,7 @@ watch_children :: proc(a: ^App) {
     if a.helper != nil && s.WaitProcess(a.helper, false, &code) {
         s.DestroyProcess(a.helper)
         a.helper = nil
-        notice(a, "Desktop helper exited. Check desktop permissions.")
+        notice(a, "Screen sharing stopped. Eco will start it again if a device needs it.")
     }
 }
 

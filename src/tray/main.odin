@@ -9,6 +9,18 @@ import s "vendor:sdl3"
 import t "vendor:sdl3/ttf"
 import eco ".."
 
+when ODIN_OS == .Darwin {
+    foreign import mac "../../.eco-deps/libeco_mac.a"
+    foreign mac {
+        eco_mac_prepare :: proc "c" () ---
+        eco_mac_started :: proc "c" () ---
+        eco_mac_at_login :: proc "c" () -> i32 ---
+        eco_mac_reopened :: proc "c" () -> i32 ---
+        eco_mac_window :: proc "c" (visible: i32) ---
+        eco_mac_settings :: proc "c" (page: i32) ---
+    }
+}
+
 Page :: enum {Server, Shares, Devices}
 // Permissions that need a second click, with their consequences on screen.
 Confirm :: enum {None, Agents, Full, Watch}
@@ -40,6 +52,11 @@ App :: struct {
     allowed_host, allowed: string,
     allowed_known: bool,
     ask_next: u64,
+    // Screen Recording and Accessibility on macOS, checked only when a device needs them.
+    checking: Task,
+    mac_known, mac_screen, mac_input: bool,
+    mac_asked: [2]bool,
+    mac_next, helper_until, helper_retry: u64,
     message, result, address, alias, share, folder, peer, grant, inspected: string,
     request_host, request_name: string,
     invite_input: string,
@@ -80,7 +97,9 @@ notice :: proc(a: ^App, message: string) {
 }
 
 show :: proc(a: ^App, visible: bool) {
+    when ODIN_OS == .Darwin { eco_mac_window(i32(visible)) }
     if visible {
+        a.mac_next = 0
         _ = s.ShowWindow(a.window)
         _ = s.RestoreWindow(a.window)
         _ = s.RaiseWindow(a.window)
@@ -179,7 +198,7 @@ handle :: proc(a: ^App, e: ^s.Event) {
 }
 
 load_data :: proc(a: ^App) {
-    a.login, _ = eco.autostart("status")
+    if a.visible { a.login, _ = eco.autostart("status") }
     hosts, valid := eco.load_hosts(fmt.tprintf("%s/hosts.conf", a.home))
     a.hosts = hosts[:]
     data, _ := eco.read_config(fmt.tprintf("%s/current", a.home), 132)
@@ -187,9 +206,9 @@ load_data :: proc(a: ^App) {
     a.load_error = ""
     if !valid { a.load_error = "Invalid hosts.conf" }
     a.t3 = load_t3(a.home)
+    a.policy, valid = eco.load_policy(eco.policy_path())
+    if !valid { a.load_error = "Invalid policy" }
     if a.visible {
-        a.policy, valid = eco.load_policy(eco.policy_path())
-        if !valid { a.load_error = "Invalid policy" }
         a.peers, valid = eco.trust_load(a.clients)
         if !valid { a.load_error = "Invalid trust store" }
         a.peer_by_address = make(map[string]string, context.temp_allocator)
@@ -222,6 +241,7 @@ run :: proc(a: ^App) {
     defer stop(&a.task.process)
     defer stop(&a.quotas.process)
     defer stop(&a.asking.process)
+    defer stop(&a.checking.process)
     defer stop_server(a)
     if a.cfg.server { start_server(a) }
     a.t3 = load_t3(a.home)
@@ -239,6 +259,10 @@ run :: proc(a: ^App) {
         poll_control(a, now)
         apply_later(a, now)
         poll_allowed(a, now)
+        when ODIN_OS == .Darwin {
+            if eco_mac_reopened() != 0 { show(a, true) }
+            poll_mac(a, now)
+        }
         if now >= a.focus_check {
             if os.remove(a.focus_path) == nil { show(a, true) }
             a.focus_check = now+200
@@ -249,6 +273,7 @@ run :: proc(a: ^App) {
             load_data(a)
             context.temp_allocator = virtual.arena_allocator(&frame)
             a.refresh, a.dirty = now+1500, true
+            sync_helper(a, now)
         }
         if a.dirty {
             a.hits = nil
@@ -304,9 +329,15 @@ main :: proc() {
     a.focus_path = focus
     if !init_config(&a) { os.exit(eco.error_exit("Invalid tray.conf or control path")) }
     _ = s.SetHint(s.HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0")
+    when ODIN_OS == .Darwin {
+        _ = s.SetHint(s.HINT_MAC_BACKGROUND_APP, "1")
+        eco_mac_prepare()
+        eco.migrate_login()
+    }
     if !s.Init({.VIDEO}) || !t.Init() { os.exit(eco.error_exit("SDL startup failed", s.GetError())) }
     defer s.Quit()
     defer t.Quit()
+    when ODIN_OS == .Darwin { eco_mac_started() }
     eco.eco_install_signals()
     if !s.CreateWindowAndRenderer("Eco Control", 820, 680, {.HIDDEN, .RESIZABLE, .HIGH_PIXEL_DENSITY},
                                   &a.window, &a.renderer) { os.exit(eco.error_exit("Window failed", s.GetError())) }
@@ -320,6 +351,8 @@ main :: proc() {
     if a.engine == nil || !open_fonts(&a) { os.exit(eco.error_exit("Cannot open UI font", s.GetError())) }
     defer for font in a.fonts { t.CloseFont(font) }
     if !init_icon(&a) { os.exit(eco.error_exit("Cannot load Eco artwork", s.GetError())) }
-    if len(os.args) < 2 || os.args[1] != "--hidden" { show(&a, true) }
+    hidden := len(os.args) >= 2 && os.args[1] == "--hidden"
+    when ODIN_OS == .Darwin { hidden ||= eco_mac_at_login() != 0 }
+    if !hidden { show(&a, true) }
     run(&a)
 }

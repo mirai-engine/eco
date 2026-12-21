@@ -12,7 +12,7 @@ Action :: enum {
     Inspect, Kill, Pair, Default, Control, View, Agent, Shell, Shares, Cancel, Attach,
     Provider, Preset, Request, Scope, New, Settings, Host, Access, PC,
     DiscoverAgents, ConfirmAgents, AllowAgents, RevokeAgents,
-    Full, GiveFull, Watch, GiveWatch, Raise, RaiseAnswer, NewShare, T3Add, T3Remove,
+    Full, GiveFull, Watch, GiveWatch, Raise, RaiseAnswer, NewShare, T3Add, T3Remove, MacAllow,
     RequestAgents, AgentChoice, AgentPeriod, ManualPeriod,
     PairMode, Join,
 }
@@ -147,7 +147,20 @@ dispatch :: proc(a: ^App, i: Intent) {
     case .Hide: show(a, false); return
     case .Quit: a.quit = true; return
     case .Server: toggle_server(a); return
-    case .Login: a.login, ok = eco.autostart("disable" if a.login else "enable")
+    case .Login:
+        enabling := !a.login
+        a.login, ok = eco.autostart("enable" if enabling else "disable")
+        when ODIN_OS == .Darwin {
+            if enabling && !ok && eco.app_translocated(eco.sibling("eco")) {
+                notice(a, "Move Eco to the Applications folder and open it from there first.")
+                return
+            }
+            if enabling && ok && !a.login {
+                notice(a, "Turn on Eco under Open at Login in System Settings.")
+                eco_mac_settings(0)
+                return
+            }
+        }
     case .Auto:
         a.cfg.server = !a.cfg.server
         if !save(a, false) { a.cfg.server = !a.cfg.server }
@@ -177,7 +190,20 @@ dispatch :: proc(a: ^App, i: Intent) {
         else { a.draft_path = old.terminal }
         a.settings, a.scroll = false, 0
         return
+    case .MacAllow:
+        when ODIN_OS == .Darwin {
+            // The first request adds Eco to the list and shows the macOS dialog. It appears once.
+            if !a.mac_asked[i.index] { detach(a, {eco.sibling("eco-desktop"), "--request-permissions", i.key}) }
+            else { eco_mac_settings(i32(i.index)+1) }
+            a.mac_asked[i.index], a.mac_next = true, 0
+        }
+        return
     case .Answer:
+        if strings.has_prefix(i.key, "allow-share\t") && !eco.valid_name(a.status.access.name) {
+            // Ready before the other computer connects.
+            a.helper_until, a.helper_retry = s.GetTicks()+15000, 0
+            sync_helper(a, s.GetTicks())
+        }
         if !request(&a.control, i.key, s.GetTicks()) { notice(a, "Control request unavailable") }
         return
     case .Browse: s.ShowOpenFolderDialog(folder_callback, nil, a.window, nil, false); return

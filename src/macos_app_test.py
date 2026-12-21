@@ -50,6 +50,8 @@ def main(home):
     install(APP)
     assert cli.resolve() == target / "Contents/MacOS/eco"
     assert (target / "Contents/Resources/LICENSE").is_file()
+    info = plistlib.loads((target / "Contents/Info.plist").read_bytes())
+    assert (target / "Contents/Resources" / (info["CFBundleIconFile"] + ".icns")).is_file()
     assert (target / "Contents/Resources/eco-agents/__main__.py").is_file()
     assert "usage:" in run(cli, "--host", "test", "agents", "--help")
     assert run(cli, "autostart", "status") == "disabled\n"

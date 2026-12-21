@@ -80,6 +80,12 @@ if [ "${1:-}" = deps ]; then exit 0; fi
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Wno-deprecated-declarations -O2 -c src/platform.c -o .eco-deps/platform.o
 linux_flags=
 link_flags=
+login_object=
+if [ "$(uname -s)" = Darwin ]; then
+    "${CC:-cc}" -fobjc-arc -mmacosx-version-min=14.0 -Wall -Wextra -Werror -O2 -c src/mac_login.m -o .eco-deps/mac_login.o
+    login_object=.eco-deps/mac_login.o
+    link_flags="-extra-linker-flags:-framework Foundation -framework ServiceManagement"
+fi
 if [ "$(uname -s)" = Linux ]; then
     link_flags="-extra-linker-flags:-lutil"
     if command -v pkg-config >/dev/null && pkg-config --exists liburing; then
@@ -89,7 +95,7 @@ if [ "$(uname -s)" = Linux ]; then
 fi
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -O2 $linux_flags -c src/platform_linux.c -o .eco-deps/platform_linux.o
 rm -f .eco-deps/libeco_platform.a
-ar rcs .eco-deps/libeco_platform.a .eco-deps/ikcp.o .eco-deps/platform.o .eco-deps/platform_linux.o
+ar rcs .eco-deps/libeco_platform.a .eco-deps/ikcp.o .eco-deps/platform.o .eco-deps/platform_linux.o $login_object
 
 lock_flags="-collection:deps=$PWD/.eco-deps"
 tray_build() {
@@ -102,6 +108,11 @@ tray_build() {
             $(pkg-config --cflags $packages) -c src/tray/sni.c -o .eco-deps/sni.o
         ar rcs .eco-deps/libeco_sni.a .eco-deps/sni.o
         libs="$libs $(pkg-config --libs $packages)"
+    else
+        "${CC:-cc}" -fobjc-arc -mmacosx-version-min=14.0 -Wall -Wextra -Werror -O2 -c src/tray/mac.m -o .eco-deps/tray_mac.o
+        rm -f .eco-deps/libeco_mac.a
+        ar rcs .eco-deps/libeco_mac.a .eco-deps/tray_mac.o
+        libs="$libs -framework AppKit"
     fi
     "${ODIN:-odin}" "$mode" src/tray "$lock_flags" \
         "-extra-linker-flags:${link_flags#-extra-linker-flags:} $libs" "$@"

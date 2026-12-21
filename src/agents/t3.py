@@ -111,6 +111,9 @@ def owned(entry, host, provider):
 
 
 def executable():
+    if "/AppTranslocation/" in ECO:
+        # macOS runs a just downloaded app from a temporary path that disappears.
+        raise Error("Move Eco to the Applications folder, open it from there and try again")
     # Prefer the user's link. It keeps working after an update installs a new version folder.
     link = Path.home() / ".local" / "bin" / Path(ECO).name
     try:
