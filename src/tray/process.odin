@@ -114,6 +114,7 @@ sync_helper :: proc(a: ^App, now: u64) {
     watch, _ := screen_devices(a)
     if a.server == nil || a.cfg.mode != "run" || !watch && now >= a.helper_until {
         stop(&a.helper)
+        a.helper_retry = 0  // Only a helper that failed has to wait.
         return
     }
     if a.helper != nil || now < a.helper_retry { return }

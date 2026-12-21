@@ -22,7 +22,7 @@ def wait(test, seconds=10):
         if value := test():
             return value
         time.sleep(.1)
-    raise AssertionError(f"timeout at line {test.__code__.co_firstlineno}")
+    raise AssertionError("timeout")
 
 
 def kind(pid):
@@ -63,11 +63,15 @@ def main(home):
         wait(lambda: kind(app.pid) == "regular")
         assert app.poll() is None
 
-        for role, expected in (("trusted", {"eco", "eco-desktop"}), ("guest", {"eco"})):
-            output(eco, "access", "set", KEY, role, env=env)
-            wait(lambda: children(app.pid) - {"python3", "Python"} == expected)
+        # The socket belongs to the helper. A short permission check runs the same program.
+        helper = state / "desktop.sock"
+        assert not helper.exists()
+        output(eco, "access", "set", KEY, "trusted", env=env)
+        wait(helper.exists)
+        output(eco, "access", "set", KEY, "guest", env=env)
+        wait(lambda: not helper.exists())
         output(eco, "access", "view", KEY, "allow", env=env)
-        wait(lambda: "eco-desktop" in children(app.pid))
+        wait(helper.exists)
     finally:
         app.terminate()
         app.wait(8)
