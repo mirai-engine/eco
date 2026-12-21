@@ -115,6 +115,11 @@ rule_index :: proc(p: ^Sharing, key: [32]byte, name: string) -> int {
     return -1
 }
 
+peer_has_rules :: proc(p: ^Sharing, key: [32]byte) -> bool {
+    for rule in p.rules { if rule.key == key { return true } }
+    return false
+}
+
 share_grant :: proc(p: ^Sharing, key: [32]byte, name: string, now: u64) -> Grant {
     if !p.enabled { return Grant{scope = ".", mask = SHARE_ALL} if name == "" else Grant{} }
     path := share_path(p, name) if name != "" else "."
@@ -323,10 +328,12 @@ policy_cli :: proc(args: []string) -> int {
         switch args[1] {
         case "view":
             i := peer_index(&p,key)
-            if len(args) != 4 || i < 0 || p.peers[i].trusted || args[3] != "revoke" {
-                return error_exit("expected a guest and revoke")
+            if len(args) != 4 || i < 0 || p.peers[i].trusted || (args[3] != "allow" && args[3] != "revoke") {
+                return error_exit("expected a guest and allow or revoke")
             }
-            p.peers[i].view_only = false
+            p.peers[i].view_only = args[3] == "allow"
+            // Agents need a connection without any access to this computer.
+            if p.peers[i].view_only { p.peers[i].agents = {} }
         case "set":
             if len(args) != 4 || (args[3] != "trusted" && args[3] != "guest") { return error_exit(USAGE) }
             set_peer(&p, key, args[3] == "trusted")

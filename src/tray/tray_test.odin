@@ -151,3 +151,62 @@ invite_display :: proc(t: ^testing.T) {
     testing.expect(t, verification_digits("mac   verification code 1234-5678 from guest") == "1234-5678")
     testing.expect(t, verification_digits("verification code 1234-") == "")
 }
+
+@(test)
+access_is_per_device :: proc(t: ^testing.T) {
+    one, two, three: [32]byte
+    one[0], two[0], three[0] = 1, 2, 3
+    a := App{cfg = {mode = "read"}}
+    a.policy, _ = eco.parse_policy(eco.POLICY_HEADER)
+    eco.set_peer(&a.policy, one, true)
+    eco.set_peer(&a.policy, two, false)
+    eco.set_peer(&a.policy, three, false)
+    append(&a.policy.rules, eco.Rule{two, "work", eco.CAP_READ|eco.CAP_WRITE, 0}, eco.Rule{three, "work", eco.CAP_READ, 1})
+    a.peers = make([]eco.Trust_Entry, 3, context.temp_allocator)
+    for key, i in ([]([32]byte){one, two, three}) {
+        a.peers[i].key = key
+        a.peers[i].label[0], a.peers[i].label_len = u8('a'+i), 1
+    }
+    testing.expect_value(t, access_summary(&a, &a.peers[0]), "Full access")
+    testing.expect_value(t, access_summary(&a, &a.peers[1]), "1 folder")
+    testing.expect_value(t, access_summary(&a, &a.peers[2]), "No access")
+    // Raising the limit names every other device that would gain something.
+    testing.expect_value(t, also_unlocked(&a, 1, ""), "a, b")
+    testing.expect_value(t, also_unlocked(&a, 3, eco.hex_key(one)), "b")
+    a.cfg.mode = "write"
+    testing.expect_value(t, also_unlocked(&a, 3, ""), "a")
+    a.status.mode = "Run"
+    testing.expect(t, limited_rights(&a, eco.SHARE_ALL) == 0 && also_unlocked(&a, 3, "") == "")
+    testing.expect(t, mode_for(eco.CAP_READ, 0) == 0 && mode_for(eco.CAP_WRITE, 0) == 1)
+    testing.expect(t, mode_for(eco.CAP_WRITE, 2) == 3 && mode_for(eco.CAP_VIEW, 0) == 3 && mode_for(eco.CAP_RUN, 1) == 3)
+}
+
+@(test)
+full_access_needs_confirmation :: proc(t: ^testing.T) {
+    a := App{}
+    dispatch(&a, {kind = .Full, key = "peer"})
+    testing.expect(t, a.confirm == .Full)
+    // Any other action withdraws the pending confirmation.
+    dispatch(&a, {kind = .TTL, index = 1})
+    testing.expect(t, a.confirm == .None)
+    dispatch(&a, {kind = .Watch, key = "peer"})
+    testing.expect(t, a.confirm == .Watch)
+    // The page is showing no such device, so this must not touch the policy.
+    dispatch(&a, {kind = .GiveFull, key = "peer"})
+    testing.expect(t, a.confirm == .None && strings.has_prefix(a.message, "Action failed"))
+}
+
+@(test)
+t3_computers :: proc(t: ^testing.T) {
+    dir, e := os.make_directory_temp("", "eco-t3-*", context.temp_allocator)
+    testing.expect(t, e == nil)
+    if e != nil { return }
+    defer _ = os.remove(dir)
+    testing.expect(t, len(load_t3(dir)) == 0)
+    path := fmt.tprintf("%s/t3.conf", dir)
+    defer _ = os.remove(path)
+    text := "casa\tmirai\tusage\tcodex=eco-casa-codex\nbad line\noffice\twork\tno-usage\tagy=eco-office-agy\n"
+    testing.expect(t, eco.save_private(path, transmute([]byte)text))
+    entries := load_t3(dir)
+    testing.expect(t, len(entries) == 2 && entries[0] == {"casa", "mirai", true} && entries[1] == {"office", "work", false})
+}

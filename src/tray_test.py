@@ -185,17 +185,25 @@ def main():
         wait(lambda: ui.pixel(219, 71) == 0x48edc4)
         ui.click(40, 30)  # Give the newly mapped X11 window focus before activating controls.
         time.sleep(.25)
-        ui.click(80, 486)
+        ui.click(80, 395)
         wait(lambda: entry.exists())
-        ui.click(80, 486)
+        ui.click(80, 395)
         wait(lambda: not entry.exists())
-        watcher.click("Start Server")
+        watcher.click("Allow Connections")
         wait(lambda: watcher.badge() == "ff46dca1")
         assert watcher.menu()["Quit"][0] == menu["Quit"][0]
         assert eco("control", "status") == "running\tRead"
-        ui.click(706, 116)
+        ui.click(200, 185)
         wait(lambda: watcher.badge() == "ff96a2b4" and not (home/"control").exists())
-        ui.click(80, 344)
+        # The limit for all devices is under Advanced. Raising it does not start the server.
+        ui.click(120, 530)
+        wait(lambda: ui.pixel(60, 470) == 0x28524a)
+        ui.click(690, 483)
+        wait(lambda: "access_mode=run\n" in (home/"tray.conf").read_text())
+        assert watcher.badge() == "ff96a2b4"
+        ui.type("\x1b")
+        wait(lambda: ui.pixel(60, 470) != 0x28524a and ui.pixel(715, 187) != 0x48edc4)
+        ui.click(200, 185)
         wait(lambda: watcher.badge() == "ff46dca1")
         assert eco("control", "status") == "running\tRun"
         client = dict(env, ECO_HOME=str(base/"client"), ECO_KEY=str(base/"key"))
@@ -208,7 +216,7 @@ def main():
         assert code in pair.stdout.readline() and pub == key and label == "guest" and "127.0.0.1" in ip
         assert cli("control", "approve", code+"@"+"0"*32, "trusted", env=env, check=False).returncode
         wait(lambda: ui.pixel(16, 98) == 0x322a20)
-        ui.click(330, 148)
+        ui.click(120, 148)
         assert pair.wait(5) == 0 and f"peer\t{key}\tguest" in eco("access", "list")
         wait(lambda: watcher.badge() == "ff46dca1")
         ui.click(311, 38)
@@ -228,7 +236,7 @@ def main():
         ui.click(417, 32)
         wait(lambda: ui.pixel(417, 71) == 0x48edc4)
         ui.click(120, 190)
-        wait(lambda: ui.pixel(50, 216) == 0x48edc4)
+        wait(lambda: ui.pixel(50, 250) == 0x48edc4)
         ui.click(695, 159)
         wait(lambda: (home/"current").exists())
         assert (home/"current").read_text() == "lab"
@@ -247,46 +255,46 @@ def main():
         wait(lambda: Path(scoped["socket"]).exists())
         # Each desktop action must ask for its precise scope before opening the viewer.
         for x, scope in ((280, "--view"), (120, "--pc")):
-            ui.click(x, 220)
+            ui.click(x, 257)
             wait(lambda: watcher.badge() == "ffffba53" and ui.pixel(16,98) == 0x112e29)
             assert eco("control", "pending").split("\t")[4] == scope
             ui.click(754, 184)
             wait(lambda: watcher.badge() == "ff46dca1" and ui.pixel(16,98) != 0x112e29)
             assert f"peer\t{key}\tguest" in eco("access", "list")
-        ui.click(703, 220)
-        wait(lambda: ui.pixel(621, 336) == 0x48edc4)
-        ui.click(120, 349)
+        ui.click(689, 303)
+        wait(lambda: ui.pixel(621, 406) == 0x48edc4)
+        ui.click(120, 406)
         ui.type("docs")
-        ui.click(680, 349)
+        ui.click(680, 406)
         wait(lambda: watcher.badge() == "ffffba53" and ui.pixel(16,98) == 0x112e29)
         assert f"\t{key}\tguest\tdocs\trw\t3600\t" in eco("control", "pending")
-        ui.click(485, 184)
+        ui.click(420, 184)
         wait(lambda: "once\t" in eco("control","status") and watcher.badge() == "ff46dca1")
         assert "grant" not in eco("access","list")
-        ui.click(530, 349)
+        ui.click(530, 406)
         wait(lambda: "share\tdocs\n" in eco("--host", "lab", "status"))
         eco("host", "scope", "lab")
         ui.click(417, 32)
         wait(lambda: ui.pixel(417, 71) == 0x48edc4)
-        ui.click(496, 260)
-        ui.click(680, 208)  # End this device's temporary access.
+        ui.click(496, 286)
+        ui.click(680, 201)  # End this device's temporary access.
         wait(lambda: "once\t" not in eco("control","status"))
-        wait(lambda: ui.pixel(58,297) == 0x2b4041)
+        wait(lambda: ui.pixel(58,244) == 0x2b4041)
         pending = stack.enter_context(child(BINARY,"--host","lab","request","docs",env=env))
         wait(lambda: watcher.badge()=="ffffba53" and ui.pixel(16,98)==0x112e29)
         ui.click(632,184)
         assert pending.wait(5)==0
         wait(lambda: watcher.badge()=="ff46dca1" and f"grant\t{key}\tdocs\trw\t0" in eco("access","list"))
-        ui.click(140, 250)
-        wait(lambda: ui.pixel(390, 221) == 0x28524a)
-        ui.click(680, 226)
-        wait(lambda: ui.pixel(755, 334) == 0x506667)
-        ui.click(680, 334)
-        ui.click(680, 528)
+        ui.click(140, 400)
+        wait(lambda: ui.pixel(390, 207) == 0x28524a)
+        ui.click(680, 212)
+        wait(lambda: ui.pixel(755, 320) == 0x506667)
+        ui.click(680, 320)
+        ui.click(680, 546)
         wait(lambda: "docs\trwg\t" in eco("access", "list"))
-        ui.click(140, 250)
-        wait(lambda: ui.pixel(604, 221) == 0x28524a)
-        ui.click(100, 528)
+        ui.click(140, 400)
+        wait(lambda: ui.pixel(604, 207) == 0x28524a)
+        ui.click(100, 546)
         wait(lambda: "grant" not in eco("access", "list"))
         wait(lambda: "\tdocs\t" not in eco("control","sessions"))
         pending = stack.enter_context(child(BINARY, "--host", "lab", "request", "docs", env=env))
@@ -294,7 +302,10 @@ def main():
         ui.click(632, 184)
         assert pending.wait(5) == 0
         wait(lambda: watcher.badge() == "ff46dca1" and f"grant\t{key}\tdocs\trw\t0" in eco("access", "list"))
-        ui.click(100, 338)
+        ui.click(200, 213)  # Full access asks for a second click before it changes anything.
+        wait(lambda: ui.pixel(45, 340) == 0x322a20)
+        assert "trusted" not in eco("access", "list")
+        ui.click(666, 418)
         wait(lambda: "trusted" in eco("access", "list"))
         ui.click(311, 32)
         wait(lambda: ui.pixel(311, 71) == 0x48edc4)
@@ -305,15 +316,15 @@ def main():
         ui.click(417, 32)
         wait(lambda: ui.pixel(417, 71) == 0x48edc4)
         ui.click(140, 190)
-        wait(lambda: ui.pixel(450, 314) == 0x28524a)
-        for x, command in [(370,"gemini"), (230,"codex")]:
-            ui.click(x, 322)
+        wait(lambda: ui.pixel(475, 345) == 0x28524a)
+        for x, command in [(395,"gemini"), (259,"codex")]:
+            ui.click(x, 353)
             wait(lambda: f"agent_command={command}\n" in (home/"tray.conf").read_text())
         launch = base/"launch-args"
-        ui.click(415, 220)
+        ui.click(475, 257)
         wait(lambda: launch.exists() and len(launch.read_text().splitlines()) == 4)
         assert launch.read_text().splitlines() == [str(BINARY), "--host", "lab", "shell"]
-        ui.click(660, 322)
+        ui.click(700, 353)
         wait(lambda: launch.exists() and len(launch.read_text().splitlines()) == 5)
         args = launch.read_text().splitlines()
         assert args[:4] == [str(BINARY), "--host", "lab", "attach"], args
@@ -323,9 +334,9 @@ def main():
         ui.click(417, 32)
         wait(lambda: ui.pixel(417, 71) == 0x48edc4)
         # One peer, no remaining shares. Inspect then cancel the active PTY.
-        wait(lambda: ui.pixel(703, 461) == 0x2b4041)
-        ui.click(210, 418)
-        ui.click(710, 509)
+        wait(lambda: ui.pixel(703, 473) == 0x2b4041)
+        ui.click(210, 436)
+        ui.click(710, 525)
         wait(lambda: (home/"jobs"/key/job/"status").exists())
         daemon.terminate()
         daemon.wait(3)
@@ -346,7 +357,7 @@ def main():
         watcher.sender = None
         observer = stack.enter_context(child(TRAY, env=env))
         wait(lambda: watcher.sender and watcher.badge() == "ff46dca1")
-        assert "External Server" in watcher.menu()
+        assert "Managed Elsewhere" in watcher.menu()
         quit_id = watcher.menu()["Quit"][0]
         ui.click(417, 32)
         wait(lambda: ui.pixel(417, 71) == 0x48edc4)
@@ -365,9 +376,41 @@ def main():
         watcher.click("Quit")
         assert observer.wait(5) == 0
         assert external.poll() is None and eco("control", "status") == "running\tRead"
+        # This computer only allows reading. Accepting a request for full access also raises
+        # that limit, restarts the server and leaves the requesting device connected.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as port:
+            port.bind(("127.0.0.1", 0))
+            limited = f"127.0.0.1:{port.getsockname()[1]}"
+        low = base/"low"
+        low.mkdir(mode=0o700)
+        env = dict(env, ECO_HOME=str(low), ECO_CONTROL_SOCKET=str(low/"control"))
+        (low/"tray.conf").write_text(f"listen_addr={limited}\nroot_path={root}\naccess_mode=read\n"
+                                     f"auto_start_server=true\nterminal_command={launcher}\n")
+        pub = eco("keygen", low/"server.key")
+        eco("trust", "add", low/"clients", key, "guest")
+        eco("access", "set", key, "guest")
+        watcher.sender = None
+        owner = stack.enter_context(child(TRAY, env=env))
+        wait(lambda: watcher.sender and watcher.badge() == "ff46dca1")
+        assert eco("control", "status") == "running\tRead"
+        remote = dict(client, ECO_ADDR=limited, ECO_PEER=pub, ECO_SOCKET=str(base/"low.sock"))
+        link = stack.enter_context(child(BINARY, "client", remote["ECO_SOCKET"], limited,
+                                         client["ECO_KEY"], pub, env=remote))
+        wait(lambda: Path(remote["ECO_SOCKET"]).exists())
+        ask = stack.enter_context(child(BINARY, "request", "--pc", env=remote,
+                                        stdout=subprocess.PIPE, text=True))
+        wait(lambda: watcher.badge() == "ffffba53" and ui.pixel(16, 98) == 0x112e29)
+        ui.click(600, 220)
+        assert ask.wait(5) == 0 and "applying the change" in ask.stdout.read()
+        wait(lambda: "access_mode=run\n" in (low/"tray.conf").read_text(), 8)
+        wait(lambda: cli("control", "status", env=env, check=False).stdout.startswith(b"running\tRun"), 8)
+        assert f"peer\t{key}\ttrusted" in eco("access", "list")
+        wait(lambda: cli("run", "--no-stdin", "--", "/bin/true", env=remote, check=False).returncode == 0, 10)
+        watcher.click("Quit")
+        assert owner.wait(6) == 0
         print("Autostart, Xvfb pixels, SNI activation/menu, focus, server lifecycle, pairing, "
               "share presets, approvals, host scope, grants, agent selection, PTY launch, job cancellation, helper cleanup, "
-              "host pairing and external listener ownership passed")
+              "host pairing, external listener ownership and raising the limit for one device passed")
 
 
 if __name__ == "__main__":

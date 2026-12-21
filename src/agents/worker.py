@@ -98,7 +98,7 @@ def serve(host, identity, peer, providers, share, usage):
     if op in ("agents", "usage"):
         with ThreadPoolExecutor(max_workers=3) as pool:
             records = list(pool.map(lambda p: inspect_agent(p, op == "usage"), allowed))
-        send({"type": op, "agents": records})
+        send({"type": op, "agents": records, "share": share, "usage": usage == "usage"})
     elif op == "acp":
         try:
             run_session(req, host, identity, peer, allowed)

@@ -10,6 +10,8 @@ import t "vendor:sdl3/ttf"
 import eco ".."
 
 Page :: enum {Server, Shares, Devices}
+// Permissions that need a second click, with their consequences on screen.
+Confirm :: enum {None, Agents, Full, Watch}
 App :: struct {
     home, config_path, clients, server_key, client_key, desktop_path, focus_path: string,
     cfg: Config,
@@ -38,8 +40,14 @@ App :: struct {
     invite_input: string,
     pair_mode: int,
     host, draft_address, draft_path: string,
-    adding, custom, settings, confirm_agents: bool,
+    adding, custom, settings: bool,
+    confirm: Confirm,
     choosing_agent_folder: bool,
+    t3: []T3_Entry,
+    raise_requested: bool,
+    raise_at, connect_at: u64,
+    connect_host, host_label: string,
+    connect_kind: Remote,
     agent_ticket: [32]byte,
     agent_mask: u8,
     agent_period, manual_period: int,
@@ -173,7 +181,8 @@ load_data :: proc(a: ^App) {
     a.current = strings.trim_space(string(data))
     a.load_error = ""
     if !valid { a.load_error = "Invalid hosts.conf" }
-    if a.visible && (a.page == .Shares || a.page == .Devices) {
+    a.t3 = load_t3(a.home)
+    if a.visible {
         a.policy, valid = eco.load_policy(eco.policy_path())
         if !valid { a.load_error = "Invalid policy" }
         a.peers, valid = eco.trust_load(a.clients)
@@ -209,6 +218,8 @@ run :: proc(a: ^App) {
     defer stop(&a.quotas.process)
     defer stop_server(a)
     if a.cfg.server { start_server(a) }
+    a.t3 = load_t3(a.home)
+    sync_quotas(a)
     for !a.quit && eco.eco_stopping() == 0 {
         now := s.GetTicks()
         if a.message != "" && now >= a.notice_until { notice(a, "") }
@@ -220,6 +231,7 @@ run :: proc(a: ^App) {
         watch_children(a)
         poll_task(a)
         poll_control(a, now)
+        apply_later(a, now)
         if now >= a.focus_check {
             if os.remove(a.focus_path) == nil { show(a, true) }
             a.focus_check = now+200

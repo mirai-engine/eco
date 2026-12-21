@@ -75,20 +75,21 @@ hacia su propia IP pública.
 ## 3. Pedí los agentes desde tu Mac
 
 1. **En la Mac**, elegí **Folders → Add folder** y agregá la raíz del proyecto con el
-   nombre `mirai`. En **Devices → casa → Access to this computer → mirai**, otorgale a
+   nombre `mirai`. En **Devices → casa → What casa can do here → mirai**, otorgale a
    esa PC el permiso de carpeta. Elegí **Read only** para probar. Para editar y correr
-   tests elegí **Custom**, activá lectura, escritura y ejecución y poné el servidor en
-   **Run**. Dejá túneles, GPU y Full PC desactivados. Elegí un plazo y guardá el permiso.
-2. **En la Mac**, elegí **Devices → casa → Agents for T3 Code → Request agents → mirai**.
+   tests elegí **Custom** y activá lectura, escritura y ejecución. Si el límite de tu Mac
+   lo impide, Eco te lo avisa ahí mismo y podés subirlo con **Raise limit**. Dejá túneles y GPU
+   desactivados. Elegí un plazo y guardá el permiso.
+2. **En la Mac**, elegí **Devices → casa → Ask to use agents → mirai**.
    Solo aparecen carpetas locales con permiso vigente para esa PC. También podés ejecutar
    `eco --host casa --share mirai agents request`. Podés cancelar mientras esperás.
-3. **En la otra PC**, dejá el servidor de Eco Control en **Read**. El ícono cambia a
+3. **En la otra PC**, dejá activado **Allow connections to this computer**. El ícono cambia a
    amarillo. Abrí Eco, verificá el dispositivo y la carpeta y elegí **Codex**, **Claude
    Code** o **Antigravity** en cualquier combinación. **Share limits** permite mostrar
    las cuotas. Incluso con esa opción apagada, los prompts pueden consumir la suscripción.
    Elegí la duración y confirmá con **Allow** o rechazá con **Deny**. Si nadie responde
    en cinco minutos, la solicitud vence y tenés que enviarla otra vez.
-4. **En la Mac**, elegí **List agents** para consultar las sesiones y los modelos
+4. **En la Mac**, elegí **Check availability** para consultar las sesiones y los modelos
    disponibles. T3 solo hace falta en esta máquina.
 
 **Once** sirve para la conexión actual. Podés hacer varias consultas y enviar varios
@@ -99,14 +100,25 @@ no reinicia el plazo. Al vencer se corta la sesión de agentes aunque esté abie
 Si vence primero, los agentes pierden el acceso al proyecto aunque sigan visibles.
 
 **Si va a quedar sola la otra PC**, podés habilitar el acceso de antemano en
-**Devices → mac → Access to this computer → Share agents…**. En **Guest folder** poné
+**Devices → mac → What mac can do here → Let it use them…**. En **Its folder** poné
 `mirai`, elegí el plazo y presioná **Allow all three**. El plazo empieza en ese momento.
 Para elegir agentes por terminal, por ejemplo por 12 horas sin compartir las cuotas, usá
 `eco --host mac --share mirai agents allow --for 12h --no-usage codex claude`. La
 activación manual reemplaza el permiso anterior. Si dejás el campo vacío u omitís
 `--share`, se admiten todas las carpetas que tu Mac le otorgue a esa PC.
 
-## 4. Agregá los proveedores en T3 Code
+## 4. Agregá los agentes a T3 Code
+
+En tu Mac elegí **Devices → casa → Add to T3 Code**. Eco agrega un proveedor por cada agente
+aprobado, por ejemplo **Codex · casa**, y T3 los detecta sin reiniciarse. Si compartiste las
+cuotas, también agrega la fuente. Abrí en T3 la raíz exacta de la carpeta compartida.
+
+Eco guarda antes una copia de la configuración de T3 y solo cambia lo que agregó. Si movés Eco o
+aprobás otra carpeta u otros agentes, elegí **Update T3 Code**. **Remove from T3 Code** los
+quita de T3, aunque no revoca los permisos en ninguna de las dos PCs. Por terminal usá
+`eco --host casa t3 add` y `eco --host casa t3 remove`.
+
+### Si preferís hacerlo a mano
 
 En tu Mac abrí **Settings → Providers → Add provider → Show more → Local ACP command**.
 Creá una entrada por agente. El ejecutable es la ruta absoluta del **nuevo** `eco` de tu Mac.
@@ -135,10 +147,9 @@ Si el hilo usa otro directorio o un worktree aparte, Eco bloquea el envío del p
 
 ## 5. Mostrá las cuotas
 
-Si habilitaste **Share limits**, en la Mac elegí **Devices → casa → Subscription limits for T3 → Start source** y después
-**Copy URL**. En T3 abrí **Settings → Providers → Usage providers → Add HTTP source**,
-pegá `http://127.0.0.1:9843/usage` y consultá **Usage → Limits**. La primera lectura puede
-tardar unos segundos. Eco consulta cada minuto. Al salir de Eco Control, se detiene la fuente.
+Si habilitaste **Share limits**, **Add to T3 Code** ya configuró la fuente. Consultá
+**Usage → Limits** en T3. La primera lectura puede tardar unos segundos y después se actualiza
+cada cinco minutos mientras Eco Control esté abierto.
 
 Son los límites que informa cada CLI. Si una cuenta no devuelve datos, queda sin barra.
 Para asociar los límites a un hilo específico o exigir un token local, consultá
@@ -146,9 +157,13 @@ Para asociar los límites a un hilo específico o exigir un token local, consult
 
 ## Qué conviene tener presente
 
+- Los permisos son por equipo. Una PC puede controlarte y otra no. En **This PC** ves qué puede
+  hacer cada una. Una PC con acceso completo (**Full access**) no puede además prestarte sus
+  agentes: apagá el acceso completo y dale solo la carpeta.
 - El permiso de carpeta es común a los agentes de la otra PC. Si le habilitás ejecución,
-  esa PC puede ejecutar comandos con ese permiso incluso por fuera de T3. Concedelo solo a
-  equipos propios. Evitá compartir secretos, archivos `.env` o claves dentro del proyecto.
+  quien use esa PC puede abrir la carpeta y ejecutar comandos en ella incluso por fuera de T3.
+  Dalo solo a gente de confianza. Si puede escribir, podría cambiar un script que después ejecutes
+  vos con todos tus permisos. Evitá compartir secretos, archivos `.env` o claves dentro del proyecto.
 - Los prompts, el contenido leído y la salida de comandos pueden llegar a la otra PC y al
   proveedor del modelo. Las CLI pueden guardar historial, caché o registros allí. Eco no
   necesita exportar las credenciales. El acceso dura mientras la sesión del proveedor siga
@@ -156,8 +171,8 @@ Para asociar los límites a un hilo específico o exigir un token local, consult
 - Antigravity es experimental. Se probó con una sesión real de la CLI 1.6.1 y el modelo
   Gemini Neon (Low) en macOS. Eco admite únicamente respuestas estructuradas del perfil
   temporal. Si el proveedor responde con texto libre, Eco detiene la operación.
-- Para cortar el acceso a las cuentas, en la otra PC abrí **Devices → mac → Access to
-  this computer** y elegí **End agent access** para una conexión o **Revoke agents**
+- Para cortar el acceso a las cuentas, en la otra PC abrí **Devices → mac → What mac
+  can do here** y elegí **End agent access** para una conexión o **Revoke agents**
   para un permiso guardado. También podés ejecutar `eco --host mac agents revoke`.
   Para cortar el acceso al proyecto, revocá la carpeta en la Mac. Hacé ambas cosas si
   dejás de usar la conexión.

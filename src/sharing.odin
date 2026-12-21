@@ -160,6 +160,8 @@ pending_access :: proc(s: ^Server, peer: [32]byte = {}) -> (^Stream, ^Server_Cal
     return owner, oldest
 }
 
+// Tells the requesting computer to wait for the owner's server to restart.
+RAISING :: "Allowed. That computer is applying the change.\n"
 REQUEST_PC :: "--pc"
 REQUEST_VIEW :: "--view"
 
@@ -184,8 +186,15 @@ request_share :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, name: str
         fail_call(stream, call, "request access on the matching connection")
         return
     }
-    if !folder && (s.access != .Run || name == REQUEST_VIEW && s.desktop_socket == nil) {
+    // With a lower access mode the owner still sees the request. Granting it needs a
+    // restart in Run mode, so only the saved permission can be approved.
+    limited := !folder && s.access != .Run
+    if limited && !s.controlled || !folder && !limited && name == REQUEST_VIEW && s.desktop_socket == nil {
         fail_call(stream,call,"this server does not offer the requested access")
+        return
+    }
+    if limited && (full_pc(link) || name == REQUEST_VIEW && link.rights & CAP_VIEW != 0) {
+        fail_call(stream,call,"allowed, but that computer limits all devices. Raise its limit in Eco Control")
         return
     }
     if folder && link.rights != 0 || name == REQUEST_PC && full_pc(link) ||
@@ -246,6 +255,8 @@ share_decision :: proc(s: ^Server, ticket: string, decision: Share_Decision) -> 
     if !p.enabled || i < 0 || p.peers[i].trusted || share == nil || link.binding.agents != {} ||
        !binding_valid(&link.binding,true) || time.tick_since(call.deadline) >= 0 ||
        !valid_name(name) && decision == .Preset { return "error\taccess changed\n" }
+    limited := !valid_name(name) && s.access != .Run
+    if limited && decision == .Once { return "error\traise this computer's limit before allowing once\n" }
     grant := Grant{scope = share.path, mask = share.mask}
     scope := c.int(-1)
     if valid_name(name) {
@@ -281,6 +292,7 @@ share_decision :: proc(s: ^Server, ticket: string, decision: Share_Decision) -> 
     link.confined = valid_name(name)
     if link.confined { link.scope_key = scope_key(fmt.tprintf("share\x00%s\x00%s",name,grant.scope)) }
     link.binding.fingerprint = grant_fingerprint(&p,grant)
+    if limited { reply(stream,.Stdout,transmute([]byte)string(RAISING)) }
     finish_call(stream,call,0)
     return "ok\n"
 }

@@ -24,7 +24,7 @@ for setup and [Devices](src/README.md#devices) for the difference between viewin
 - On Linux, see the release notes for the shared libraries required by the binaries.
 
 Upgrade both computers together and restart Eco. A saved desktop grant now permits viewing only.
-Controlling the screen requires Full PC access.
+Controlling the screen requires full access.
 
 ## Get started
 

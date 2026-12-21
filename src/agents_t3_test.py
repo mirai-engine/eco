@@ -20,6 +20,27 @@ assert.equal(reply.accounts[0].providerInstanceId, "test-codex");
 assert.equal(reply.accounts.length, 3);
 """
 
+# The file Eco writes must decode with T3's own schemas, down to the provider's settings.
+CHECK_SETTINGS = """
+import * as Schema from "effect/Schema";
+import { ServerSettings } from "../contracts/src/settings.ts";
+import { AcpRegistrySettings } from "./src/settings.ts";
+import { readFileSync } from "node:fs";
+import assert from "node:assert/strict";
+const file = JSON.parse(readFileSync(0, "utf8"));
+const settings = Schema.decodeUnknownSync(ServerSettings)(file);
+for (const agent of ["codex", "claude", "agy"]) {
+  const entry = settings.providerInstances["eco-casa-" + agent];
+  assert.equal(entry.driver, "acpRegistry");
+  const config = Schema.decodeUnknownSync(AcpRegistrySettings)(entry.config);
+  assert.equal(config.source, "local");
+  assert.equal(config.commandPath, process.env.ECO_BIN);
+  assert.deepEqual(config.commandArgs, ["--host", "casa", "--share", "mirai", "acp", agent]);
+}
+assert.equal(settings.usageLimitSources.eco.kind, "http");
+console.log("generated T3 settings accepted");
+"""
+
 CHECK_ACP = """
 import * as Effect from "effect/Effect";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -74,6 +95,12 @@ def main(checkout):
             if key in os.environ:
                 env[key] = os.environ[key]
         quotas = output(pair.client, *pair.flags, "usage", "--instance", "codex=test-codex")
+        t3 = pair.base / "t3"
+        (t3 / "userdata").mkdir(parents=True)
+        output(dict(pair.client, T3CODE_HOME=str(t3)), *pair.flags, "t3", "add")
+        subprocess.run(["node", "--input-type=module", "-e", CHECK_SETTINGS], env=env,
+                       cwd=checkout / "packages/provider-acp-registry",
+                       input=(t3 / "userdata/settings.json").read_bytes(), timeout=45, check=True)
         for package, script in [("contracts", CHECK_QUOTAS), ("effect-acp", CHECK_ACP)]:
             subprocess.run(["node", "--input-type=module", "-e", script], env=env,
                            cwd=checkout / "packages" / package, input=quotas.encode(), timeout=45, check=True)

@@ -9,6 +9,7 @@ import re
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+import t3
 from common import Child, ECO, Error, PROTOCOL, PROVIDERS, eco_env, name, target
 
 
@@ -27,19 +28,23 @@ class Channel(Child):
         try:
             msg = self.next(timeout)
         except Error:
-            raise Error("Eco agent channel unavailable. Verify the route, guest role and two-way pairing. "
-                        "If access expired, choose Request agents in Eco Control.") from None
+            raise Error("The other computer did not open its agents. It may be off, or your access may have ended. "
+                        "Choose Ask to use agents in Eco Control.") from None
         if msg.get("type") == "error":
             raise Error(str(msg.get("message", "Agent failed"))[:350])
         return msg
 
 
-def inventory(host, op):
+def ask(host, op):
     with Channel(host, op) as channel:
         reply = channel.receive()
     if reply.get("type") != op or not isinstance(reply.get("agents"), list):
         raise Error("Unexpected response from Eco agent service")
-    return reply["agents"]
+    return reply
+
+
+def inventory(host, op):
+    return ask(host, op)["agents"]
 
 
 def quotas(host, instances):
@@ -59,11 +64,24 @@ def quotas(host, instances):
     return {"version": 1, "accounts": accounts}
 
 
-def serve_limits(host, port, instances):
+def t3_quotas():
+    """Limits from every computer added to T3 Code. One that is off does not hide the rest."""
+    accounts, failed = [], None
+    for host, item in t3.load().items():
+        if item["usage"]:
+            try:
+                accounts += quotas(host, item["ids"])["accounts"]
+            except (Error, KeyError, TypeError, ValueError, OSError) as exc:
+                failed = exc
+    if failed and not accounts:
+        raise Error("No computer reported limits") from failed
+    return {"version": 1, "accounts": accounts}
+
+
+def serve_limits(port, collect, interval=60):
     # Refresh in the background. T3 times out after ten seconds, even when e.g.
     # a fresh account/rateLimits/read is waiting on the provider network.
     token = os.getenv("ECO_USAGE_TOKEN")
-    keys = target(host)
     stop = threading.Event()
     snapshot = None
 
@@ -71,12 +89,10 @@ def serve_limits(host, port, instances):
         nonlocal snapshot
         while not stop.is_set():
             try:
-                if target(host) != keys:
-                    raise Error("Quota source device changed")
-                snapshot = json.dumps(quotas(host, instances), allow_nan=False).encode()
+                snapshot = json.dumps(collect(), allow_nan=False).encode()
             except (Error, KeyError, TypeError, ValueError, OSError):
                 snapshot = None
-            stop.wait(60)
+            stop.wait(interval)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -121,7 +137,19 @@ def serve_limits(host, port, instances):
 
 
 def main(host, share, action, *args):
+    if action == "t3" and args == ("serve",):
+        # Each refresh starts the provider CLIs on the other computers, so do it sparingly.
+        serve_limits(t3.PORT, t3_quotas, 300)
+        return
     name(host)
+    if action == "t3":
+        if args == ("add",):
+            t3.add(host, name(share) if share else "", ask(host, "agents"))
+        elif args == ("remove",):
+            t3.remove(host)
+        else:
+            raise Error("Expected t3 add or t3 remove")
+        return
     parser = argparse.ArgumentParser(prog="eco --host NAME " + action)
     if action == "agents":
         parser.add_argument("--json", action="store_true")
@@ -146,7 +174,13 @@ def main(host, share, action, *args):
         if opts.serve is None:
             print(json.dumps(quotas(host, instances)))
         else:
-            serve_limits(host, opts.serve, instances)
+            keys = target(host)
+
+            def collect():
+                if target(host) != keys:
+                    raise Error("Quota source device changed")
+                return quotas(host, instances)
+            serve_limits(opts.serve, collect)
     else:
         from acp import ACP
         parser.add_argument("provider", choices=PROVIDERS)

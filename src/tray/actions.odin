@@ -7,11 +7,12 @@ import s "vendor:sdl3"
 import eco ".."
 
 Action :: enum {
-    Page, Edit, Hide, Quit, Server, Login, Auto, RevokeView, Mode, Expose, Save,
-    Answer, Browse, Add, Remove, Select, Role, Forget, Right, TTL, Grant, Revoke,
+    Page, Edit, Hide, Quit, Server, Login, Auto, Mode, Save,
+    Answer, Browse, Add, Remove, Select, Forget, Right, TTL, Grant, Revoke,
     Inspect, Kill, Pair, Default, Control, View, Agent, Shell, Shares, Cancel, Attach,
     Provider, Preset, Request, Scope, New, Settings, Host, Access, PC,
-    DiscoverAgents, ConfirmAgents, AllowAgents, RevokeAgents, Quotas, CopyQuotaURL,
+    DiscoverAgents, ConfirmAgents, AllowAgents, RevokeAgents,
+    Full, GiveFull, Watch, GiveWatch, Raise, RaiseAnswer, NewShare, T3Add, T3Remove,
     RequestAgents, AgentChoice, AgentPeriod, ManualPeriod,
     PairMode, Join,
 }
@@ -94,9 +95,9 @@ grant_args :: proc(key, name: string, mask: u8, ttl: int) -> []string {
 dispatch :: proc(a: ^App, i: Intent) {
     a.dirty = true
     ok := true
-    confirmed := a.confirm_agents && a.peer == i.key
+    confirmed := a.confirm if a.peer == i.key else .None
     if i.kind != .ManualPeriod && !(i.kind == .Edit && i.field == &a.manual_share) {
-        a.confirm_agents = false
+        a.confirm = .None
     }
     switch i.kind {
     case .Page:
@@ -106,6 +107,10 @@ dispatch :: proc(a: ^App, i: Intent) {
         replace(&a.host, "")
         replace(&a.peer, "")
         replace(&a.grant, "")
+        return
+    case .NewShare:
+        dispatch(a, {kind=.Page, index=int(Page.Shares)})
+        dispatch(a, {kind=.New})
         return
     case .New:
         a.adding, a.scroll = true, 0
@@ -121,8 +126,13 @@ dispatch :: proc(a: ^App, i: Intent) {
         replace(&a.result, "")
         return
     case .Join: query(a, .Join, a.alias); return
+    case .T3Add, .T3Remove:
+        query(a, .T3Add if i.kind == .T3Add else .T3Remove, i.key)
+        return
     case .Host:
         a.choosing_agent_folder = false
+        replace(&a.peer, "")
+        replace(&a.grant, "")
         replace(&a.host, i.key)
         a.scroll = 0
         return
@@ -142,19 +152,22 @@ dispatch :: proc(a: ^App, i: Intent) {
         a.cfg.server = !a.cfg.server
         if !save(a, false) { a.cfg.server = !a.cfg.server }
         return
-    case .RevokeView: ok = eco.policy_cli({"access","view",i.key,"revoke"}) == 0
-    case .Mode:
-        previous := a.cfg.mode
-        options := modes; a.cfg.mode = options[i.index]
-        if !save(a, true) { a.cfg.mode = previous }
+    case .Mode, .Raise: raise_limit(a, i.index); return
+    case .RaiseAnswer:
+        a.raise_requested = request(&a.control, i.key, s.GetTicks())
+        if !a.raise_requested { notice(a, "Control request unavailable") }
         return
-    case .Expose:
-        if a.server == nil && a.control.last != "" { notice(a, "External server is read-only here"); return }
-        was := a.cfg.mode
-        a.cfg.mode = "read" if a.server != nil && a.status.mode == "Run" else "run"
-        if !save(a, true) { a.cfg.mode = was; return }
-        if a.server == nil { start_server(a) }
-        return
+    case .Full, .Watch:
+        // Turning access off never needs a second click.
+        if i.index == 0 { a.confirm = .Full if i.kind == .Full else .Watch; return }
+        if i.kind == .Full { ok = eco.policy_cli({"access", "set", i.key, "guest"}) == 0 }
+        else { ok = eco.policy_cli({"access", "view", i.key, "revoke"}) == 0 }
+    case .GiveFull:
+        ok = confirmed == .Full && eco.policy_cli({"access", "set", i.key, "trusted"}) == 0
+        if ok && limited_rights(a, eco.SHARE_ALL) != 0 { raise_limit(a, len(modes)-1) }
+    case .GiveWatch:
+        ok = confirmed == .Watch && eco.policy_cli({"access", "view", i.key, "allow"}) == 0
+        if ok && limited_rights(a, eco.CAP_VIEW) != 0 { raise_limit(a, len(modes)-1) }
     case .Save:
         old := a.cfg
         if a.page == .Server { a.cfg.address, a.cfg.root = a.draft_address, a.draft_path }
@@ -179,6 +192,7 @@ dispatch :: proc(a: ^App, i: Intent) {
         }
     case .Remove: ok = eco.policy_cli({"share", "remove", i.key}) == 0
     case .Select:
+        if i.key != "" { a.page, a.adding, a.settings = .Devices, false, false }
         replace(&a.peer, i.key)
         replace(&a.grant, i.value)
         a.rights, a.ttl, a.scroll = 1, 0, 0
@@ -199,7 +213,6 @@ dispatch :: proc(a: ^App, i: Intent) {
         a.custom = i.index == 2
         if !a.custom { a.rights = eco.CAP_READ if i.index == 0 else eco.CAP_READ|eco.CAP_WRITE }
         return
-    case .Role: ok = eco.policy_cli({"access", "set", i.key, i.value}) == 0
     case .Forget: ok = forget(a, i.key)
     case .Right: a.rights ~= u8(1)<<uint(i.index); return
     case .TTL: a.ttl = i.index; return
@@ -234,19 +247,13 @@ dispatch :: proc(a: ^App, i: Intent) {
     case .AgentPeriod: a.agent_period = i.index; return
     case .ManualPeriod: a.manual_period = i.index; return
     case .DiscoverAgents: query(a, .DiscoverAgents, i.key); return
-    case .Quotas: toggle_quotas(a, i.key); return
-    case .CopyQuotaURL:
-        if a.quotas.process != nil && a.quotas.host == i.key && s.SetClipboardText(z(QUOTA_URL)) {
-            notice(a, "URL copied. In T3, add an HTTP source under Usage providers.")
-        }
-        return
     case .ConfirmAgents:
-        a.confirm_agents, a.manual_period = a.peer == i.key, 0
+        a.confirm, a.manual_period = .Agents if a.peer == i.key else .None, 0
         replace(&a.manual_share, "")
         return
     case .AllowAgents:
         periods := agent_periods
-        ok = confirmed && eco.agent_admin(i.value, {"allow","--for",periods[a.manual_period+1]},
+        ok = confirmed == .Agents && eco.agent_admin(i.value, {"allow","--for",periods[a.manual_period+1]},
                                          i.key, a.manual_share) == 0
     case .RevokeAgents:
         pub, valid := eco.parse_peer(i.key)
@@ -283,9 +290,9 @@ dispatch :: proc(a: ^App, i: Intent) {
     }
     if ok {
         #partial switch i.kind {
-        case .Preset, .Grant, .Remove, .Revoke, .Forget, .Role:
+        case .Preset, .Grant, .Remove, .Revoke, .Forget:
             replace(&a.grant, "")
-            if i.kind == .Role || i.kind == .Forget { replace(&a.peer, "") }
+            if i.kind == .Forget { replace(&a.peer, "") }
             a.scroll = 0
         }
     }

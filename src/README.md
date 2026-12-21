@@ -375,8 +375,12 @@ atomically replaced. Restart the tray after editing this file directly.
 | `agent_command` | One executable name only. GPT uses `codex`, Gemini uses `gemini`, Claude uses `claude` (default). |
 | `terminal_command` | An installed Linux terminal such as `konsole -e`, `Terminal.app` on macOS or `wt.exe` on Windows. Quote an executable path containing spaces with double quotes. Extra flags are space-separated. |
 
-**Remote agent access** starts or restarts the managed server in `run` mode. Turning it off
-returns to `read`. Changing access mode restarts the managed server. In Run mode the tray starts
+**This PC** lists what each paired device can do here. Permissions belong to one device.
+**Allow connections to this computer** starts or stops the server for all of them.
+`access_mode` is a limit shared by every device, not a permission. It is under **Advanced** as
+**Read files**, **Read + write**, **Read + tunnel** or **Everything** (`run`). When it holds back
+a permission, Eco Control says so, names the other devices that raising it would affect and
+offers to raise it. Changing it restarts the managed server. In Run mode the tray starts
 the desktop helper automatically. On Linux the helper opens its capture backend on first use.
 Trusted devices with `run` can execute commands as your account. Keep credentials, policy,
 and jobs outside the directories you share. The tray uses a private `ECO_HOME` (0700 on Unix),
@@ -395,10 +399,12 @@ Open a folder row to set permissions for future approvals. Choose **Read only**,
 **Read & write** or **Custom** for individual permissions. To run a program with GPU access,
 enable **Run** and **GPU** under **Custom** and use the server's Run mode.
 When the amber indicator signals a request, check the device key, name, path and permissions.
-Choose **Allow once**, **Always allow** or **Deny**. In **Devices** open the peer's local
-permissions to end session access, revoke viewing, or edit a folder grant. Full PC
-approval gives the peer trusted access, including commands as your account and desktop control.
-Changing roles clears old folder grants.
+Choose **Allow once**, **Always allow** or **Deny**. Always allowing full access makes the
+device trusted, including commands as your account and desktop control. With a lower limit the
+request still appears, and **Always allow** raises the limit and restarts the server. To give
+access in advance, open the device under **This PC** and choose **Full access**, **Watch the
+screen**, folders or agents. Full access and watching ask for confirmation. Changing full access
+clears the device's folder and agent grants. Allowing it to watch the screen clears its agents.
 Revoke a grant or the peer itself to withdraw access. The local job list spans active workers
 in all peer and share namespaces under `ECO_JOBS` (default `ECO_HOME/jobs`). Select a row to
 inspect its owner and directory. **Stop job** requests cancellation using the same marker as
@@ -425,20 +431,20 @@ IP:port. Compare the digits and choose **Pair both ways**. Each PC uses its serv
 in both directions and saves the new peer as a guest. The return address uses the observed
 IP and advertised listening port. Both addresses must be reachable for direct access.
 
-A two-way row matches paired public keys. Its **Access to this computer** section controls what the other PC can do here.
+A two-way row matches paired public keys. **What I can do on NAME** acts on the other PC. **What NAME can do here** controls its access to this one.
 Older one-way pairings stay separate. Pair both ways to add the missing direction.
 With the local server stopped, pairing only connects out using `ECO_KEY` or a local client key.
 
-**Request access** asks for a folder or the full computer. Folder permissions never grant
+**Ask for permission…** asks for a folder or full access. Folder permissions never grant
 screen access. Both desktop actions ask the owner for approval when needed.
 
-- **View only** permits monitor information, screenshots and live video. The viewer ignores
-  keyboard and mouse input, even when the device already has Full PC access.
-- **Control desktop** requires **Full PC**, including file access, commands as the server user,
+- **Watch its screen** permits monitor information, screenshots and live video. The viewer ignores
+  keyboard and mouse input, even when you already have full access.
+- **Control its screen** requires **full access**, including file access, commands as the server user,
   keyboard, mouse and clipboard. The operating system can require additional consent.
 
 **Allow once** lasts for the authenticated connection. Ending a desktop stream closes a
-one-time desktop or Full PC connection, including other calls on that connection.
+one-time desktop or full access connection, including other calls on that connection.
 **Always allow** stores the decision for this device key. Old desktop grants now permit
 viewing only and are written as `view` on the next policy update.
 
@@ -448,17 +454,18 @@ without changing the saved folder or granting additional permissions.
 ```sh
 eco --host studio request --view && eco --host studio --pc desktop view
 eco --host studio request --pc && eco --host studio --pc desktop control
+eco access view "$GUEST_KEY" allow
 eco access view "$GUEST_KEY" revoke
 ```
 
 Open a computer row to see its connection options. **Set default** uses
-`eco use --default`. **Request access** lists authorized names, rights and remaining seconds. Type a
-known folder name and select **Request access**. Once approved, **Use folder** saves that scope
-for the alias (`eco host scope NAME SHARE`). **Clear selection** removes the saved scope
+`eco use --default`. **Ask for permission…** lists authorized names, rights and remaining seconds. Type a
+known folder name and select **Ask for folder**. Once approved, **Use folder** saves that scope
+for the alias (`eco host scope NAME SHARE`). **Stop using folder** removes the saved scope
 (`eco host scope NAME`). This affects future calls using that alias. For per-shell selection
-use `eco use NAME/SHARE`. Desktop requests HEVC at 60 FPS. Remote shell opens an interactive shell.
+use `eco use NAME/SHARE`. Desktop requests HEVC at 60 FPS. **Open terminal** opens an interactive shell.
 The agent terminal uses a foreground TTY for one connection and a persistent job otherwise.
-**Open agent terminal** opens the terminal with
+**Open agent** opens the terminal with
 `attach ID`. The tray receives the job ID and never records the conversation. Eco's PTY
 history stays on the remote machine. Your terminal can retain scrollback or logs independently.
 Use Ctrl+] to detach and `eco --host NAME attach ID` to resume.
@@ -507,7 +514,9 @@ request times out after two seconds.
 A share request row contains `request`, ticket, peer key, device label, share name, rights,
 preset duration in seconds and local directory. Use the displayed ticket with
 `allow-share TICKET [once|always]` or `reject-share TICKET`. Omitting the duration uses the
-folder's CLI preset. View only and Full PC requests require an explicit choice.
+folder's CLI preset. Screen and full access requests require an explicit choice. If the server is
+not in `run` mode they accept only `always`, which saves the permission. Restart in `run` mode to
+put it into effect.
 These decisions are separate from device pairing.
 
 ## Client daemon and local queries

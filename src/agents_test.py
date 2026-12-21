@@ -636,6 +636,96 @@ class Tests(unittest.TestCase):
         p.approve("1d", "claude")
         self.assertIn("claude", output(p.client, *p.flags, "agents", "--json"))
 
+    def test_t3_settings(self):
+        p = self.pair
+        t3 = p.base / "t3"
+        settings = t3 / "userdata/settings.json"
+        env = dict(p.client, T3CODE_HOME=str(t3))
+        eco = lambda action, *flags: output(env, *p.flags, *flags, "t3", action)
+        rejected(env, *p.flags, "t3", "add")
+        p.allow("--for", "1d", "codex", "claude")
+        self.assertIn(b"not found", rejected(env, *p.flags, "t3", "add"))
+        settings.parent.mkdir(parents=True)
+        # Unreadable settings stay exactly as they are.
+        settings.write_text('{"a": 1, // comment\n}')
+        self.assertIn(b"unchanged", rejected(env, *p.flags, "t3", "add"))
+        self.assertEqual(settings.read_text(), '{"a": 1, // comment\n}')
+        mine = {"favorites": ["ñ"], "providerInstances": {"codex": {"driver": "codex", "enabled": True}}}
+        settings.write_text(json.dumps(mine, ensure_ascii=False))
+        settings.chmod(0o640)
+        self.assertIn("Codex · casa, Claude · casa", eco("add"))
+        data = json.loads(settings.read_text())
+        self.assertEqual(settings.stat().st_mode & 0o777, 0o640)
+        self.assertEqual((data["favorites"], data["providerInstances"]["codex"]),
+                         (mine["favorites"], mine["providerInstances"]["codex"]))
+        entry = data["providerInstances"]["eco-casa-codex"]
+        self.assertEqual((entry["driver"], entry["displayName"], entry["config"]["source"]),
+                         ("acpRegistry", "Codex · casa", "local"))
+        self.assertEqual(entry["config"]["commandArgs"], ["--host", "casa", "--share", "mirai", "acp", "codex"])
+        self.assertEqual(data["usageLimitSources"]["eco"]["url"], "http://127.0.0.1:9843/usage")
+        self.assertEqual(json.loads((Path(env["ECO_HOME"]) / "t3-settings.backup.json").read_text()), mine)
+        # The configured command works as T3 would launch it.
+        command = [entry["config"]["commandPath"], *entry["config"]["commandArgs"]]
+        extra = {v["name"]: v["value"] for v in entry["environment"]}
+        with Child(command, env=dict(env, **extra)) as agent:
+            agent.write({"jsonrpc": "2.0", "id": 1, "method": "session/new",
+                         "params": {"cwd": str(p.project), "mcpServers": []}})
+            self.assertIn("result", agent.next(10))
+        # Updating keeps the user's changes and follows a narrower approval.
+        entry["displayName"], entry["enabled"] = "My Codex", False
+        settings.write_text(json.dumps(data))
+        p.revoke()
+        output(p.host, "--host", "mac", "--share", "mirai", "agents", "allow", "--no-usage", "codex")
+        rejected(env, *p.flags, "--share", "other", "t3", "add")
+        eco("add")
+        data = json.loads(settings.read_text())
+        self.assertEqual(set(data["providerInstances"]), {"codex", "eco-casa-codex"})
+        self.assertEqual(data["providerInstances"]["eco-casa-codex"], entry)
+        self.assertNotIn("usageLimitSources", data)
+        # Removing works with the other computer unreachable and leaves the rest alone.
+        p.revoke()
+        eco("remove")
+        self.assertEqual(json.loads(settings.read_text()), mine)
+        rejected(env, *p.flags, "t3", "remove")
+        # An unrelated provider with the same ID is never replaced.
+        p.allow("codex")
+        p.reconnect()
+        mine["providerInstances"]["eco-casa-codex"] = {"driver": "codex"}
+        settings.write_text(json.dumps(mine))
+        self.assertIn(b"different provider", rejected(env, *p.flags, "t3", "add"))
+        self.assertEqual(json.loads(settings.read_text()), mine)
+
+    def test_watching_replaces_agents(self):
+        p = self.pair
+        p.allow("codex")
+        output(p.host, "access", "view", p.clientkey, "allow")
+        self.assertEqual(output(p.host, "access", "list", p.clientkey).strip(), f"peer\t{p.clientkey}\tview")
+        rejected(p.client, *p.flags, "agents")
+        output(p.host, "access", "view", p.clientkey, "revoke")
+        self.assertEqual(output(p.host, "access", "list", p.clientkey).strip(), f"peer\t{p.clientkey}\tguest")
+
+    def test_request_above_the_limit(self):
+        """A computer limited to reading still shows the owner a request for full access."""
+        p = self.pair
+        for target, choice in (("--view", "deny"), ("--pc", "always")):
+            ask = self.enterContext(subprocess.Popen([BINARY, *p.flags, "request", target], env=p.client,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+            row = wait_for(lambda: next((r for r in output(p.host, "control", "pending").splitlines()
+                                         if r.startswith("request\t")), None))
+            ticket = row.split("\t")[1]
+            self.assertIn(b"limit", rejected(p.host, "control", "allow-share", ticket, "once"))
+            if choice == "deny":
+                output(p.host, "control", "reject-share", ticket)
+                self.assertNotEqual(ask.wait(5), 0)
+                self.assertNotIn("trusted", output(p.host, "access", "list"))
+                continue
+            output(p.host, "control", "allow-share", ticket, choice)
+            self.assertIn("applying the change", ask.communicate(timeout=5)[0])
+        self.assertIn(f"peer\t{p.clientkey}\ttrusted", output(p.host, "access", "list"))
+        # The saved permission does not lift the limit by itself.
+        rejected(p.client, *p.flags, "run", "--", "/usr/bin/true")
+        self.assertIn(b"limits all devices", rejected(p.client, *p.flags, "request", "--pc"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -46,7 +46,7 @@ eco share add mirai /absolute/path/to/project
 eco access list
 ```
 
-Use the tray's **Devices → casa → Access to this computer → mirai** or grant the guest
+Use the tray's **Devices → casa → What casa can do here → mirai** or grant the guest
 the minimum rights needed. Set `CASA_PUB` to the `peer` field above. For example, to allow
 read, write and scoped command execution for one hour, use
 `eco access grant "$CASA_PUB" mirai rwx 3600`. Use the listener's Run mode for commands.
@@ -54,7 +54,7 @@ For file-only work use `r` or `rw` and the corresponding listener mode. A timed 
 grant is required. **Allow once** does not survive client reconnections.
 
 On the **agent computer**, leave the listener in Read mode and give the other computer the
-Guest role with no desktop access. It needs no share there. Verify the return path.
+Guest role without watching the screen. Agents and full access do not combine for one device. It needs no share there. Verify the return path.
 
 ```sh
 eco --host mac --pc whoami
@@ -64,7 +64,7 @@ eco --host mac --share mirai list .
 
 ### Request access from the project computer
 
-In **Devices → casa → Agents for T3 Code**, choose **Request agents** and select the
+In **Devices → casa → Use the agents of casa in T3 Code**, choose **Ask to use agents** and select the
 local folder. The equivalent CLI is `eco --host casa --share mirai agents request`.
 The request travels on the device connection. Only the folder name is sent. Keep the
 command running until the other computer responds or cancel it. The listener holds the
@@ -105,8 +105,8 @@ grant, run `eco control end-agents "$MAC_PUB"` with the requesting device's publ
 
 ### Preauthorize an unattended agent computer
 
-On the agent computer, **Devices → mac → Access to this computer → Share agents…** lets
-you select a duration for all three CLIs and usage reporting. Set **Guest folder** to
+On the agent computer, **Devices → mac → What mac can do here → Let it use them…** lets
+you select a duration for all three CLIs and usage reporting. Set **Its folder** to
 `mirai` to limit the approval to that name. The default in this dialog is 12 hours.
 For specific providers use `eco --host mac --share mirai agents allow --for 1d --no-usage codex claude`.
 The CLI's `--for` accepts `12h`, `1d`, `1w` or `always`. Omitting it retains the original
@@ -116,7 +116,7 @@ its allowed reverse shares. An interactive request always specifies a folder.
 `eco access list` shows saved
 `agents` records including expired ones. No agent access exists by default.
 
-On the project computer, use **Devices → casa → List agents** or run the following commands.
+On the project computer, use **Devices → casa → Check availability** or run the following commands.
 
 ```sh
 eco --host casa agents
@@ -125,6 +125,22 @@ eco --host casa usage
 ```
 
 ## T3 Code
+
+After approval choose **Devices → casa → Add to T3 Code**, or run
+`eco --host casa --share mirai t3 add`. `--share` is optional when the approval names a folder.
+Eco adds one provider per installed agent, for example **Codex · casa**, to
+`~/.t3/userdata/settings.json` (or `T3CODE_HOME`). T3 Code picks up the change without a restart.
+Open the shared folder as the project in T3 Code.
+
+- Eco changes only the entries it added. Your names, colors and on/off choices survive **Update
+  T3 Code**. The previous file is kept as `ECO_HOME/t3-settings.backup.json`.
+- A settings file with comments or errors is left unchanged. Use the manual steps below.
+- With **Share limits** approved, Eco also adds the usage source. Eco Control serves it while open.
+- Choose **Update T3 Code** after moving Eco or approving other agents or another folder.
+- **Remove from T3 Code** or `eco --host casa t3 remove` works while casa is off. It does not end
+  casa's folder grant or your approval there.
+
+### Add the providers by hand
 
 Open **Settings → Providers → Add provider → Show more → Local ACP command** on the
 project computer. Use the absolute path of this build's `eco` executable, e.g.
@@ -152,12 +168,12 @@ context. No command is automatically replayed after an interruption.
 
 ## Subscription limits
 
-Enable **Share limits** at approval. Choose **Devices → casa → Subscription limits for
-T3 → Start source**, then **Copy URL**.
-Alternatively, run `eco --host casa usage --serve 9843` in the foreground. Add
+Enable **Share limits** at approval. **Add to T3 Code** sets up the source and refreshes it every
+five minutes for all added computers while Eco Control is open. Without the tray, run
+`eco --host casa usage --serve 9843` in the foreground. Add
 `http://127.0.0.1:9843/usage` under **Settings → Providers → Usage providers → Add HTTP
 source**. Check **Usage → Limits** after the first refresh. The server stays on loopback,
-refreshes once a minute and returns 503 while the first snapshot is pending or unavailable.
+refreshes once a minute with that command and returns 503 while the first snapshot is pending or unavailable.
 Stop the source or quit the tray to stop polling. After revocation, the last local
 snapshot may remain visible until the next refresh.
 

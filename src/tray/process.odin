@@ -9,7 +9,7 @@ import s "vendor:sdl3"
 import eco ".."
 
 Child :: enum {Server, Helper, Query, Detached}
-Remote :: enum {None, Pair, Join, Shares, Agent, Request, PC, Control, View, DiscoverAgents, RequestAgents}
+Remote :: enum {None, Pair, Join, Shares, Agent, Request, PC, Control, View, DiscoverAgents, RequestAgents, T3Add, T3Remove}
 Task :: struct {
     process: ^s.Process,
     kind: Remote,
@@ -99,42 +99,76 @@ start_server :: proc(a: ^App) {
     notice(a, "Desktop helper unavailable" if a.cfg.mode == "run" && a.helper == nil else "")
 }
 
-QUOTA_PORT :: "9843"
-QUOTA_URL :: "http://127.0.0.1:" + QUOTA_PORT + "/usage"
+T3_Entry :: struct {host, share: string, usage: bool}
 
-// Launch the interpreter directly so the tray owns the listener on Windows too.
-toggle_quotas :: proc(a: ^App, host: string) {
-    task := &a.quotas
-    if task.process != nil {
-        stop(&task.process)
-        replace(&task.host, "")
-        notice(a, "Local quota source stopped")
-        return
+// Written by "eco t3 add". Lists the computers whose agents Eco added to T3 Code here.
+load_t3 :: proc(home: string) -> []T3_Entry {
+    data, err := eco.read_config(fmt.tprintf("%s/t3.conf", home), 65536)
+    if err != nil { return nil }
+    entries := make([dynamic]T3_Entry, context.temp_allocator)
+    rest := string(data)
+    for line in strings.split_lines_iterator(&rest) {
+        f := strings.split(line, "\t", context.temp_allocator)
+        if len(f) != 4 || !eco.valid_name(f[0]) || !eco.valid_name(f[1]) { continue }
+        append(&entries, T3_Entry{f[0], f[1], f[2] == "usage"})
     }
+    return entries[:]
+}
+
+// T3 Code reads the limits from this process while Eco Control is open.
+// Launch the interpreter directly so the tray owns the listener on Windows too.
+sync_quotas :: proc(a: ^App) {
+    wanted := false
+    for entry in a.t3 { wanted ||= entry.usage }
+    task := &a.quotas
+    if !wanted { stop(&task.process); return }
+    if task.process != nil { return }
     prefix, ok := eco.agent_command(eco.sibling("eco"))
-    if !ok { notice(a, "Check Python 3.9+ and the eco-agents directory"); return }
+    if !ok { notice(a, "Usage limits for T3 need Python 3.9+ and the eco-agents folder"); return }
     args := make([dynamic]string, context.temp_allocator)
     append(&args, ..prefix)
-    append(&args, "client", host, "", "usage", "--serve", QUOTA_PORT)
+    append(&args, "client", "", "", "t3", "serve")
     task.used = 0
     task.process = spawn(a, .Query, args[:])
-    if task.process == nil { notice(a, "Cannot start the quota source"); return }
-    replace(&task.host, host)
-    notice(a, "Starting local quota source…")
+    if task.process == nil { notice(a, "Cannot start the usage limits for T3") }
+}
+
+raise_limit :: proc(a: ^App, mode: int) {
+    if a.server == nil && a.control.last != "" {
+        notice(a, "This server was started outside Eco Control. Change its access mode there.")
+        return
+    }
+    previous := a.cfg.mode
+    names := modes; a.cfg.mode = names[mode]
+    if !save(a, true) { a.cfg.mode = previous }
+}
+
+open_desktop :: proc(a: ^App, kind: Remote, host: string) {
+    mode := "view" if kind == .View else "control"
+    detach(a,{eco.sibling("eco"),"--host",host,"--pc","desktop",mode,"--fps","60","--codec","hevc"})
+}
+
+// Both wait out a server restart, on this computer or on the other one.
+apply_later :: proc(a: ^App, now: u64) {
+    if a.raise_at != 0 && now >= a.raise_at {
+        a.raise_at = 0
+        raise_limit(a, len(modes)-1)
+    }
+    if a.connect_at != 0 && now >= a.connect_at {
+        a.connect_at = 0
+        replace(&a.result, "")
+        open_desktop(a, a.connect_kind, a.connect_host)
+    }
 }
 
 watch_children :: proc(a: ^App) {
     code: c.int
     if task := &a.quotas; task.process != nil {
-        n := task.used
         drain(task)
         if s.WaitProcess(task.process, false, &code) {
             s.DestroyProcess(task.process)
             task.process = nil
-            replace(&task.host, "")
-            notice(a, "Quota source exited. Check Python, pairing and port " + QUOTA_PORT + ".")
-        } else if n != task.used && strings.contains(string(task.bytes[:task.used]), QUOTA_URL) {
-            notice(a, "Local quota source started. Copy the URL for T3 Code.")
+            notice(a, "Usage limits for T3 stopped. Check Python and port 9843, then reopen Eco.")
         }
     }
     if a.server != nil && s.WaitProcess(a.server, false, &code) {
@@ -229,6 +263,8 @@ query :: proc(a: ^App, kind: Remote, host: string, share := "") {
         if !eco.valid_name(a.request_name) { notice(a, "Enter the name of the shared folder."); return }
         args = {exe, "--host", host, "request", a.request_name}
     case .Shares: args = {exe, "--host", host, "shares"}
+    case .T3Add: args = {exe, "--host", host, "t3", "add"}
+    case .T3Remove: args = {exe, "--host", host, "t3", "remove"}
     case .None: return
     }
     a.task.process = spawn(a, .Query, args, kind == .Join)
@@ -249,8 +285,9 @@ query :: proc(a: ^App, kind: Remote, host: string, share := "") {
     message := "Connecting..."
     if kind == .Request { message = fmt.tprintf("Waiting for %s to approve %s...", host, a.request_name) }
     if kind == .RequestAgents { message = fmt.tprintf("Waiting for %s to approve agents for %s…", host, share) }
-    if kind == .PC || kind == .Control { message = "Waiting for Full PC access..." }
-    if kind == .View { message = "Waiting for View only access..." }
+    if kind == .PC || kind == .Control { message = fmt.tprintf("Waiting for %s to allow full access…", host) }
+    if kind == .View { message = fmt.tprintf("Waiting for %s to let you watch its screen…", host) }
+    if kind == .T3Add { message = fmt.tprintf("Checking the agents on %s…", host) }
     replace(&a.result, message)
     a.dirty = true
 }
@@ -317,15 +354,28 @@ poll_task :: proc(a: ^App) {
         replace(&a.result, fmt.tprintf("%s   Remote PTY   %s", task.host, output))
     } else if task.kind == .Shares && output == "" { replace(&a.result, "Connected. No folders available.") }
     else if task.kind == .Request { replace(&a.result, "Access approved. Select Use folder to connect.") }
-    else if task.kind == .RequestAgents { notice(a, "Approved. Choose List agents to check availability.") }
+    else if task.kind == .RequestAgents { notice(a, "Approved. Choose Add to T3 Code to use them.") }
+    else if task.kind == .T3Add || task.kind == .T3Remove {
+        replace(&a.result, output)
+        a.t3 = load_t3(a.home)
+        // Restart it so the new computer's limits do not wait for the next refresh.
+        stop(&a.quotas.process)
+        sync_quotas(a)
+        a.refresh = 0
+    }
     else if task.kind == .Control || task.kind == .View {
-        replace(&a.result,"")
-        mode := "view" if task.kind == .View else "control"
-        detach(a,{eco.sibling("eco"),"--host",task.host,"--pc","desktop",mode,"--fps","60","--codec","hevc"})
+        if output == strings.trim_space(eco.RAISING) || strings.has_prefix(output, eco.RAISING) {
+            replace(&a.result, fmt.tprintf("%s allowed it and is applying the change. Connecting…", task.host))
+            replace(&a.connect_host, task.host)
+            a.connect_kind, a.connect_at = task.kind, s.GetTicks()+4000
+        } else {
+            replace(&a.result,"")
+            open_desktop(a, task.kind, task.host)
+        }
     } else if task.kind == .PC {
         if eco.host_cli({"scope",task.host}) != 0 { notice(a,"Could not clear folder selection"); return }
         replace(&a.request_host,"")
-        replace(&a.result,"Full computer access approved.")
+        replace(&a.result,"Full access approved.")
         a.refresh = 0
     }
     else if task.kind == .Pair || task.kind == .Join {

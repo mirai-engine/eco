@@ -163,7 +163,9 @@ agent_cli :: proc(host, share: string, args: []string) -> int {
         if host == "" { return error_exit("use --host NAME") }
         return agent_admin(host, args[1:], share=share)
     }
-    if host == "" || share == REQUEST_PC || (share != "" && args[0] != "acp") {
+    if args[0] == "t3" && len(args) == 2 && args[1] == "serve" && host == "" && share == "" {
+        // Reads the computers to report from t3.conf.
+    } else if host == "" || share == REQUEST_PC || (share != "" && args[0] != "acp" && args[0] != "t3") {
         return error_exit("use --host NAME and, for acp, --share LOCAL_FOLDER")
     }
     prefix, ok := agent_command()

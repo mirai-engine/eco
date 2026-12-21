@@ -26,8 +26,8 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   access revoke CLIENT_PUB SHARE | access list [CLIENT_PUB]
   control status | sessions | pending | reload | approve CODE trusted|guest | deny CODE
   shares                             list authorized share names, rights and seconds left
-  request NAME|--pc|--view           request a folder, Full PC or View only
-  access view CLIENT_PUB revoke
+  request NAME|--pc|--view           request a folder, full access or screen viewing
+  access view CLIENT_PUB allow|revoke
   control allow-share TICKET [once|always] | reject-share TICKET | end-once CLIENT_PUB
   control allow-agents TICKET once|12h|1d|1w|always PROVIDERS usage|no-usage
   control reject-agents TICKET | end-agents CLIENT_PUB
@@ -51,6 +51,7 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
                                      manage LOCAL agents for --host NAME, limit allow to --share NAME
   acp codex|claude|agy               serve ACP for --host NAME, operating on --share LOCAL_FOLDER
   usage [--serve PORT]               T3 subscription limits from --host NAME
+  t3 add|remove                      add the agents of --host NAME to T3 Code on this computer
   tools                              expose the named target over MCP stdio
   ping                               request via the local daemon
   route                              show the active UDP endpoint and ping time
@@ -737,7 +738,7 @@ main :: proc() {
         if !load_relay_settings() { os.exit(error_exit("invalid relay configuration")) }
     }
     switch args[0] {
-    case "agents", "acp", "usage": os.exit(agent_cli(alias, share, args))
+    case "agents", "acp", "usage", "t3": os.exit(agent_cli(alias, share, args))
     case "identity":
         if len(args) != 1 || alias != "" || share != "" { os.exit(error_exit(USAGE)) }
         os.exit(local_identity())

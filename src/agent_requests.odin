@@ -83,7 +83,7 @@ request_agents :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, name: st
         return
     }
     if agent_active(p.peers[i].agents, unix_now()) || link.binding.agent_once.host[0] != 0 {
-        fail_call(stream, call, "agents already approved. List agents or revoke the previous approval first")
+        fail_call(stream, call, "agents already approved. Add them to T3 Code or revoke the previous approval first")
         return
     }
     host, _ := agent_return_host(s, key)

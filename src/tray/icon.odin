@@ -93,8 +93,8 @@ update_icon :: proc(a: ^App) {
     defer s.DestroySurface(surface)
     _ = s.SetWindowIcon(a.window, surface)
     toggle: cstring = "Hide Control Window" if a.visible else "Show Control Window"
-    server: cstring = "Stop Server" if a.server != nil else "Start Server"
-    if a.server == nil && a.status.mode != "" { server = "External Server" }
+    server: cstring = "Stop Allowing Connections" if a.server != nil else "Allow Connections"
+    if a.server == nil && a.status.mode != "" { server = "Managed Elsewhere" }
     for host in icon.hosts { delete(host) }
     clear(&icon.hosts)
     names := make([]cstring, len(a.hosts), context.temp_allocator)

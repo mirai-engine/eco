@@ -77,7 +77,7 @@ parse_status :: proc(text: string) -> (s: Status, ok: bool) {
             s.agent_once[f[1]] = {share = f[2], providers = f[3], no_usage = f[4] == "no-usage"}
         case "once":
             if len(f)!=3 || !hex_id(f[1],64) || !eco.valid_request(f[2]) { return {},false }
-            scope := "Full PC" if f[2]==eco.REQUEST_PC else ("View only" if f[2]==eco.REQUEST_VIEW else f[2])
+            scope := "Full access" if f[2]==eco.REQUEST_PC else ("Watch screen" if f[2]==eco.REQUEST_VIEW else f[2])
             previous := s.once[f[1]]
             s.once[f[1]] = scope if previous=="" else fmt.tprintf("%s, %s",previous,scope)
         case "session":
@@ -172,6 +172,9 @@ poll_control :: proc(a: ^App, now: u64) {
         cn.action, cn.next = false, 0
         a.refresh = 0
         message := "" if string(reply) == "ok\n" else "Request changed, expired or failed"
+        // Let the answer reach the other computer before the restart drops its connection.
+        if a.raise_requested && message == "" { a.raise_at = now+800 }
+        a.raise_requested = false
         if strings.has_prefix(string(reply), "error\t") {
             message = strings.trim_space(string(reply[6:]))
         }
