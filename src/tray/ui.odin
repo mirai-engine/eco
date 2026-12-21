@@ -818,7 +818,7 @@ connect_section :: proc(a: ^App, y0: int, h: eco.Host, busy: bool) -> int {
     folders_label := "Close" if a.request_host==h.name else "Ask for a folder…"
     if commands { button(a,{404,y,144,42},"Open terminal",{kind=.Shell,key=h.name}) }
     else { button(a,{404,y,168,42},folders_label,folders) }
-    y += 50
+    y += 62
     if h.share != "" {
         text(a,{36,y,w-270,34},fmt.tprintf("Terminal and files use only its folder %s.",h.share),muted,0)
         button(a,{w-226,y,190,34},"Stop using folder",{kind=.Scope,key=h.name,value="clear"},accent)
