@@ -1,7 +1,6 @@
 """Run Eco.app as an ordinary Mac app in a disposable home. Shows its window for a few seconds."""
 import os
 from pathlib import Path
-import re
 import socket
 import subprocess
 import tempfile
@@ -27,10 +26,10 @@ def wait(test, seconds=10):
 
 
 def kind(pid):
-    """Foreground has a Dock icon. UIElement only has the menu bar icon."""
-    app = output("lsappinfo", "find", f"pid={pid}").strip()
-    found = app and re.search(r'type="(\w+)"', output("lsappinfo", "info", "-only", "ApplicationType", app))
-    return found[1] if found else ""
+    """A regular app has a Dock icon. An accessory only has the menu bar icon."""
+    script = ('ObjC.import("AppKit"); const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier('
+              f'{pid}); app.isNil() ? "" : ["regular", "accessory", "prohibited"][app.activationPolicy]')
+    return output("osascript", "-l", "JavaScript", "-e", script).strip()
 
 
 def children(pid):
@@ -53,7 +52,7 @@ def main(home):
     app = subprocess.Popen([MACOS / "eco-tray", "--hidden"], env=env)
     try:
         wait(lambda: (state / "control").exists())
-        assert wait(lambda: kind(app.pid)) == "UIElement"
+        assert wait(lambda: kind(app.pid)) == "accessory"
         # Nobody may use the screen, so nothing here can read it.
         time.sleep(2)
         assert children(app.pid) == {"eco"}, children(app.pid)
@@ -61,7 +60,7 @@ def main(home):
         # Opening the app again shows the window and adds the Dock icon to the same process.
         flags = [f for k in ("HOME", "ECO_HOME", "ECO_CONTROL_SOCKET") for f in ("--env", f"{k}={env[k]}")]
         subprocess.run(["open", *flags, APP], check=True)
-        wait(lambda: kind(app.pid) == "Foreground")
+        wait(lambda: kind(app.pid) == "regular")
         assert app.poll() is None
 
         for role, expected in (("trusted", {"eco", "eco-desktop"}), ("guest", {"eco"})):
