@@ -13,7 +13,7 @@ import "core:encoding/endian"
 @(private) ACK_EVERY :: 4 // datagrams after which an acknowledgement does not wait
 @(private) ACK_TICK :: 16e-6 // seconds, the unit of the delay it says
 @(private) PROBE_LONGEST :: 1.0
-@(private) OUTAGE_PROBES :: 3 // unanswered: the path was out, and may be another when it is back
+@(private) CHECK_PROBES :: 3 // unanswered, after which the opener asks whether it is still known
 @(private) FORGOTTEN_SECONDS :: 0.5 // for an answer to come after all
 @(private) CLOSE_SECONDS :: 3.0 // for the Close to be acknowledged
 @(private) QUIET :: 0.5
@@ -303,7 +303,7 @@ peer_send :: proc(p: ^Peer) {
     if p.in_flight > 0 && now >= probe_due(p) {
         p.ping, p.last_probe = true, now
         p.probes += 1
-        if p.opened && p.probes >= OUTAGE_PROBES { check_send(e, p.address, .Check, p.salt, mac_key(p.key)) }
+        if p.opened && p.probes >= CHECK_PROBES { check_send(e, p.address, .Check, p.salt, mac_key(p.key)) }
     }
     if p.in_flight == 0 && now >= quiet_due(p) {
         p.ping = true
@@ -560,7 +560,8 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
 @(private)
 ack_receive :: proc(p: ^Peer, r: ^Reader) -> bool {
     now := p.endpoint.now
-    low, arrival, delay := take_u16(r), u64(take_u16(r)), f64(take_u16(r))*ACK_TICK
+    low, arrival, waited := take_u16(r), u64(take_u16(r)), take_u16(r)
+    delay := f64(waited)*ACK_TICK
     bits, count := runs_read(r) or_return
     if r.failed || p.counter == 0 || arrival > count || arrival > 0 && !arrived(&bits, arrival) { return false }
     last := p.counter-1
@@ -580,7 +581,8 @@ ack_receive :: proc(p: ^Peer, r: ^Reader) -> bool {
             p.late_oldest, p.late_from, p.late_next = p.late_next, p.late_next_from, NOTHING
         }
         if was == .Quiet { continue }
-        if behind == arrival { rtt_sample(p, max(now-sent.time-delay, 1e-6)) }
+        // One that waited for longer than it can say measures nothing.
+        if behind == arrival && waited < max(u16) { rtt_sample(p, max(now-sent.time-delay, 1e-6)) }
         if was == .Lost {
             // It was only late. The window grows to what it needed, so the next is not taken as lost.
             p.stats.packets_lost -= 1
@@ -588,7 +590,6 @@ ack_receive :: proc(p: ^Peer, r: ^Reader) -> bool {
             continue
         }
         p.largest_acked = max(p.largest_acked, n)
-        if p.probes >= OUTAGE_PROBES { congestion_restart(p) }
         p.acked_any, p.probes = true, 0
         resolve(p, n, sent, true)
         congestion_acked(p, sent, &round)

@@ -72,13 +72,6 @@ congestion_init :: proc(p: ^Peer) {
     p.tokens = BBR_START_RATE*PACE_BURST
 }
 
-// What was measured before an outage says nothing about the path after it.
-@(private)
-congestion_restart :: proc(p: ^Peer) {
-    c := &p.congestion
-    c.mode, c.best, c.full_best, c.full_rounds, c.last_rtt = .Start, {}, 0, 0, 0
-}
-
 @(private)
 congestion_sent :: proc(p: ^Peer, sent: ^Sent) {
     c := &p.congestion
