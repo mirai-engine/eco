@@ -439,10 +439,12 @@ a_connection_nobody_reads_is_given_back :: proc(t: ^testing.T) {
 }
 
 // The accepting end crashes and comes back. An end that only waits for a stream learns it in little
-// more than a second, and one that comes back later, soon after. A stranger that asks hears nothing.
+// more than a second, and one that comes back later, soon after, also while its application goes on
+// sending. A stranger that asks hears nothing.
 @(test)
 an_end_that_restarted_is_noticed :: proc(t: ^testing.T) {
-    for away in ([2]f64{0, 6}) {
+    for run in 0..<4 {
+        away, talks := f64(run%2)*6, run >= 2
         w: World
         world_init(&w, 3)
         defer world_destroy(&w)
@@ -454,12 +456,16 @@ an_end_that_restarted_is_noticed :: proc(t: ^testing.T) {
         testing.expect(t, found)
         // It says no goodbye.
         w.endpoints[0].desc.transport.send = proc(data: rawptr, batch: []Datagram) {}
-        for start := w.sim.now; w.sim.now-start < away; { world_step(&w) }
+        for start := w.sim.now; w.sim.now-start < away; { if talks { message_send(w.endpoints[1], a, 0, []u8{1}) }; world_step(&w) }
         endpoint_destroy(w.endpoints[0])
         world_endpoint(&w, 0)
         start := w.sim.now
         event: Event
-        event, found = world_wait(&w, 1, .Disconnected)
+        for found = false; !found && w.sim.now-start < 10; {
+            if talks { message_send(w.endpoints[1], a, 0, []u8{1}) }
+            world_step(&w)
+            event, found = event_find(w.endpoints[1], .Disconnected)
+        }
         testing.expectf(t, found && event.connection == a && event.reason == .Forgotten && w.sim.now-start < 2.5,
             "%v after %.1f s", event.reason, w.sim.now-start)
         testing.expect_value(t, try_connect(&w, {peer = w.keys[0].public}), Disconnect_Reason.None)
@@ -497,7 +503,10 @@ a_dead_path_ends_both_ends_in_time :: proc(t: ^testing.T) {
     a, _, _ := world_connect(t, &w)
     s, _ := stream_open(w.endpoints[1], a)
     stream_write(w.endpoints[1], s, []u8{1})
-    for _ in 0..<5000 { world_step(&w) }
+    for _ in 0..<50_000 {
+        world_step(&w)
+        for e in w.endpoints { testing.expect(t, !connection_ended(e), "fifty silent seconds are no failure") }
+    }
     world_conditions(&w, {loss = 1})
     start, ended := w.sim.now, [2]f64{}
     for w.sim.now-start < 30 {
@@ -536,4 +545,10 @@ a_receiver_that_moved_is_found_again :: proc(t: ^testing.T) {
         }
     }
     testing.expectf(t, stall > 0 && stall < 1, "it stalls for %.2f s", stall)
+}
+
+@(private)
+connection_ended :: proc(e: ^Endpoint) -> bool {
+    _, ended := event_find(e, .Disconnected)
+    return ended
 }

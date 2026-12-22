@@ -99,6 +99,7 @@ Peer :: struct {
     records_from: u64, // the number of the first one
     in_flight: int,
     last_send, last_asked: f64, // any datagram, and one that asks for an acknowledgement
+    last_probe: f64,
     asked_since: f64, // the first of those after the last datagram received
     quiet: f64, // seconds of silence before the next question
     forgotten: f64, // when the other end said it does not know this connection
@@ -286,7 +287,9 @@ peer_wants :: proc(p: ^Peer, small: bool) -> bool {
 @(private)
 probe_due :: proc(p: ^Peer) -> f64 {
     wait := p.rtt+max(4*p.rtt_variance, 0.001)+ACK_DELAY if p.rtt > 0 else 0.2
-    return p.last_asked+min(wait*f64(uint(1) << min(p.probes, 10)), PROBE_LONGEST)
+    // What is sent in vain does not put off the next probe.
+    since := max(p.asked_since, p.last_probe) if peer_waits(p) else p.last_asked
+    return since+min(wait*f64(uint(1) << min(p.probes, 10)), PROBE_LONGEST)
 }
 
 @(private)
@@ -297,7 +300,7 @@ peer_send :: proc(p: ^Peer) {
     p.tokens = min(p.tokens+(now-p.token_time)*p.congestion.rate, max(p.congestion.rate*PACE_BURST, 2*PACKET_BYTES))
     p.token_time = now
     if p.in_flight > 0 && now >= probe_due(p) {
-        p.ping = true
+        p.ping, p.last_probe = true, now
         p.probes += 1
         if p.opened && p.probes >= OUTAGE_PROBES { check_send(e, p.address, .Check, p.salt, mac_key(p.key)) }
     }
