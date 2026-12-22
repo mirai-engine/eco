@@ -55,25 +55,30 @@ introduction_ask :: proc(p: ^Peer) {
 @(private)
 introduce :: proc(p: ^Peer, key: Key) {
     e := p.endpoint
-    if !e.desc.coordinator || p.key == {} { return }
+    if !e.desc.coordinator || p.key == {} || p.state != .Connected { return }
+    found := false
     for slot in e.slots {
         q := slot.peer
         if q == nil || q == p || q.state != .Connected || q.opened || q.key != key { continue }
         introduction_send(p, q)
         introduction_send(q, p)
+        found = true
     }
+    if !found { introduction_send(p, nil, key) }
 }
 
-// Tells p where q is.
+// Tells p where q is, or that nobody with this key is here.
 @(private)
-introduction_send :: proc(p, q: ^Peer) {
+introduction_send :: proc(p, q: ^Peer, absent := Key{}) {
     if p.counter-p.tail >= RECORD_WINDOW { return }
     w := datagram_begin(p)
     if room(&w) < 1+KEY_BYTES+ADDRESS_BYTES+1+ADDRESSES*ADDRESS_BYTES { return }
     put_u8(&w, u8(Frame.Introduced))
-    put_bytes(&w, q.key[:])
-    put_address(&w, q.address)
-    put_addresses(&w, &q.announced)
+    key, address, others := absent, Address{}, Address_List{}
+    if q != nil { key, address, others = q.key, q.address, q.announced }
+    put_bytes(&w, key[:])
+    put_address(&w, address)
+    put_addresses(&w, &others)
     datagram_send(p, &w, false)
 }
 
@@ -91,10 +96,14 @@ introduced :: proc(p: ^Peer, r: ^Reader) -> bool {
     for slot in e.slots {
         q := slot.peer
         if q == nil || q.state != .Connecting || q.key != key || q.handshake.coordinator != peer_handle(p) { continue }
-        before := q.handshake.candidate_count
-        candidate_add(q.handshake, seen)
-        for address in list.items[:list.count] { candidate_add(q.handshake, address) }
-        if q.handshake.candidate_count > before { initiate_send(q) }
+        h := q.handshake
+        if seen.kind == .None { h.denied = .Absent; continue }
+        if h.denied == .Absent { h.denied = .None }
+        h.introduced = true
+        before := h.candidate_count
+        candidate_add(h, seen)
+        for address in list.items[:list.count] { candidate_add(h, address) }
+        if h.candidate_count > before { initiate_send(q) }
     }
     if e.desc.authorize.check == nil { return true }
     punch := [1]u8{u8(Packet.Punch)}

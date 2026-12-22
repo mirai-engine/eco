@@ -12,7 +12,7 @@ import "core:encoding/varint"
 // and which of those before the newest arrived, back to the oldest the other end may still wait
 // for. That goes as the lengths of the runs of arrived and missing ones in turn, so a long transfer
 // with few losses costs a few bytes.
-Packet :: enum u8 { Initiate = 1, Invited, Response, Retry, Denied, Data, Punch }
+Packet :: enum u8 { Initiate = 1, Invited, Response, Retry, Denied, Data, Punch, Check, Unknown }
 
 @(private)
 Frame :: enum u8 {
@@ -25,7 +25,7 @@ Frame :: enum u8 {
     Extension,        // size, bytes
     Addresses,        // this end's own addresses, for a coordinator
     Introduce,        // key: asks a coordinator to introduce the peer of that key
-    Introduced,       // key, its addresses
+    Introduced,       // key, its addresses; none when it is not there
     Close,            // reason, code
 }
 

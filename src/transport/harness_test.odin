@@ -18,8 +18,8 @@ World :: struct {
 @(private) STEP :: 0.001
 
 @(private)
-world_init :: proc(w: ^World, count: int, desc := Endpoint_Desc{}, seed: u64 = 1) {
-    sim_init(&w.sim, count, seed)
+world_init :: proc(w: ^World, count: int, desc := Endpoint_Desc{}, seed: u64 = 1, spare := 0) {
+    sim_init(&w.sim, count+spare, seed) // the spare addresses are for NATs
     w.admitted = true
     for i in 0..<count {
         append(&w.keys, key_pair())
@@ -157,4 +157,63 @@ tap_transport :: proc(tap: ^Tap) -> Transport {
         }
         return count
     }}
+}
+
+// A NAT in front of an endpoint. It gives what the endpoint sends a public address, one for all or
+// with per_destination one for each, and lets in only what comes from where that address has sent to.
+// Nothing reaches the private address.
+@(private)
+Nat :: struct {
+    sim: ^Sim_Network,
+    next: int, // of the public addresses
+    per_destination: bool,
+    mappings: [dynamic]struct { public: int, to: Address, allowed: [dynamic]Address },
+}
+
+@(private)
+nat_init :: proc(nat: ^Nat, w: ^World, i, first: int, per_destination := false) {
+    nat^ = {sim = &w.sim, next = first, per_destination = per_destination}
+    w.endpoints[i].desc.transport = {nat, nat_send, nat_receive}
+}
+
+@(private)
+nat_destroy :: proc(nat: ^Nat) {
+    for m in nat.mappings { delete(m.allowed) }
+    delete(nat.mappings)
+}
+
+// Forgets its mappings, as a router that restarts: the next datagram leaves from a new address.
+@(private)
+nat_rebind :: proc(nat: ^Nat) {
+    for m in nat.mappings { delete(m.allowed) }
+    clear(&nat.mappings)
+}
+
+@(private)
+nat_send :: proc(data: rawptr, batch: []Datagram) {
+    nat := (^Nat)(data)
+    send: for datagram in batch {
+        one := [1]Datagram{datagram}
+        for &m in nat.mappings {
+            if nat.per_destination && m.to != datagram.address { continue }
+            append(&m.allowed, datagram.address)
+            sim_send(&nat.sim.endpoints[m.public], one[:])
+            continue send
+        }
+        append(&nat.mappings, type_of(nat.mappings[0]){public = nat.next, to = datagram.address})
+        append(&nat.mappings[len(nat.mappings)-1].allowed, datagram.address)
+        sim_send(&nat.sim.endpoints[nat.next], one[:])
+        nat.next += 1
+    }
+}
+
+@(private)
+nat_receive :: proc(data: rawptr, batch: []Datagram) -> (count: int) {
+    nat := (^Nat)(data)
+    for &m in nat.mappings {
+        for count < len(batch) && sim_receive(&nat.sim.endpoints[m.public], batch[count:][:1]) == 1 {
+            for address in m.allowed { if address == batch[count].address { count += 1; break } }
+        }
+    }
+    return
 }

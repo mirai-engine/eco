@@ -52,7 +52,7 @@ the_accepting_end_judges_a_proven_key_and_its_claim_before_it_takes_anything :: 
 @(private)
 try_connect :: proc(w: ^World, desc: Connect_Desc, from := 1) -> Disconnect_Reason {
     desc := desc
-    if desc.addresses == nil { desc.addresses = {address_memory(0)} }
+    if desc.addresses == nil && desc.coordinator == 0 { desc.addresses = {address_memory(0)} }
     c, _ := endpoint_connect(w.endpoints[from], desc)
     for _ in 0..<6000 {
         world_step(w)
@@ -73,11 +73,15 @@ only_the_right_key_and_a_live_invitation_connect :: proc(t: ^testing.T) {
     world_conditions(&w, {latency = 0.01})
     secret, wrong := key_pair().private, key_pair().private
     server := w.keys[0].public
-    testing.expect_value(t, try_connect(&w, {peer = w.keys[2].public}), Disconnect_Reason.Connect_Timeout)
+    testing.expect_value(t, try_connect(&w, {peer = w.keys[2].public}), Disconnect_Reason.Wrong_Key)
+    testing.expect_value(t, try_connect(&w, {peer = w.keys[2].public, addresses = {address_memory(2)}}), Disconnect_Reason.None)
+    testing.expect_value(t, try_connect(&w, {peer = server, addresses = {address_memory(9)}}), Disconnect_Reason.Connect_Timeout)
+    w.asked = 0
     testing.expect_value(t, try_connect(&w, {peer = server, secret = secret}), Disconnect_Reason.Connect_Timeout)
     testing.expect_value(t, w.asked, 0)
     endpoint_invite(w.endpoints[0], secret)
     testing.expect_value(t, try_connect(&w, {peer = server, secret = wrong}), Disconnect_Reason.Connect_Timeout)
+    testing.expect_value(t, try_connect(&w, {peer = w.keys[2].public}), Disconnect_Reason.Connect_Timeout)
     testing.expect_value(t, w.asked, 0)
     testing.expect_value(t, try_connect(&w, {peer = server, secret = secret, claim = {5}}, 2), Disconnect_Reason.None)
     testing.expect_value(t, w.asked, 1)

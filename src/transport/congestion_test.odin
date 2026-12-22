@@ -223,19 +223,51 @@ a_bulk_stream_keeps_its_rate_on_paths_that_reorder_or_hold_little :: proc(t: ^te
     }
 }
 
+// Ten seconds without a path, again and again: the stream is back at once each time, at its rate.
 @(test)
 a_bulk_stream_resumes_after_an_outage :: proc(t: ^testing.T) {
     b: Bulk
-    LINK :: 12.5e6
+    LINK :: 2.5e6
     path := Link_Conditions{latency = 0.02, bandwidth = LINK}
     bulk_init(t, &b, 1, path)
     defer bulk_destroy(&b)
-    bulk_run(t, &b, 3)
-    world_conditions(&b.w, {latency = 0.02, loss = 1})
-    bulk_run(t, &b, 5)
-    world_conditions(&b.w, path)
-    bulk_run(t, &b, 3)
-    rate := bulk_run(t, &b, 3)[0]
-    fmt.printfln("3 s after an outage of 5 s: %.0f%% of the link", rate/LINK*100)
-    testing.expect(t, rate > 0.7*LINK, "the stream resumes")
+    for round in 0..<8 {
+        bulk_run(t, &b, 2+f64(round)*0.13)
+        world_conditions(&b.w, {latency = 0.02, loss = 1})
+        bulk_run(t, &b, 10)
+        world_conditions(&b.w, path)
+        back := 0.0
+        for back < 5 && b.received[0] == 0 || back == 0 { back += 0.05; bulk_run(t, &b, 0.05) }
+        rate := bulk_run(t, &b, 2)[0]
+        fmt.printfln("back %.2f s after an outage of 10 s, then %.0f%% of the link", back, rate/LINK*100)
+        testing.expectf(t, back < 1.5, "%.2f s", back)
+        testing.expectf(t, rate > 0.7*LINK, "%.0f%% of the link", rate/LINK*100)
+    }
+}
+
+// Four streams of one connection.
+@(test)
+streams_share_a_connection_evenly :: proc(t: ^testing.T) {
+    w: World
+    LINK :: 12.5e6
+    world_init(&w, 2)
+    defer world_destroy(&w)
+    world_conditions(&w, {latency = 0.02, bandwidth = LINK})
+    a, _, _ := world_connect(t, &w)
+    streams: [4]Stream
+    got: [4]int
+    data := make([]u8, 256 << 10)
+    defer delete(data)
+    for &s in streams { s, _ = stream_open(w.endpoints[1], a) }
+    for start := w.sim.now; w.sim.now-start < 6; {
+        for s in streams { for { if n, _ := stream_write(w.endpoints[1], s, data); n < len(data) { break } } }
+        world_step(&w)
+        for event in w.endpoints[0].events {
+            if event.kind != .Stream { continue }
+            for { n, _ := stream_read(w.endpoints[0], event.stream, data) or_break; if n == 0 { break }; got[event.stream.id/2] += n }
+        }
+    }
+    total := got[0]+got[1]+got[2]+got[3]
+    for n in got { testing.expectf(t, n > total*9/40, "%v", got) }
+    testing.expect(t, f64(total) > 0.7*LINK*6)
 }

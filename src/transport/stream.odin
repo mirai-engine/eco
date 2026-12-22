@@ -385,6 +385,7 @@ stream_resolve :: proc(e: ^Endpoint, p: ^Peer, r: Record, received: bool) {
             break
         }
         s.end_acked ||= r.end
+        if !p.leaving { p.progress = e.now }
         if r.size > 0 { ranges_add(&s.acked, r.offset, to) }
         if len(s.acked) > 0 && s.acked[0].from == s.out.from {
             s.out.from = s.acked[0].to
@@ -404,7 +405,7 @@ stream_resolve :: proc(e: ^Endpoint, p: ^Peer, r: Record, received: bool) {
 stream_event :: proc(e: ^Endpoint, p: ^Peer, s: ^Stream_State) {
     if s.event_update == e.updates { return }
     s.event_update = e.updates
-    append(&e.events, Event{kind = .Stream, connection = peer_handle(p), stream = {peer_handle(p), s.id}})
+    event_push(p, {kind = .Stream, stream = {peer_handle(p), s.id}})
 }
 
 // The stream a frame names, opening it and those before it that have not been heard of. gone: it
@@ -415,13 +416,14 @@ stream_named :: proc(e: ^Endpoint, p: ^Peer, number: u64) -> (s: ^Stream_State, 
     id := u32(number)
     s = p.streams[id]
     if s != nil { return s, false, true }
+    if p.state == .Closing { return nil, true, true }
     if id & 1 == stream_side(p, true) { return nil, true, id >> 1 < p.streams_opened }
     if id >> 1 < p.streams_heard { return nil, true, true }
     if id >> 1 >= p.streams_allowed { return }
     for p.streams_heard <= id >> 1 {
         s = stream_make(e, p, p.streams_heard << 1 | id & 1)
         p.streams_heard += 1
-        append(&e.events, Event{kind = .Opened, connection = peer_handle(p), stream = {peer_handle(p), s.id}})
+        event_push(p, {kind = .Opened, stream = {peer_handle(p), s.id}})
     }
     return s, false, true
 }
@@ -470,7 +472,7 @@ stream_reset_read :: proc(e: ^Endpoint, p: ^Peer, r: ^Reader) -> bool {
     s, gone := stream_named(e, p, number) or_return
     if gone { return true }
     if !s.reset {
-        append(&e.events, Event{kind = .Reset, connection = peer_handle(p), stream = {peer_handle(p), s.id}, code = u32(code)})
+        event_push(p, {kind = .Reset, stream = {peer_handle(p), s.id}, code = u32(code)})
     }
     s.reset, s.reset_due = true, false
     stream_release(e, p, s)

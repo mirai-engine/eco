@@ -2,54 +2,42 @@ package transport
 
 import "core:testing"
 
-// A NAT that lets in only what comes from an address its endpoint has sent to.
-@(private)
-Nat :: struct {
-    tap: Tap,
-    opened: [dynamic]Address,
-}
-
-@(private)
-nat_init :: proc(nat: ^Nat, e: ^Endpoint) {
-    nat.tap = {e.desc.transport, nat, proc(data: rawptr, datagram: ^Datagram) -> bool {
-        append(&(^Nat)(data).opened, datagram.address)
-        return true
-    }, proc(data: rawptr, datagram: ^Datagram) -> bool {
-        for address in (^Nat)(data).opened { if address == datagram.address { return true } }
-        return false
-    }}
-    e.desc.transport = tap_transport(&nat.tap)
-}
-
-// Two peers behind NATs reach each other once a coordinator introduces them, and not before.
+// Two peers behind NATs reach each other once a coordinator introduces them, and not before. Their
+// private addresses, which they also tell, do not help. NATs with an address for each destination
+// leave no way, and the caller hears that and not that nobody answered.
 @(test)
 a_coordinator_opens_the_way_between_two_nats :: proc(t: ^testing.T) {
-    w: World
-    world_init(&w, 3, {coordinator = true, connect_timeout = 1})
-    defer world_destroy(&w)
-    world_conditions(&w, {latency = 0.02, loss = 0.1})
-    nats: [2]Nat
-    defer for nat in nats { delete(nat.opened) }
-    for &nat, i in nats { nat_init(&nat, w.endpoints[i+1]) }
-    listener, client := w.endpoints[1], w.endpoints[2]
-    testing.expect_value(t, try_connect(&w, {peer = w.keys[1].public, addresses = {address_memory(1)}}, 2), Disconnect_Reason.Connect_Timeout)
-    clear(&nats[1].opened)
-    clear(&nats[0].opened)
+    for per_destination in ([2]bool{false, true}) {
+        w: World
+        world_init(&w, 3, {coordinator = true, connect_timeout = 2}, spare = 40)
+        defer world_destroy(&w)
+        world_conditions(&w, {latency = 0.02, loss = 0.1})
+        nats: [2]Nat
+        defer for &nat in nats { nat_destroy(&nat) }
+        for &nat, i in nats { nat_init(&nat, &w, i+1, 3+20*i, per_destination) }
+        there, listener, client := w.keys[1].public, w.endpoints[1], w.endpoints[2]
+        testing.expect_value(t, try_connect(&w, {peer = there, addresses = {address_memory(1)}}, 2), Disconnect_Reason.Connect_Timeout)
 
-    world_connect(t, &w, 1, 0)
-    to_coordinator, _, _ := world_connect(t, &w, 2, 0)
-    stats, _ := connection_stats(client, to_coordinator)
-    testing.expect_value(t, stats.observed, address_memory(2))
-    c, err := endpoint_connect(client, {peer = w.keys[1].public, coordinator = to_coordinator})
-    testing.expect_value(t, err, Error.None)
-    event, found := world_wait(&w, 1, .Connected)
-    testing.expect(t, found && event.peer == w.keys[2].public, "the peers connect")
-    stats, _ = connection_stats(client, c)
-    testing.expect_value(t, stats.address, address_memory(1))
-    _ = listener
-
-    // Nobody of that key is connected to it.
-    testing.expect_value(t, try_connect(&w, {peer = key_pair().public, coordinator = to_coordinator, addresses = {address_memory(0)}}, 2), Disconnect_Reason.Connect_Timeout)
+        a, _, _ := world_connect(t, &w, 1, 0)
+        b, _, _ := world_connect(t, &w, 2, 0)
+        connection_advertise(listener, a, {address_memory(1)})
+        connection_advertise(client, b, {address_memory(2)})
+        testing.expect_value(t, try_connect(&w, {peer = key_pair().public, coordinator = b}, 2), Disconnect_Reason.Absent)
+        start := w.sim.now
+        c, err := endpoint_connect(client, {peer = there, coordinator = b})
+        testing.expect_value(t, err, Error.None)
+        if per_destination {
+            event, found := world_wait(&w, 2, .Disconnected)
+            testing.expect(t, found && event.connection == c && event.reason == .No_Path)
+            continue
+        }
+        event, found := world_wait(&w, 1, .Connected)
+        testing.expect(t, found && event.peer == w.keys[2].public && w.sim.now-start < 1, "the peers connect")
+        stats, _ := connection_stats(client, c)
+        testing.expect_value(t, stats.address, address_memory(nats[0].mappings[0].public))
+        stats, _ = connection_stats(client, b)
+        testing.expect_value(t, stats.observed, address_memory(nats[1].mappings[0].public))
+    }
 }
 
 // The addresses a peer advertises reach the other: the one the coordinator sees may not work.
@@ -115,7 +103,7 @@ only_a_chosen_coordinator_introduces :: proc(t: ^testing.T) {
     }
     // Endpoint 0 is not a coordinator: it introduces nobody.
     world_connect(t, &w, 2, 0)
-    testing.expect_value(t, try_connect(&w, {peer = w.keys[2].public, coordinator = a, addresses = {address_memory(0)}}, 1), Disconnect_Reason.Connect_Timeout)
+    testing.expect_value(t, try_connect(&w, {peer = w.keys[2].public, coordinator = a, addresses = {address_memory(0)}}, 1), Disconnect_Reason.Wrong_Key)
 }
 
 @(test)

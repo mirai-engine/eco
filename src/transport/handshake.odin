@@ -16,7 +16,6 @@ import "core:slice"
 
 @(private)
 Handshake :: struct {
-    salt: u64,
     started, next: f64, // started is negative until the first update
     claim: [CLAIM_BYTES]u8,
     claim_size: int,
@@ -28,6 +27,7 @@ Handshake :: struct {
     candidates: [CANDIDATES]Address,
     candidate_count: int,
     denied: Disconnect_Reason, // why one refused, should nobody accept
+    introduced: bool, // the coordinator said where the peer is
     stamp, cookie: u64,
     retried: bool, // in this interval
     // The Initiate, or the Response at the accepting end; ephemeral is of the Initiate.
@@ -61,12 +61,11 @@ endpoint_connect :: proc(e: ^Endpoint, desc: Connect_Desc) -> (Connection, Error
     if p == nil { return 0, .Full }
     p.state, p.opened, p.key = .Connecting, true, peer
     h := p.handshake
-    crypto.rand_bytes(([^]u8)(&h.salt)[:8])
+    crypto.rand_bytes(([^]u8)(&p.salt)[:8])
     h.secret, h.invited, h.coordinator = desc.secret, desc.secret != {}, desc.coordinator
     h.claim_size = copy(h.claim[:], desc.claim)
     for address in desc.addresses { candidate_add(h, address) }
     if h.candidate_count == 0 && h.coordinator == 0 || !initiate_write(p) {
-        e.slots[p.index].peer = nil
         peer_free(p)
         return 0, .Invalid
     }
@@ -87,7 +86,7 @@ initiate_write :: proc(p: ^Peer) -> bool {
     e, h := p.endpoint, p.handshake
     w := Writer{buffer = h.message[:]}
     put_u8(&w, u8(Packet.Invited if h.invited else Packet.Initiate))
-    put_u64(&w, h.salt)
+    put_u64(&w, p.salt)
     put_u64(&w, e.protocol)
     put_u64(&w, h.stamp)
     put_u64(&w, h.cookie)
@@ -133,7 +132,7 @@ handshake_service :: proc(p: ^Peer) -> bool {
     e, h := p.endpoint, p.handshake
     if h.started < 0 { h.started, h.next = e.now, e.now }
     if e.now-h.started >= e.desc.connect_timeout {
-        peer_drop(p, h.denied if h.denied != .None else .Connect_Timeout)
+        peer_drop(p, h.denied if h.denied != .None else .No_Path if h.introduced else .Connect_Timeout)
         return false
     }
     if p.state == .Connecting && e.now >= h.next {
@@ -163,7 +162,7 @@ handshake_receive :: proc(e: ^Endpoint, packet: Packet, bytes: []u8, from: Addre
     salt := endian.unchecked_get_u64le(bytes[1:])
     for slot in e.slots {
         p := slot.peer
-        if p == nil || p.state != .Connecting || p.handshake.salt != salt { continue }
+        if p == nil || p.state != .Connecting || p.salt != salt { continue }
         h := p.handshake
         if packet == .Response { response_receive(p, bytes, from); return }
         // Nothing proves these two: they only count from an address that was asked.
@@ -232,9 +231,15 @@ initiate_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     }
     body := bytes[:len(bytes)-MAC_BYTES]
     mac := mac_of(&g.mac, body)
-    if crypto.compare_constant_time(mac[:], bytes[len(body):]) != 1 { e.stats.invalid += 1; return }
     r := Reader{rest = bytes[1:]}
     salt, protocol, stamp, cookie := take_u64(&r), take_u64(&r), take_u64(&r), take_u64(&r)
+    if crypto.compare_constant_time(mac[:], bytes[len(body):]) != 1 {
+        e.stats.invalid += 1
+        // Another end of this application was meant. Nothing is said while an invitation is open:
+        // its address is all that a guesser may have.
+        if protocol == e.protocol && e.secret == {} { denied_send(e, from, salt, .Wrong_Key) }
+        return
+    }
     if protocol != e.protocol { denied_send(e, from, salt, .Protocol); return }
     ephemeral := (^Key)(&bytes[INITIATE_HEADER])^
     for slot in e.slots {
@@ -264,7 +269,7 @@ initiate_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     p := peer_make(e)
     if p == nil { denied_send(e, from, salt, .Full); return }
     h := p.handshake
-    p.state, p.address = .Confirming, from
+    p.state, p.address, p.salt = .Confirming, from, salt
     if !invited { noise_peer(&state, &p.key) }
     r = {rest = plain}
     take_setup(&r, p)
@@ -281,7 +286,6 @@ initiate_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     _, status = noise.handshake_write_message(&state, answer[:], h.message[9:RESPONSE_BYTES])
     h.size = RESPONSE_BYTES
     if status != .Handshake_Complete || !noise_keys(&state, &p.secure, false) {
-        e.slots[p.index].peer = nil
         peer_free(p)
         return
     }
@@ -294,7 +298,12 @@ handshake_confirm :: proc(p: ^Peer) -> bool {
     e, h := p.endpoint, p.handshake
     claim := h.claim[:h.claim_size]
     a := e.desc.authorize
-    if !a.check(a.data, p.key, claim) { peer_close(p, .Unauthorized); return false }
+    if !a.check(a.data, p.key, claim) {
+        handshake_free(p)
+        peer_begin(p)
+        peer_leave(p, .Unauthorized)
+        return false
+    }
     copied, _ := slice.clone(claim, e.allocator)
     append(&e.claims, copied)
     handshake_free(p)
@@ -304,10 +313,55 @@ handshake_confirm :: proc(p: ^Peer) -> bool {
 
 @(private)
 peer_connected :: proc(p: ^Peer, claim: []u8) {
-    e := p.endpoint
+    peer_begin(p)
     p.state = .Connected
+    event_push(p, {kind = .Connected, peer = p.key, data = claim})
+}
+
+@(private)
+peer_begin :: proc(p: ^Peer) {
+    e := p.endpoint
+    p.quiet = QUIET
     p.last_receive, p.last_send, p.last_asked, p.token_time = e.now, e.now, e.now, e.now
     p.streams_allowed = u32(e.desc.max_streams)
     congestion_init(p)
-    append(&e.events, Event{kind = .Connected, connection = peer_handle(p), peer = p.key, data = claim})
+}
+
+// An end that restarted has forgotten its connections, and it says nothing about a datagram it cannot
+// open. The opener of a connection that gets no answers sends a Check, which names it. Both this and
+// the answer, an Unknown, end in a MAC that takes the public key of the accepting end, so a stranger
+// does not learn that anyone is there. Somebody on the path could forge an Unknown: it only ends a
+// connection that stays silent.
+@(private)
+check_send :: proc(e: ^Endpoint, to: Address, packet: Packet, salt: u64, key: Key) {
+    key := key
+    w := Writer{buffer = outgoing(e)}
+    put_u8(&w, u8(packet))
+    put_u64(&w, salt)
+    mac := mac_of(&key, w.buffer[:w.used])
+    put_bytes(&w, mac[:])
+    transport_send(e, to, w.used)
+}
+
+@(private)
+check_receive :: proc(e: ^Endpoint, packet: Packet, bytes: []u8, from: Address) {
+    if len(bytes) != 9+MAC_BYTES { e.stats.invalid += 1; return }
+    salt := endian.unchecked_get_u64le(bytes[1:])
+    named: ^Peer
+    for slot in e.slots {
+        if p := slot.peer; p != nil && p.salt == salt && p.opened == (packet == .Unknown) { named = p; break }
+    }
+    if packet == .Unknown && named == nil { return }
+    key := e.guard.mac if packet == .Check else mac_key(named.key)
+    mac := mac_of(&key, bytes[:9])
+    if crypto.compare_constant_time(mac[:], bytes[9:]) != 1 { e.stats.invalid += 1; return }
+    if packet == .Check {
+        if e.desc.authorize.check != nil && (named == nil || named.state == .Ended) { check_send(e, from, .Unknown, salt, key) }
+        return
+    }
+    #partial switch named.state {
+    case .Closing: peer_free(named)
+    case .Connected:
+        if named.forgotten <= named.last_receive { named.forgotten, named.ping = e.now, true }
+    }
 }

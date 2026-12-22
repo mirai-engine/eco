@@ -19,18 +19,23 @@ Error :: enum u8 {
 
 Disconnect_Reason :: enum u8 {
     None,
-    Closed,          // endpoint_disconnect at either end, with its code
-    Timeout,
-    Connect_Timeout, // also a wrong key or invitation, which gets no answer
-    Protocol,        // the other end is another application or version
-    Full,
-    Unauthorized,
+    Closed,          // the other application left with endpoint_disconnect, after all it wrote arrived
+    Timeout,         // the other end stopped answering
+    Forgotten,       // the other end is there and does not know the connection: it restarted
     Protocol_Error,  // the other end sent what cannot be parsed
+    Unauthorized,    // it refused the key, invitation or claim of this end
+    // Of an attempt to connect:
+    Connect_Timeout, // nobody answered: also a wrong secret, which gets no answer
+    Wrong_Key,       // who answered has another key
+    Protocol,        // it is another version of the application or of this package
+    Full,
+    Absent,          // the coordinator knows nobody with that key
+    No_Path,         // the coordinator introduced the peer, and nothing gets through to it
 }
 
 Event_Kind :: enum u8 {
     Connected,    // peer; at the accepting end, data is the claim
-    Disconnected, // reason, code; its streams can be read until the next update
+    Disconnected, // reason, code; what its streams brought can still be read
     Message,      // channel, data
     Opened,       // stream: the other end opened it
     Stream,       // stream: there is more to read, its end, or room to write
@@ -70,9 +75,9 @@ Endpoint_Desc :: struct {
     max_connections: int, // 64
     max_streams: int,     // that the other end of a connection may have open; 64
     stream_bytes: int,    // a stream holds each way at most, and so how much is in flight; 8 MiB
-    timeout: f64,         // seconds of silence that end a connection; 45
+    timeout: f64,         // seconds without an answer that end a connection; 12
     connect_timeout: f64, // 5
-    keepalive: f64,       // seconds of silence both ways after which a connection asks for an answer; 15
+    keepalive: f64,       // seconds of silence after which a connection without streams asks for an answer; 20
     allocator: runtime.Allocator,
 }
 
@@ -126,9 +131,9 @@ endpoint_init :: proc(e: ^Endpoint, desc: Endpoint_Desc) -> bool {
     if d.max_connections == 0 { d.max_connections = 64 }
     if d.max_streams == 0 { d.max_streams = 64 }
     if d.stream_bytes == 0 { d.stream_bytes = 8 << 20 }
-    if d.timeout == 0 { d.timeout = 45 }
+    if d.timeout == 0 { d.timeout = 12 }
     if d.connect_timeout == 0 { d.connect_timeout = 5 }
-    if d.keepalive == 0 { d.keepalive = 15 }
+    if d.keepalive == 0 { d.keepalive = 20 }
     if d.transport.send == nil || d.max_connections < 0 || d.max_connections > 1 << 16 ||
        d.max_streams < 0 || d.max_streams > 1 << 20 || d.stream_bytes < PACKET_BYTES || d.stream_bytes > 1 << 30 ||
        !(d.timeout > 0) || !(d.connect_timeout > 0) || !(d.keepalive > 0) ||
@@ -147,11 +152,13 @@ endpoint_init :: proc(e: ^Endpoint, desc: Endpoint_Desc) -> bool {
     return true
 }
 
-// Ends every connection, telling the other ends.
+// Ends every connection at once, telling the other ends. For what was written to arrive, disconnect them
+// and update until stats.connections is 0.
 endpoint_destroy :: proc(e: ^Endpoint) {
     for slot in e.slots {
         if slot.peer == nil { continue }
-        if slot.peer.state == .Ended { peer_free(slot.peer) } else { peer_close(slot.peer, .Closed, report = false) }
+        if slot.peer.state == .Connected || slot.peer.state == .Closing { peer_goodbye(slot.peer, .Closed) }
+        peer_free(slot.peer)
     }
     transport_flush(e)
     events_clear(e)
@@ -179,7 +186,6 @@ endpoint_update :: proc(e: ^Endpoint, now: f64) -> []Event {
     e.now = max(e.now, now)
     e.updates += 1
     events_clear(e)
-    for &slot in e.slots { if slot.peer != nil && slot.peer.state == .Ended { peer_free(slot.peer); slot.peer = nil } }
     received := 0
     for received < RECEIVE_LIMIT {
         batch: [BATCH]Datagram
@@ -192,8 +198,8 @@ endpoint_update :: proc(e: ^Endpoint, now: f64) -> []Event {
     e.busy = received == RECEIVE_LIMIT
     e.stats.connections = 0
     for slot in e.slots {
-        if slot.peer == nil || slot.peer.state == .Ended || !peer_service(slot.peer) { continue }
-        if slot.peer.state == .Connected { e.stats.connections += 1 }
+        if slot.peer == nil || !peer_service(slot.peer) { continue }
+        if slot.peer.state == .Connected || slot.peer.state == .Closing { e.stats.connections += 1 }
         peer_send(slot.peer)
     }
     transport_flush(e)
@@ -205,18 +211,17 @@ endpoint_update :: proc(e: ^Endpoint, now: f64) -> []Event {
 endpoint_due :: proc(e: ^Endpoint) -> f64 {
     if e.busy { return 0 }
     due := e.now+e.desc.keepalive
-    for slot in e.slots { if slot.peer != nil && slot.peer.state != .Ended { due = min(due, peer_due(slot.peer)) } }
+    for slot in e.slots { if slot.peer != nil { due = min(due, peer_due(slot.peer)) } }
     return max(due-e.now, 0)
 }
 
-// Ends a connection, or an attempt, and tells the other end. This end gets no event. What the other
-// application has not read may be lost: to be sure of it, wait for the other end to finish its side
-// of the stream after reading yours.
+// Leaves a connection or an attempt, or gives back one that ended. The handle is void at once and
+// there is no event. What was written to its streams and its messages still go, and then the other end
+// hears of it: it can read everything before. Reset a stream first to drop what waits in it.
 endpoint_disconnect :: proc(e: ^Endpoint, c: Connection, code: u32 = 0) -> Error {
     p := peer_from(e, c)
-    if p == nil || p.state == .Ended { return .Gone }
-    peer_close(p, .Closed, code, report = false)
-    transport_flush(e)
+    if p == nil { return .Gone }
+    if p.state == .Connected { peer_leave(p, .Closed, code) } else { peer_free(p) }
     return nil
 }
 
@@ -245,7 +250,7 @@ peer_from :: proc(e: ^Endpoint, c: Connection) -> ^Peer {
     index := int(u32(c))
     if index >= len(e.slots) { return nil }
     p := e.slots[index].peer
-    return p if p != nil && peer_handle(p) == c && p.state != .Confirming else nil
+    return p if p != nil && peer_handle(p) == c && p.state != .Confirming && p.state != .Closing else nil
 }
 
 // A peer with a handshake in a free slot. One that waits to be confirmed gives way when none is
@@ -279,6 +284,7 @@ packet_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     switch packet := Packet(bytes[0]); packet {
     case .Data: data_receive(e, bytes, from)
     case .Initiate, .Invited, .Response, .Retry, .Denied: handshake_receive(e, packet, bytes, from)
+    case .Check, .Unknown: check_receive(e, packet, bytes, from)
     case .Punch:
     case: e.stats.invalid += 1
     }
