@@ -287,9 +287,10 @@ peer_wants :: proc(p: ^Peer, small: bool) -> bool {
 @(private)
 probe_due :: proc(p: ^Peer) -> f64 {
     wait := p.rtt+max(4*p.rtt_variance, 0.001)+ACK_DELAY if p.rtt > 0 else 0.2
+    // Once something was heard after the last question, the path is back.
+    if !peer_waits(p) { return p.last_asked+wait }
     // What is sent in vain does not put off the next probe.
-    since := max(p.asked_since, p.last_probe) if peer_waits(p) else p.last_asked
-    return since+min(wait*f64(uint(1) << min(p.probes, 10)), PROBE_LONGEST)
+    return max(p.asked_since, p.last_probe)+min(wait*f64(uint(1) << min(p.probes, 10)), PROBE_LONGEST)
 }
 
 @(private)
