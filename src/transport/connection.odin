@@ -159,7 +159,6 @@ peer_service :: proc(p: ^Peer) -> bool {
     if p.state != .Connected { return handshake_service(p) }
     if e.now-p.last_receive > e.desc.timeout { peer_close(p, .Timeout); return false }
     settle(p)
-    congestion_update(p)
     return true
 }
 
@@ -503,7 +502,6 @@ settle :: proc(p: ^Peer) {
         if !p.acked_any || p.largest_acked < p.tail || p.endpoint.now-sent.time < delay { break }
         sent.state = .Lost
         resolve(p, p.tail, sent, false)
-        congestion_lost(p, sent)
     }
     first := p.records_from+u64(queue.len(p.records))
     if p.tail < p.counter { first = p.sent[p.tail%SENT_WINDOW].first }

@@ -93,9 +93,9 @@ initiate_write :: proc(p: ^Peer) -> bool {
     put_u64(&w, h.cookie)
     noise.handshake_reset(&h.noise)
     if !noise_begin(&h.noise, true, h.message[:INITIATE_HEADER], &e.desc.identity, &p.key, &h.secret) { return false }
-    payload: [LIMITS_BYTES+CLAIM_BYTES]u8
+    payload: [SETUP_BYTES+CLAIM_BYTES]u8
     body := Writer{buffer = payload[:]}
-    put_limits(&body, e)
+    put_setup(&body, p)
     put_bytes(&body, h.claim[:h.claim_size])
     message, status := noise.handshake_write_message(&h.noise, payload[:body.used],
         h.message[w.used:][:KEY_BYTES+(0 if h.invited else KEY_BYTES+TAG_BYTES)+body.used+TAG_BYTES])
@@ -109,13 +109,18 @@ initiate_write :: proc(p: ^Peer) -> bool {
 }
 
 @(private)
-put_limits :: proc(w: ^Writer, e: ^Endpoint) {
+put_setup :: proc(w: ^Writer, p: ^Peer) {
+    e := p.endpoint
+    put_u16(w, u16(p.index))
     put_u32(w, u32(e.desc.stream_bytes))
     put_u32(w, u32(e.desc.max_streams))
 }
 
 @(private)
-take_limits :: proc(r: ^Reader) -> Limits { return {window = u64(take_u32(r)), streams = min(take_u32(r), 1 << 20)} }
+take_setup :: proc(r: ^Reader, p: ^Peer) {
+    p.remote = take_u16(r)
+    p.limits = {window = u64(take_u32(r)), streams = min(take_u32(r), 1 << 20)}
+}
 
 @(private)
 initiate_send :: proc(p: ^Peer) {
@@ -184,12 +189,11 @@ response_receive :: proc(p: ^Peer, bytes: []u8, from: Address) {
     // A failed read spoils the state, and another Response may be the real one.
     state := h.noise
     defer noise.handshake_reset(&state)
-    payload: [LIMITS_BYTES+2+ADDRESS_BYTES]u8
+    payload: [SETUP_BYTES+ADDRESS_BYTES]u8
     _, status := noise.handshake_read_message(&state, bytes[9:], payload[:])
     if status != .Handshake_Complete || !noise_keys(&state, &p.secure, true) { e.stats.invalid += 1; return }
     r := Reader{rest = payload[:]}
-    p.limits = take_limits(&r)
-    p.remote = take_u16(&r)
+    take_setup(&r, p)
     p.observed = take_address(&r)
     p.address = from
     handshake_free(p)
@@ -247,7 +251,7 @@ initiate_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
 
     state: noise.Handshake_State
     defer noise.handshake_reset(&state)
-    payload: [LIMITS_BYTES+CLAIM_BYTES]u8
+    payload: [SETUP_BYTES+CLAIM_BYTES]u8
     if !noise_begin(&state, false, bytes[:INITIATE_HEADER], &e.desc.identity, nil, &e.secret) { return }
     plain, status := noise.handshake_read_message(&state, body[INITIATE_HEADER:], payload[:])
     if status != .Handshake_Pending {
@@ -263,14 +267,13 @@ initiate_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     p.state, p.address = .Confirming, from
     if !invited { noise_peer(&state, &p.key) }
     r = {rest = plain}
-    p.limits = take_limits(&r)
+    take_setup(&r, p)
     h.started, h.ephemeral = e.now, ephemeral
     h.claim_size = copy(h.claim[:], r.rest)
 
-    answer: [LIMITS_BYTES+2+ADDRESS_BYTES]u8
+    answer: [SETUP_BYTES+ADDRESS_BYTES]u8
     w := Writer{buffer = answer[:]}
-    put_limits(&w, e)
-    put_u16(&w, u16(p.index))
+    put_setup(&w, p)
     put_address(&w, from)
     w = {buffer = h.message[:]}
     put_u8(&w, u8(Packet.Response))

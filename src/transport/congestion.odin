@@ -1,83 +1,184 @@
 package transport
 
-import "core:math"
+// BBR (Cardwell et al., version 1): the connection measures the most bytes per second the path
+// delivered in the last rounds and its shortest round trip, sends at that rate and keeps about what
+// the path holds in flight. A loss changes neither, so a link that drops datagrams at random keeps
+// its rate. Every eight round trips it sends a quarter faster for one, to find more, and then
+// slower until no more is in flight than the path holds, as version 2 does: a queue never stays.
+//
+// The start doubles the rate each round until the path shows a queue. BBR alone notices three rounds
+// late, with a long queue built: the round trip that grew ends the start first, as HyStart++
+// (RFC 9406) judges it.
 
-// The rate control of Mirai's net/: doubles until the path shows a queue, then grows by a fixed
-// amount and falls when a queue shows again.
+@(private) BBR_ROUNDS :: 10
+@(private) BBR_START_GAIN :: 2.77
+@(private) BBR_CYCLE :: [8]f64{1.25, 0.75, 1, 1, 1, 1, 1, 1}
+@(private) BBR_WINDOW_GAIN :: 2.0
+@(private) BBR_START_WINDOW_GAIN :: 1.7 // 2 in BBR: the start then queues at most 0.7 of a round trip
+@(private) BBR_MARGIN :: 0.99 // what rounding makes the path look faster than it is
+@(private) BBR_LEAST_WINDOW :: 32*PACKET_BYTES
+@(private) BBR_LEAST_RATE :: 4 << 10
+@(private) BBR_START_RATE :: 1 << 20 // bytes per second until the first round trip is known
+@(private) BBR_ROUND_TRIP_SECONDS :: 10.0 // the shortest round trip is measured anew after these
+@(private) BBR_PROBE_SECONDS :: 0.2
+@(private) HYSTART_SAMPLES :: 8
 
-@(private) Rate_Mark :: struct {}
-@(private) Rate_Round :: struct {}
-
-@(private) CC_START :: 256 << 10
-@(private) CC_LEAST :: 16 << 10
-@(private) CC_MOST :: 1 << 30
-@(private) CC_GROWTH :: 2 << 20
-@(private) CC_QUEUE_DELAY :: 0.02
-@(private) CC_WINDOW :: 60.0
+@(private)
+Bbr_Mode :: enum u8 { Start, Drain, Cruise, Round_Trip }
 
 @(private)
 Congestion :: struct {
-    rate, window: f64,
-    starting, limited: bool,
-    min_rtt, window_min, window_time, time, sum, squares: f64,
-    samples: int,
-    acked, lost, delivered: f64,
+    rate, window: f64, // bytes per second, and bytes in flight
+    mode: Bbr_Mode,
+    delivered: u64, // bytes acknowledged
+    delivered_time, first_sent: f64,
+    idle_until: u64, // delivered when what was sent short of data is acknowledged
+    // The most delivered in each of the last rounds. A round ends when what is sent now is acknowledged.
+    best: [BBR_ROUNDS]f64,
+    round, round_end: u64,
+    full_best: f64,
+    full_rounds: int,
+    min_rtt, min_rtt_time: f64,
+    round_rtt, last_rtt: f64, // the shortest of this round, and of the one before
+    round_samples: int,
+    phase: int,
+    phase_time: f64,
+    probe_end: f64,
+}
+
+// The state when a datagram was sent, from which its acknowledgement measures the delivery rate.
+@(private)
+Rate_Mark :: struct {
+    delivered: u64,
+    delivered_time, first_sent: f64,
+    idle: bool,
+}
+
+// The newest datagram an acknowledgement took.
+@(private)
+Rate_Round :: struct {
+    using mark: Rate_Mark,
+    sent: f64,
+    any: bool,
 }
 
 @(private)
 congestion_init :: proc(p: ^Peer) {
     now := p.endpoint.now
-    p.congestion = {rate = CC_START, window = max(f64), starting = true, window_time = now, time = now}
-    p.tokens = CC_START*PACE_BURST
-}
-@(private)
-congestion_sent :: proc(p: ^Peer, sent: ^Sent) { p.congestion.limited ||= p.tokens <= f64(sent.bytes) }
-@(private)
-congestion_acked :: proc(p: ^Peer, sent: ^Sent, round: ^Rate_Round) {
-    p.congestion.acked += 1
-    p.congestion.delivered += f64(sent.bytes)
-}
-@(private)
-congestion_round :: proc(p: ^Peer, round: ^Rate_Round) {}
-@(private)
-congestion_lost :: proc(p: ^Peer, sent: ^Sent) { p.congestion.lost += 1 }
-@(private)
-congestion_idle :: proc(p: ^Peer) {}
-@(private)
-congestion_rtt :: proc(p: ^Peer, sample: f64) {
-    p.congestion.sum += sample
-    p.congestion.squares += sample*sample
-    p.congestion.samples += 1
+    p.congestion = {rate = BBR_START_RATE, window = BBR_LEAST_WINDOW, delivered_time = now, first_sent = now}
+    p.tokens = BBR_START_RATE*PACE_BURST
 }
 
 @(private)
-congestion_update :: proc(p: ^Peer) {
+congestion_sent :: proc(p: ^Peer, sent: ^Sent) {
     c := &p.congestion
+    if p.in_flight == 0 { c.first_sent, c.delivered_time = sent.time, sent.time }
+    sent.rate = {c.delivered, c.delivered_time, c.first_sent, c.delivered < c.idle_until}
+}
+
+// The connection has nothing more to send: what is in flight does not measure the path.
+@(private)
+congestion_idle :: proc(p: ^Peer) {
+    if !window_full(p) { p.congestion.idle_until = p.congestion.delivered+u64(p.in_flight)+1 }
+}
+
+@(private)
+congestion_acked :: proc(p: ^Peer, sent: ^Sent, round: ^Rate_Round) {
+    c := &p.congestion
+    c.delivered += u64(sent.bytes)
+    c.delivered_time = p.endpoint.now
+    if !round.any || sent.time > round.sent {
+        round^ = {mark = sent.rate, sent = sent.time, any = true}
+    }
+}
+
+@(private)
+congestion_rtt :: proc(p: ^Peer, sample: f64) {
+    c := &p.congestion
+    c.round_rtt = min(c.round_rtt, sample) if c.round_samples > 0 else sample
+    c.round_samples += 1
     now := p.endpoint.now
-    elapsed := now-c.time
-    if elapsed < (max(2*p.rtt, 0.02, 4*PACKET_BYTES/c.rate) if p.rtt > 0 else 0.1) { return }
-    n := f64(c.samples)
-    mean := c.sum/n if n > 0 else 0
-    spread := math.sqrt(max(c.squares-n*mean*mean, 0)/(n-1)/n) if n > 1 else p.rtt_variance
-    if n > 0 {
-        if c.min_rtt == 0 || mean+spread < c.min_rtt { c.min_rtt = mean+spread }
-        if c.window_min == 0 || mean+spread < c.window_min { c.window_min = mean+spread }
+    expired := now-c.min_rtt_time > BBR_ROUND_TRIP_SECONDS
+    if c.min_rtt == 0 || sample <= c.min_rtt || expired {
+        // Half of what the path holds shows the round trip without a queue of this connection's.
+        if c.min_rtt > 0 && expired && sample > c.min_rtt && c.mode == .Cruise {
+            c.mode = .Round_Trip
+            c.probe_end = now+max(BBR_PROBE_SECONDS, p.rtt)
+        }
+        c.min_rtt, c.min_rtt_time = sample, now
     }
-    queued := n > 0 && mean-spread-c.min_rtt > CC_QUEUE_DELAY+2*PACKET_BYTES/c.rate
-    overrun := c.acked+c.lost >= 16 && c.lost > 0.2*(c.acked+c.lost)
-    if queued || overrun {
-        congested := overrun || c.lost > 0.02*(c.acked+c.lost)
-        c.rate = clamp(min(c.rate, c.delivered/elapsed)*(0.7 if congested else 0.8), CC_LEAST, CC_MOST)
-        c.starting = c.delivered/elapsed < CC_LEAST
-        if c.starting { c.rate = CC_START }
-    } else if c.limited && c.acked > 0 {
-        c.rate = min(c.rate*2 if c.starting else c.rate+min(CC_GROWTH*min(elapsed, 1), c.rate/4), CC_MOST)
+}
+
+@(private)
+bandwidth :: proc(c: ^Congestion) -> (best: f64) {
+    for value in c.best { best = max(best, value) }
+    return
+}
+
+// After each acknowledgement that took something.
+@(private)
+congestion_round :: proc(p: ^Peer, round: ^Rate_Round) {
+    c := &p.congestion
+    if !round.any { return }
+    now := p.endpoint.now
+    c.first_sent = round.sent
+    starts := round.delivered >= c.round_end
+    if starts {
+        c.round += 1
+        c.round_end = c.delivered
+        c.best[c.round%BBR_ROUNDS] = 0
+        p.reorder *= 15.0/16
     }
-    if now-c.window_time > CC_WINDOW {
-        if c.window_min > 0 { c.min_rtt = c.window_min }
-        c.window_min, c.window_time = 0, now
+    // Acknowledgements that come together make the path look fast: the slower of sending and
+    // delivering counts.
+    interval := max(round.sent-round.first_sent, now-round.delivered_time)
+    if interval > 0 && interval >= c.min_rtt {
+        rate := f64(c.delivered-round.delivered)/interval
+        if !round.idle || rate > bandwidth(c) { c.best[c.round%BBR_ROUNDS] = max(c.best[c.round%BBR_ROUNDS], rate) }
     }
-    p.reorder -= p.reorder*min(elapsed/8, 1)
-    c.time, c.sum, c.squares, c.samples, c.limited = now, 0, 0, 0, false
-    c.acked, c.lost, c.delivered = 0, 0, 0
+    best := bandwidth(c)
+    hold := best*c.min_rtt
+    switch c.mode {
+    case .Start:
+        queued := c.last_rtt > 0 && c.round_samples >= HYSTART_SAMPLES &&
+            c.round_rtt >= c.last_rtt+clamp(c.last_rtt/8, 0.004, 0.016)
+        if starts && !round.idle {
+            if best >= c.full_best*1.25 { c.full_best, c.full_rounds = best, 0 } else { c.full_rounds += 1 }
+        }
+        if queued || c.full_rounds >= 3 { c.mode = .Drain }
+    case .Drain:
+        if f64(p.in_flight) <= hold { cruise(c, now) }
+    case .Cruise:
+        cycle := BBR_CYCLE
+        gain := cycle[c.phase]
+        elapsed := now-c.phase_time > c.min_rtt
+        if gain > 1 { elapsed &&= f64(p.in_flight) >= gain*hold || round.idle || now-c.phase_time > 2*c.min_rtt }
+        if gain < 1 { elapsed = f64(p.in_flight) <= hold }
+        if elapsed { c.phase, c.phase_time = (c.phase+1)%len(BBR_CYCLE), now }
+    case .Round_Trip:
+        if now >= c.probe_end { cruise(c, now) }
+    }
+    if starts {
+        c.last_rtt = c.round_rtt if c.round_samples >= HYSTART_SAMPLES else 0
+        c.round_samples = 0
+    }
+
+    gain, window_gain := 1.0, BBR_WINDOW_GAIN
+    switch c.mode {
+    case .Start: gain, window_gain = BBR_START_GAIN, BBR_START_WINDOW_GAIN
+    case .Drain: gain = 1/BBR_START_GAIN
+    case .Cruise: cycle := BBR_CYCLE; gain = cycle[c.phase]
+    case .Round_Trip: window_gain = 0.5
+    }
+    if best == 0 {
+        c.rate = BBR_START_GAIN*BBR_LEAST_WINDOW/max(p.rtt, 0.001)
+        return
+    }
+    c.rate = max(gain*best*BBR_MARGIN, BBR_LEAST_RATE)
+    c.window = max(window_gain*hold, BBR_LEAST_WINDOW)
+}
+
+@(private)
+cruise :: proc(c: ^Congestion, now: f64) {
+    c.mode, c.phase, c.phase_time = .Cruise, 2, now
 }

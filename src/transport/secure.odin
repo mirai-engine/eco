@@ -44,9 +44,9 @@ Authorize :: struct {
 @(private) TAG_BYTES :: aegis.TAG_SIZE_128
 @(private) MAC_BYTES :: 16
 @(private) INITIATE_HEADER :: 33 // type, salt, protocol, and the stamp and cookie of a Retry
-@(private) LIMITS_BYTES :: 8 // what an end takes: bytes ahead in a stream, and open streams
-@(private) RESPONSE_BYTES :: 9+KEY_BYTES+LIMITS_BYTES+2+ADDRESS_BYTES+TAG_BYTES
-@(private) INITIATE_LEAST :: INITIATE_HEADER+KEY_BYTES+LIMITS_BYTES+TAG_BYTES+MAC_BYTES
+@(private) SETUP_BYTES :: 10 // the slot of an end, and what it takes: bytes ahead in a stream and open streams
+@(private) RESPONSE_BYTES :: 9+KEY_BYTES+SETUP_BYTES+ADDRESS_BYTES+TAG_BYTES
+@(private) INITIATE_LEAST :: INITIATE_HEADER+KEY_BYTES+SETUP_BYTES+TAG_BYTES+MAC_BYTES
 #assert(RESPONSE_BYTES <= INITIATE_LEAST) // a made-up sender gains nothing
 @(private) COOKIE_SECONDS :: 10
 @(private) REKEY_INTERVAL :: u64(1) << 24
