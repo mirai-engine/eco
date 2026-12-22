@@ -20,7 +20,8 @@ import "core:encoding/endian"
 MESSAGE_BYTES :: 1024 // the largest message outside a stream
 CHANNELS :: 16
 
-@(private) Peer_State :: enum u8 { Connecting, Confirming, Connected }
+// Ended: what arrived can be read until the next update.
+@(private) Peer_State :: enum u8 { Connecting, Confirming, Connected, Ended }
 @(private) Record_Kind :: enum u8 { Chunk, Window, Reset, Streams, Addresses }
 
 // What a datagram carried that must arrive.
@@ -80,6 +81,7 @@ Peer :: struct {
     ack_since: f64, // when the oldest datagram that waits for an acknowledgement came
     ack_now: bool,
     sequenced: [CHANNELS]u64, // one past the datagram of the last message delivered
+    extended: u64, // and of the last read by the extension
 
     // Sending
     counter, tail: u64, // the next datagram, and the oldest not settled
@@ -131,6 +133,7 @@ peer_drop :: proc(p: ^Peer, reason: Disconnect_Reason, code: u32 = 0, report := 
     e := p.endpoint
     if report && p.state != .Confirming {
         append(&e.events, Event{kind = .Disconnected, connection = peer_handle(p), reason = reason, code = code})
+        if p.state == .Connected { p.state = .Ended; return }
     }
     e.slots[p.index].peer = nil
     peer_free(p)
@@ -167,7 +170,7 @@ peer_service :: proc(p: ^Peer) -> bool {
 peer_due :: proc(p: ^Peer) -> f64 {
     e := p.endpoint
     if p.state != .Connected { return handshake_due(p) }
-    due := min(p.last_receive+e.desc.timeout, p.last_send+e.desc.keepalive)
+    due := min(p.last_receive+e.desc.timeout, max(p.last_send, p.last_receive)+e.desc.keepalive)
     if p.ack_count > 0 { due = min(due, p.ack_since+ACK_DELAY) }
     if p.in_flight > 0 {
         due = min(due, probe_due(p))
@@ -205,7 +208,7 @@ peer_send :: proc(p: ^Peer) {
         p.ping = true
         p.probes += 1
     }
-    p.ping ||= now-p.last_send >= e.desc.keepalive
+    p.ping ||= now-max(p.last_send, p.last_receive) >= e.desc.keepalive
     for p.counter-p.tail < SENT_WINDOW-1 {
         full := window_full(p)
         wants := peer_wants(p, full) && p.tokens > 0 && p.counter-p.tail < RECORD_WINDOW
@@ -319,7 +322,7 @@ data_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     if len(bytes) < DATA_HEADER+1+TAG_BYTES { e.stats.invalid += 1; return }
     index := int(bytes[3]) | int(bytes[4]) << 8
     p := e.slots[index].peer if index < len(e.slots) else nil
-    if p == nil || p.state == .Connecting { e.stats.invalid += 1; return }
+    if p == nil || p.state != .Connected && p.state != .Confirming { e.stats.invalid += 1; return }
     // The counter nearest to the newest that has these low bits.
     counter := p.newest+u64(i64(i16(u16(bytes[1]) | u16(bytes[2]) << 8-u16(p.newest))))
     end := len(bytes)-TAG_BYTES
@@ -360,9 +363,9 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
             p.ack_now ||= shift > 1
         }
         p.newest, p.newest_time, p.heard = counter, now, true
+        p.last_arrival, p.last_arrival_time = counter, now
     }
     p.last_receive = now
-    p.last_arrival, p.last_arrival_time = counter, now
     if take_u8(&r) != 0 && !ack_receive(p, &r) { return false }
     asks, skipped := len(r.rest) > 0, false
     for len(r.rest) > 0 {
@@ -390,9 +393,10 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
             bytes := take_bytes(&r, int(take_u16(&r)))
             x := e.desc.extension
             if r.failed || x.read == nil { return false }
-            // Its state goes forward only: what comes late is skipped, and the datagram not
-            // acknowledged.
-            if behind > 0 { skipped = true; continue }
+            // Its state goes forward only: what a newer one overtook is skipped, and the datagram
+            // not acknowledged.
+            if counter+1 < p.extended { skipped = true; continue }
+            p.extended = counter+1
             if !x.read(x.data, peer_handle(p), counter, bytes) { return false }
         case .Addresses:
             take_addresses(&r, &p.announced) or_return
@@ -422,6 +426,7 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
             return true
         }
         arrivals_mark(&p.bits, behind)
+        p.last_arrival, p.last_arrival_time = counter, now
         if p.late_oldest == NOTHING {
             p.late_oldest, p.late_from = counter, p.counter
         } else {

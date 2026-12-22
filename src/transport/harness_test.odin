@@ -1,5 +1,6 @@
 package transport
 
+import "core:container/priority_queue"
 import "core:testing"
 
 // Endpoints on one simulated network that move through time together.
@@ -104,4 +105,56 @@ world_connect :: proc(t: ^testing.T, w: ^World, from := 1, to := 0) -> (opener, 
     }
     ok = testing.expect(t, acceptor != 0, "both ends connect")
     return
+}
+
+// Moves time straight to the next thing that happens, as an event loop does: a datagram arrives or
+// an update is due. Only the endpoints it concerns are updated.
+@(private)
+world_next :: proc(w: ^World, most: f64) -> (updates: int) {
+    next := w.sim.now+most
+    for &endpoint in w.sim.endpoints {
+        if priority_queue.len(endpoint.line.held) > 0 { next = min(next, priority_queue.peek(endpoint.line.held).time) }
+    }
+    for e in w.endpoints { next = min(next, e.now+endpoint_due(e)) }
+    w.sim.now = max(next, w.sim.now)+1e-6
+    for e, i in w.endpoints {
+        arrives := false
+        for &endpoint in w.sim.endpoints {
+            for held in endpoint.line.held.queue { arrives ||= held.time <= w.sim.now && int(held.address.port) == i }
+        }
+        if arrives || len(w.sim.endpoints[i].arrived) > 0 || e.now+endpoint_due(e) <= w.sim.now {
+            endpoint_update(e, w.sim.now)
+            updates += 1
+        } else {
+            events_clear(e)
+        }
+    }
+    return
+}
+
+// A transport that shows each datagram to hook, which may change it and says whether it goes on.
+@(private)
+Tap :: struct {
+    inner: Transport,
+    data: rawptr,
+    sends, receives: proc(data: rawptr, datagram: ^Datagram) -> bool,
+}
+
+@(private)
+tap_transport :: proc(tap: ^Tap) -> Transport {
+    return {tap, proc(data: rawptr, batch: []Datagram) {
+        tap := (^Tap)(data)
+        for &datagram in batch {
+            one := [1]Datagram{datagram}
+            if tap.sends == nil || tap.sends(tap.data, &one[0]) { tap.inner.send(tap.inner.data, one[:]) }
+        }
+    }, proc(data: rawptr, batch: []Datagram) -> int {
+        tap := (^Tap)(data)
+        count := 0
+        for count < len(batch) {
+            if tap.inner.receive(tap.inner.data, batch[count:][:1]) == 0 { break }
+            if tap.receives == nil || tap.receives(tap.data, &batch[count]) { count += 1 }
+        }
+        return count
+    }}
 }

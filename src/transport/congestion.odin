@@ -17,6 +17,7 @@ package transport
 @(private) BBR_START_WINDOW_GAIN :: 1.7 // 2 in BBR: the start then queues at most 0.7 of a round trip
 @(private) BBR_MARGIN :: 0.99 // what rounding makes the path look faster than it is
 @(private) BBR_LEAST_WINDOW :: 32*PACKET_BYTES
+@(private) BBR_QUANTUM :: 0.001 // seconds of the rate in flight besides, for loops that wake each millisecond
 @(private) BBR_LEAST_RATE :: 4 << 10
 @(private) BBR_START_RATE :: 1 << 20 // bytes per second until the first round trip is known
 @(private) BBR_ROUND_TRIP_SECONDS :: 10.0 // the shortest round trip is measured anew after these
@@ -137,7 +138,7 @@ congestion_round :: proc(p: ^Peer, round: ^Rate_Round) {
         if !round.idle || rate > bandwidth(c) { c.best[c.round%BBR_ROUNDS] = max(c.best[c.round%BBR_ROUNDS], rate) }
     }
     best := bandwidth(c)
-    hold := best*c.min_rtt
+    hold := best*(c.min_rtt+BBR_QUANTUM)
     switch c.mode {
     case .Start:
         queued := c.last_rtt > 0 && c.round_samples >= HYSTART_SAMPLES &&

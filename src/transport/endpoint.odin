@@ -30,7 +30,7 @@ Disconnect_Reason :: enum u8 {
 
 Event_Kind :: enum u8 {
     Connected,    // peer; at the accepting end, data is the claim
-    Disconnected, // reason, code
+    Disconnected, // reason, code; its streams can be read until the next update
     Message,      // channel, data
     Opened,       // stream: the other end opened it
     Stream,       // stream: there is more to read, its end, or room to write
@@ -55,7 +55,7 @@ Extension :: struct {
     // Puts bytes in the datagram of this number and returns how many. It is called for datagram
     // after datagram from extension_send until it returns 0.
     write: proc(data: rawptr, c: Connection, number: u64, out: []u8) -> int,
-    // In the order sent; what comes late is lost. False ends the connection.
+    // In the order sent; one that a newer one overtook is lost. False ends the connection.
     read: proc(data: rawptr, c: Connection, number: u64, bytes: []u8) -> bool,
     resolved: proc(data: rawptr, c: Connection, number: u64, received: bool),
 }
@@ -72,7 +72,7 @@ Endpoint_Desc :: struct {
     stream_bytes: int,    // a stream holds each way at most, and so how much is in flight; 8 MiB
     timeout: f64,         // seconds of silence that end a connection; 45
     connect_timeout: f64, // 5
-    keepalive: f64,       // seconds without sending after which a connection asks for an answer; 15
+    keepalive: f64,       // seconds of silence both ways after which a connection asks for an answer; 15
     allocator: runtime.Allocator,
 }
 
@@ -149,7 +149,10 @@ endpoint_init :: proc(e: ^Endpoint, desc: Endpoint_Desc) -> bool {
 
 // Ends every connection, telling the other ends.
 endpoint_destroy :: proc(e: ^Endpoint) {
-    for slot in e.slots { if slot.peer != nil { peer_close(slot.peer, .Closed) } }
+    for slot in e.slots {
+        if slot.peer == nil { continue }
+        if slot.peer.state == .Ended { peer_free(slot.peer) } else { peer_close(slot.peer, .Closed, report = false) }
+    }
     transport_flush(e)
     events_clear(e)
     delete(e.events)
@@ -176,6 +179,7 @@ endpoint_update :: proc(e: ^Endpoint, now: f64) -> []Event {
     e.now = max(e.now, now)
     e.updates += 1
     events_clear(e)
+    for &slot in e.slots { if slot.peer != nil && slot.peer.state == .Ended { peer_free(slot.peer); slot.peer = nil } }
     received := 0
     for received < RECEIVE_LIMIT {
         batch: [BATCH]Datagram
@@ -188,7 +192,7 @@ endpoint_update :: proc(e: ^Endpoint, now: f64) -> []Event {
     e.busy = received == RECEIVE_LIMIT
     e.stats.connections = 0
     for slot in e.slots {
-        if slot.peer == nil || !peer_service(slot.peer) { continue }
+        if slot.peer == nil || slot.peer.state == .Ended || !peer_service(slot.peer) { continue }
         if slot.peer.state == .Connected { e.stats.connections += 1 }
         peer_send(slot.peer)
     }
@@ -201,15 +205,16 @@ endpoint_update :: proc(e: ^Endpoint, now: f64) -> []Event {
 endpoint_due :: proc(e: ^Endpoint) -> f64 {
     if e.busy { return 0 }
     due := e.now+e.desc.keepalive
-    for slot in e.slots { if slot.peer != nil { due = min(due, peer_due(slot.peer)) } }
+    for slot in e.slots { if slot.peer != nil && slot.peer.state != .Ended { due = min(due, peer_due(slot.peer)) } }
     return max(due-e.now, 0)
 }
 
-// Ends a connection, or an attempt, and tells the other end. What was not acknowledged may be lost:
-// see Connection_Stats.unacknowledged. This end gets no event.
+// Ends a connection, or an attempt, and tells the other end. This end gets no event. What the other
+// application has not read may be lost: to be sure of it, wait for the other end to finish its side
+// of the stream after reading yours.
 endpoint_disconnect :: proc(e: ^Endpoint, c: Connection, code: u32 = 0) -> Error {
     p := peer_from(e, c)
-    if p == nil { return .Gone }
+    if p == nil || p.state == .Ended { return .Gone }
     peer_close(p, .Closed, code, report = false)
     transport_flush(e)
     return nil

@@ -156,7 +156,7 @@ stream_find :: proc(e: ^Endpoint, stream: Stream) -> (p: ^Peer, s: ^Stream_State
 // is room again.
 stream_write :: proc(e: ^Endpoint, stream: Stream, bytes: []u8) -> (count: int, err: Error) {
     p, s := stream_find(e, stream)
-    if s == nil || s.finished { return 0, .Gone }
+    if s == nil || s.finished || p.state != .Connected { return 0, .Gone }
     count = min(len(bytes), e.desc.stream_bytes-int(s.out.to-s.out.from))
     s.wants_room ||= count < len(bytes)
     if count == 0 { return }
@@ -206,7 +206,7 @@ stream_reset :: proc(e: ^Endpoint, stream: Stream, code: u32 = 0) -> Error {
 // tells when to try again.
 stream_send_message :: proc(e: ^Endpoint, stream: Stream, bytes: []u8) -> Error {
     p, s := stream_find(e, stream)
-    if s == nil || s.finished { return .Gone }
+    if s == nil || s.finished || p.state != .Connected { return .Gone }
     // The other end reads it once it holds it whole.
     if len(bytes)+4 > min(e.desc.stream_bytes, int(p.limits.window)) { return .Too_Large }
     if len(bytes)+4 > e.desc.stream_bytes-int(s.out.to-s.out.from) { s.wants_room = true; return .Full }
@@ -220,7 +220,7 @@ stream_send_message :: proc(e: ^Endpoint, stream: Stream, bytes: []u8) -> Error 
 // The next message once it is whole. Too_Large: it does not fit in buffer and was not taken. end:
 // the other end finished after the last message.
 stream_read_message :: proc(e: ^Endpoint, stream: Stream, buffer: []u8) -> (message: []u8, ok, end: bool, err: Error) {
-    _, s := stream_find(e, stream)
+    p, s := stream_find(e, stream)
     if s == nil || s.end_read { return nil, false, false, .Gone }
     ready := stream_readable_bytes(s)
     if ready == 0 {
@@ -234,11 +234,9 @@ stream_read_message :: proc(e: ^Endpoint, stream: Stream, buffer: []u8) -> (mess
     size := int(endian.unchecked_get_u32le(header[:]))
     if size > len(buffer) || size+4 > e.desc.stream_bytes { return nil, false, false, .Too_Large }
     if ready < size+4 { return }
-    p := peer_from(e, stream.connection)
-    stream_consume(e, p, s, 4)
-    parts = ring_parts(&s.into, s.into.from, size)
+    parts = ring_parts(&s.into, s.into.from+4, size)
     copy(buffer[copy(buffer, parts[0]):], parts[1])
-    stream_consume(e, p, s, size)
+    stream_consume(e, p, s, 4+size)
     return buffer[:size], true, false, nil
 }
 
