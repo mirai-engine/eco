@@ -448,6 +448,19 @@ the other computer and enter the code at the prompt. `eco join NAME LAN_PORT` ov
 the default name and destination port. Approve the matching request in Eco Control.
 Use `eco invite cancel` to withdraw the invitation. `ECO_LAN=0` disables LAN discovery.
 
+**Tailscale**: Connect both computers to the same tailnet. Open **Devices → Pair computer →
+Tailscale** (or **Use Tailscale** when the local server is off). Select an online computer,
+check the proposed alias and port (default UDP 8443), then pair and compare the digits.
+For two-way access, enable the managed server on both computers. The tailnet and firewalls
+must allow the required UDP traffic. Neither Tailscale Serve nor a public port is required.
+Eco permissions still apply separately for each direction.
+
+The picker reads local `tailscale status --json` on demand. It lists online peers with
+a Tailscale IPv4 address, including devices that may not have Eco installed. It stores
+the selected address through ordinary pairing. It does not install Tailscale, automatically
+move existing LAN pairings, or switch routes. If the CLI is not in a standard location,
+use **IP address** with the device's Tailscale IPv4 address and Eco port.
+
 For manual pairing select **IP address** and enter an alias and a reachable numeric
 IP:port. Compare the digits and choose **Pair both ways**. Each PC uses its server identity
 in both directions and saves the new peer as a guest. The return address uses the observed

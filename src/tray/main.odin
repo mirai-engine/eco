@@ -61,6 +61,7 @@ App :: struct {
     request_host, request_name: string,
     invite_input: string,
     pair_mode: int,
+    tail: Tail_Discovery,
     host, draft_address, draft_path: string,
     adding, custom, settings: bool,
     confirm: Confirm,
@@ -242,6 +243,7 @@ run :: proc(a: ^App) {
     defer stop(&a.quotas.process)
     defer stop(&a.asking.process)
     defer stop(&a.checking.process)
+    defer tail_clear(&a.tail)
     defer stop_server(a)
     if a.cfg.server { start_server(a) }
     a.t3 = load_t3(a.home)
@@ -256,6 +258,7 @@ run :: proc(a: ^App) {
         }
         watch_children(a)
         poll_task(a)
+        poll_tail(a, now)
         poll_control(a, now)
         apply_later(a, now)
         poll_allowed(a, now)

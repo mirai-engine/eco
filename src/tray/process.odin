@@ -8,7 +8,7 @@ import "core:strings"
 import s "vendor:sdl3"
 import eco ".."
 
-Child :: enum {Server, Helper, Query, Detached}
+Child :: enum {Server, Helper, Query, Detached, Tailscale}
 Remote :: enum {None, Pair, Join, Shares, Agent, Request, PC, Control, View, DiscoverAgents, RequestAgents, T3Add, T3Remove}
 Task :: struct {
     process: ^s.Process,
@@ -41,6 +41,8 @@ spawn :: proc(a: ^App, kind: Child, args: []string, with_input := false) -> ^s.P
            !s.SetEnvironmentVariable(env, "ECO_POLICY", z(eco.policy_path()), true) ||
            !s.SetEnvironmentVariable(env, "ECO_DESKTOP_SOCKET", z(desktop), true) { return nil }
     case .Helper:
+    case .Tailscale:
+        if !s.SetNumberProperty(props, s.PROP_PROCESS_CREATE_STDOUT_NUMBER, i64(s.ProcessIO.STDIO_APP)) { return nil }
     case .Query:
         if !s.SetNumberProperty(props, s.PROP_PROCESS_CREATE_STDOUT_NUMBER, i64(s.ProcessIO.STDIO_APP)) ||
            !s.SetBooleanProperty(props, s.PROP_PROCESS_CREATE_STDERR_TO_STDOUT_BOOLEAN, true) { return nil }

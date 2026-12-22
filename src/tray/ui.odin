@@ -730,12 +730,21 @@ remote_page :: proc(a: ^App, y0: int) -> int {
         both := a.server != nil && a.status.mode != ""
         if both {
             if a.status.invitation == "" && a.status.pending.code == "" && !busy {
-                segment(a, {36, y, w-72, 44}, {"Create code", "Enter code", "IP address"}, a.pair_mode, .PairMode)
+                segment(a, {36, y, w-72, 44}, {"Create code", "Enter code", "IP address", "Tailscale"}, a.pair_mode, .PairMode)
                 y += 68
             }
+            if a.pair_mode == 3 && a.status.invitation == "" && a.status.pending.code == "" { return tail_page(a,y) }
             if a.pair_mode != 2 || a.status.invitation != "" || a.status.pending.code != "" {
                 y = pair_by_code(a, y, busy)
             }
+        }
+        if !both && !busy {
+            if a.pair_mode == 3 {
+                button(a,{36,y,182,38},"Use IP address",{kind=.PairMode,index=2})
+                return tail_page(a,y+56)
+            }
+            button(a,{36,y,182,38},"Use Tailscale",{kind=.PairMode,index=3})
+            y += 56
         }
         if !both || a.pair_mode == 2 && a.status.invitation == "" && a.status.pending.code == "" {
             text(a, {36, y, 140, 42}, "Name", muted)
