@@ -552,3 +552,31 @@ connection_ended :: proc(e: ^Endpoint) -> bool {
     _, ended := event_find(e, .Disconnected)
     return ended
 }
+
+// A datagram arrives, its acknowledgement is lost and the path goes out for longer than an
+// acknowledgement can say that it waited. The one that comes at last is no measure of the path.
+@(test)
+an_outage_is_not_a_round_trip :: proc(t: ^testing.T) {
+    w: World
+    world_init(&w, 2)
+    defer world_destroy(&w)
+    path := Link_Conditions{latency = 0.02}
+    world_conditions(&w, path)
+    a, b, _ := world_connect(t, &w)
+    s, _ := stream_open(w.endpoints[1], a)
+    for _ in 0..<200 { world_step(&w) }
+    stream_write(w.endpoints[1], s, []u8{1})
+    _, found := world_wait(&w, 0, .Stream)
+    testing.expect(t, found)
+    world_conditions(&w, {loss = 1})
+    for _ in 0..<3000 { world_step(&w) }
+    world_conditions(&w, path)
+    message_send(w.endpoints[0], b, 0, []u8{1})
+    longest := 0.0
+    for _ in 0..<200 {
+        world_step(&w)
+        stats, _ := connection_stats(w.endpoints[1], a)
+        longest = max(longest, stats.rtt)
+    }
+    testing.expectf(t, longest > 0 && longest < 0.1, "%.0f ms", longest*1e3)
+}
