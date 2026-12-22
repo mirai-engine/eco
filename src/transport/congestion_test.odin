@@ -109,8 +109,10 @@ load_check :: proc(t: ^testing.T, load: Load, share: f64) {
         testing.expectf(t, delays_mean(delays) < 0.030, "%s: a message takes %.1f ms beyond the path", load.name, delays_mean(delays)*1e3)
         testing.expectf(t, delays.worst < 0.100, "%s: the worst message takes %.0f ms beyond the path", load.name, delays.worst*1e3)
     }
-    // In order, one lost holds back those after it for a round trip: at 240 ms that alone passes 30.
-    if load.rtt < 0.2 { testing.expectf(t, delays_mean(r.reliable) < 0.030, "%s: a message on a stream takes %.1f ms beyond the path", load.name, delays_mean(r.reliable)*1e3) }
+    // In order, one lost holds back those behind it for a round trip: that has no bound of 30 ms.
+    if load.loss == 0 {
+        testing.expectf(t, delays_mean(r.reliable) < 0.030, "%s: a message on a stream takes %.1f ms beyond the path", load.name, delays_mean(r.reliable)*1e3)
+    }
 }
 
 @(test)
@@ -286,4 +288,47 @@ streams_share_a_connection_evenly :: proc(t: ^testing.T) {
     total := got[0]+got[1]+got[2]+got[3]
     for n in got { testing.expectf(t, n > total*9/40, "%v", got) }
     testing.expect(t, f64(total) > 0.7*LINK*6)
+}
+
+// A keystroke does not wait for the turns of twelve bulk streams, 5 ms each on this link.
+@(test)
+a_small_write_goes_before_the_bulk_streams :: proc(t: ^testing.T) {
+    w: World
+    LINK :: 250e3
+    world_init(&w, 2)
+    defer world_destroy(&w)
+    world_conditions(&w, {latency = 0.02, bandwidth = LINK})
+    a, _, _ := world_connect(t, &w)
+    e := w.endpoints[1]
+    streams: [12]Stream
+    for &s in streams { s, _ = stream_open(e, a) }
+    keys, _ := stream_open(e, a)
+    data: [32 << 10]u8
+    delays: Delays
+    next := w.sim.now+3
+    for end := w.sim.now+13; w.sim.now < end; {
+        for s in streams { stream_write(e, s, data[:]) }
+        if w.sim.now >= next {
+            next += 0.1
+            stamp := w.sim.now
+            stream_send_message(e, keys, ([^]u8)(&stamp)[:8])
+        }
+        world_step(&w)
+        for event in w.endpoints[0].events {
+            if event.kind != .Stream { continue }
+            if event.stream.id != keys.id {
+                for { n, _ := stream_read(w.endpoints[0], event.stream, data[:]) or_break; if n == 0 { break } }
+                continue
+            }
+            stamp: f64
+            for {
+                _, ok, _ := stream_read_message(w.endpoints[0], event.stream, ([^]u8)(&stamp)[:8]) or_break
+                if !ok { break }
+                delays_add(&delays, w.sim.now-stamp-0.02)
+            }
+        }
+    }
+    fmt.printfln("a keystroke beside 12 bulk streams at 2 Mbit/s: +%.1f ms mean, +%.0f worst", delays_mean(delays)*1e3, delays.worst*1e3)
+    testing.expect(t, delays.count > 90)
+    testing.expectf(t, delays_mean(delays) < 0.035, "%.1f ms", delays_mean(delays)*1e3)
 }

@@ -129,6 +129,7 @@ if [ "${1:-}" = test ]; then
     if [ "$#" -eq 0 ]; then
         tray_build test -out:bin/eco-tray-tests
         "${ODIN:-odin}" test src/desktop_wire
+        "${ODIN:-odin}" test src/transport -o:minimal
         if [ "$(uname -s)" = Linux ] && command -v pkg-config >/dev/null &&
            pkg-config --exists x11 xext xtst xrandr xfixes; then
             desktop_library

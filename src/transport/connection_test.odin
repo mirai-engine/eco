@@ -210,7 +210,14 @@ the_time_an_update_is_due_is_never_late :: proc(t: ^testing.T) {
     }
     testing.expectf(t, f64(got) > 0.8*LINK*10, "%.0f%% of the link", f64(got)/LINK/10*100)
     // A single datagram lost with nothing behind it is found by the probe.
-    for _ in 0..<3 { world_step(&w, 1) }
+    for {
+        stats, _ := connection_stats(w.endpoints[1], a)
+        if stats.unacknowledged == 0 { break }
+        world_next(&w, 1)
+        for event in w.endpoints[0].events {
+            if event.kind == .Stream { for { n, _ := stream_read(w.endpoints[0], event.stream, data) or_break; if n == 0 { break } } }
+        }
+    }
     world_conditions(&w, {loss = 1})
     end := w.sim.now+0.001
     message_send(w.endpoints[1], a, 0, []u8{9})

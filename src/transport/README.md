@@ -11,28 +11,31 @@ endpoint_init(&e, {transport = udp_transport(&udp), protocol = "eco 1", identity
 events := endpoint_update(&e, now)                // receives, sends; valid until the next update
 wait := endpoint_due(&e)                          // seconds until update is needed: poll udp.socket
                                                   // with your other handles, or udp_wait / udp_wake
-
 c, err := endpoint_connect(&e, {peer = key, claim = bytes, addresses = list})
-endpoint_disconnect(&e, c, code)
+endpoint_disconnect(&e, c, code)                  // after what was written to it arrives
 message_send(&e, c, channel, bytes, .Unreliable)  // or .Sequenced: only the newest matters
 s, err := stream_open(&e, c)                      // either end, at any time
 n, err := stream_write(&e, s, bytes)              // takes what fits; a .Stream event says there is room
 n, end, err := stream_read(&e, s, buffer)         // end: the other end finished and all was read
 stream_finish(&e, s); stream_reset(&e, s, code)   // half-close; abort both directions
+stream_send_message(&e, s, bytes); stream_read_message(&e, s, buffer)
 ```
 
-Events: `Connected` (peer key and claim), `Disconnected`, `Message`, `Opened`, `Stream` (read or write
-again) and `Reset`. A stream is released once both ends finished and its data was read, or on reset.
-Reliable messages are a length and bytes on a stream: `stream_send_message`, `stream_read_message`.
-
-- **Handshakes.** Noise IK against a pinned key. With `endpoint_invite(&e, secret)` on one end and
-  `secret` in the connect, Noise NKpsk0. `check(peer, claim)` runs once the client proved it holds its
-  keys. No application data is taken before it accepts. A claim is up to 512 bytes.
+- **Events:** `Connected` (peer key, claim), `Disconnected` (reason, code), `Message`, `Opened`,
+  `Stream` (read or write again) and `Reset`. After `Disconnected` what arrived can still be read.
+- **Reasons:** `Closed` means the other application left and all it wrote arrived. `Timeout` (12 s
+  without an answer) and `Forgotten` (it restarted, noticed in about a second) are failures. An
+  attempt ends in `Connect_Timeout`, `Wrong_Key`, `Protocol`, `Full`, `Absent` or `No_Path`. A
+  refused key is told once it is proven, so the opener hears `Connected` and then `Unauthorized`.
+- **Handshakes:** Noise IK against a pinned key. With `endpoint_invite(&e, secret)` on one end and
+  `secret` in the connect, Noise NKpsk0. `check(peer, claim)` runs once the client proved it holds
+  its keys, and no application data is taken before it accepts. A claim is up to 512 bytes. While an
+  invitation is open, who lacks the key hears nothing; otherwise it hears `Wrong_Key`.
 - **Flow control** is per stream: a reader that stops holds back its stream only.
-- **Introduction.** A coordinator is an endpoint with `coordinator = true` that both peers connect to.
-  `connection_advertise` gives it the LAN, mapped and IPv6 addresses. Naming its connection in a
-  connect makes it send each peer the other's addresses, and both open their NAT. `stats.observed`
-  is the address the other end sees, which replaces a UDP echo.
+- **Introduction:** a coordinator is an endpoint with `coordinator = true` that both peers connect to.
+  `connection_advertise` gives it the LAN, mapped (`mapping_start`) and IPv6 addresses. Naming its
+  connection in a connect makes it send each peer the other's addresses, and both open their NAT.
+  `stats.observed` is the address the other end sees, which replaces a UDP echo.
 - **Extension** is the boundary for replication: `write`, `read` and `resolved` add bytes to the
   datagrams of a connection and hear which arrived.
 
