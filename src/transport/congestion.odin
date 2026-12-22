@@ -1,5 +1,7 @@
 package transport
 
+import "core:math/rand"
+
 // BBR (Cardwell et al., version 1): the connection measures the most bytes per second the path
 // delivered in the last rounds and its shortest round trip, sends at that rate and keeps about what
 // the path holds in flight. A loss changes neither, so a link that drops datagrams at random keeps
@@ -70,6 +72,13 @@ congestion_init :: proc(p: ^Peer) {
     p.tokens = BBR_START_RATE*PACE_BURST
 }
 
+// What was measured before an outage says nothing about the path after it.
+@(private)
+congestion_restart :: proc(p: ^Peer) {
+    c := &p.congestion
+    c.mode, c.best, c.full_best, c.full_rounds, c.last_rtt = .Start, {}, 0, 0, 0
+}
+
 @(private)
 congestion_sent :: proc(p: ^Peer, sent: ^Sent) {
     c := &p.congestion
@@ -128,6 +137,14 @@ congestion_round :: proc(p: ^Peer, round: ^Rate_Round) {
         c.round += 1
         c.round_end = c.delivered
         c.best[c.round%BBR_ROUNDS] = 0
+        // A queue that lasted a whole round says the link is full: only the last rate is this
+        // connection's part of it. Connections that kept their best of before would claim more than
+        // there is, and what overflows takes most from the smallest.
+        if c.mode == .Cruise && c.round_samples >= HYSTART_SAMPLES && c.round_rtt > c.min_rtt+queue_shown(c.min_rtt) {
+            last := c.best[(c.round-1)%BBR_ROUNDS]
+            c.best = {}
+            c.best[(c.round-1)%BBR_ROUNDS] = last
+        }
         p.reorder *= 15.0/16
     }
     // Acknowledgements that come together make the path look fast: the slower of sending and
@@ -142,7 +159,7 @@ congestion_round :: proc(p: ^Peer, round: ^Rate_Round) {
     switch c.mode {
     case .Start:
         queued := c.last_rtt > 0 && c.round_samples >= HYSTART_SAMPLES &&
-            c.round_rtt >= c.last_rtt+clamp(c.last_rtt/8, 0.004, 0.016)
+            c.round_rtt >= c.last_rtt+queue_shown(c.last_rtt)
         if starts && !round.idle {
             if best >= c.full_best*1.25 { c.full_best, c.full_rounds = best, 0 } else { c.full_rounds += 1 }
         }
@@ -179,7 +196,14 @@ congestion_round :: proc(p: ^Peer, round: ^Rate_Round) {
     c.window = max(window_gain*hold, BBR_LEAST_WINDOW)
 }
 
+// How much longer a round trip is when it waits in a queue, by HyStart++.
+@(private)
+queue_shown :: proc(rtt: f64) -> f64 { return clamp(rtt/8, 0.004, 0.016) }
+
 @(private)
 cruise :: proc(c: ^Congestion, now: f64) {
-    c.mode, c.phase, c.phase_time = .Cruise, 2, now
+    // Connections that share a path and look for more together would never even out. Any phase but
+    // the one that drains.
+    phase := rand.int_max(len(BBR_CYCLE)-1)
+    c.mode, c.phase, c.phase_time = .Cruise, phase+1 if phase > 0 else 0, now
 }

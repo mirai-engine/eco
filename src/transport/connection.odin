@@ -13,7 +13,7 @@ import "core:encoding/endian"
 @(private) ACK_EVERY :: 4 // datagrams after which an acknowledgement does not wait
 @(private) ACK_TICK :: 16e-6 // seconds, the unit of the delay it says
 @(private) PROBE_LONGEST :: 1.0
-@(private) CHECK_PROBES :: 3 // unanswered, after which the opener asks whether it is still known
+@(private) OUTAGE_PROBES :: 3 // unanswered: the path was out, and may be another when it is back
 @(private) FORGOTTEN_SECONDS :: 0.5 // for an answer to come after all
 @(private) CLOSE_SECONDS :: 3.0 // for the Close to be acknowledged
 @(private) QUIET :: 0.5
@@ -299,7 +299,7 @@ peer_send :: proc(p: ^Peer) {
     if p.in_flight > 0 && now >= probe_due(p) {
         p.ping = true
         p.probes += 1
-        if p.opened && p.probes >= CHECK_PROBES { check_send(e, p.address, .Check, p.salt, mac_key(p.key)) }
+        if p.opened && p.probes >= OUTAGE_PROBES { check_send(e, p.address, .Check, p.salt, mac_key(p.key)) }
     }
     if p.in_flight == 0 && now >= quiet_due(p) {
         p.ping = true
@@ -584,6 +584,7 @@ ack_receive :: proc(p: ^Peer, r: ^Reader) -> bool {
             continue
         }
         p.largest_acked = max(p.largest_acked, n)
+        if p.probes >= OUTAGE_PROBES { congestion_restart(p) }
         p.acked_any, p.probes = true, 0
         resolve(p, n, sent, true)
         congestion_acked(p, sent, &round)

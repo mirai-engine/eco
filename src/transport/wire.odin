@@ -30,7 +30,7 @@ Frame :: enum u8 {
 }
 
 @(private) DATA_HEADER :: 5
-@(private) SENT_WINDOW :: 4096 // datagrams in flight: 100 Mbit/s over 300 ms and more
+@(private) SENT_WINDOW :: 4096 // datagrams in flight: 100 Mbit/s over 250 ms, a little less with losses
 @(private) ACK_WINDOW :: SENT_WINDOW-1
 @(private) ACK_HEADER :: 8
 @(private) ACK_BYTES :: 900 // the most the runs of an acknowledgement take

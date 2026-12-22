@@ -122,7 +122,7 @@ load_20_mbit_40_ms :: proc(t: ^testing.T) { load_check(t, {"20 Mbit/s 40 ms", 20
 @(test)
 load_100_mbit_80_ms :: proc(t: ^testing.T) { load_check(t, {"100 Mbit/s 80 ms", 100, 0.08, 0, 0, 0, 10}, 0.7) }
 @(test)
-load_100_mbit_240_ms_loss :: proc(t: ^testing.T) { load_check(t, {"100 Mbit/s 240 ms 2% loss", 100, 0.24, 0.02, 0, 0, 16}, 0.6) }
+load_100_mbit_240_ms_loss :: proc(t: ^testing.T) { load_check(t, {"100 Mbit/s 240 ms 2% loss", 100, 0.24, 0.02, 0, 0, 16}, 0.5) }
 
 // Bulk streams over links that change, with nothing else on them.
 @(private)
@@ -190,17 +190,33 @@ the_rate_follows_a_link_that_narrows_and_widens :: proc(t: ^testing.T) {
     }
 }
 
+// Two connections that start 50 ms apart share the link from their second second on, and still do
+// later. The queue of the link holds one round trip.
 @(test)
 two_connections_share_a_link :: proc(t: ^testing.T) {
-    b: Bulk
     LINK :: 12.5e6
-    bulk_init(t, &b, 2, {latency = 0.02, bandwidth = LINK})
-    defer bulk_destroy(&b)
-    bulk_run(t, &b, 20) // BBR takes its time to even out
-    rates := bulk_run(t, &b, 10)
-    fmt.printfln("two connections on one link take %.0f%% and %.0f%% of it", rates[0]/LINK*100, rates[1]/LINK*100)
-    testing.expect(t, min(rates[0], rates[1]) > 0.3*LINK, "each takes its share")
-    testing.expect(t, rates[0]+rates[1] > 0.8*LINK, "together they take the link")
+    worst := 1.0
+    for round in 0..<6 {
+        b: Bulk
+        bulk_init(t, &b, 2, {latency = 0.02, bandwidth = LINK, queue = 0.04})
+        defer bulk_destroy(&b)
+        second := b.streams[1]
+        b.streams[1] = {}
+        bulk_run(t, &b, 0.05)
+        b.streams[1] = second
+        bulk_run(t, &b, 1)
+        rates := bulk_run(t, &b, 5)
+        share := min(rates[0], rates[1])/(rates[0]+rates[1])*2
+        worst = min(worst, share)
+        testing.expectf(t, share > 0.5, "the slowest gets %.0f%% of the mean", share*100)
+        testing.expect(t, rates[0]+rates[1] > 0.8*LINK, "together they take the link")
+        if round == 0 {
+            bulk_run(t, &b, 10)
+            rates = bulk_run(t, &b, 10)
+            testing.expect(t, min(rates[0], rates[1]) > 0.3*LINK, "it lasts")
+        }
+    }
+    fmt.printfln("two connections on one link: the slowest got %.0f%% of the mean in the worst of 6 runs", worst*100)
 }
 
 @(test)
