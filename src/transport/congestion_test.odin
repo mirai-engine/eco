@@ -241,7 +241,8 @@ a_bulk_stream_keeps_its_rate_on_paths_that_reorder_or_hold_little :: proc(t: ^te
     }
 }
 
-// Ten seconds without a path, again and again: the stream is back at once each time, at its rate.
+// Ten seconds without a path and then many times three, at every moment of the rate's cycle: the stream
+// is back at once each time, at its rate.
 @(test)
 a_bulk_stream_resumes_after_an_outage :: proc(t: ^testing.T) {
     b: Bulk
@@ -249,18 +250,20 @@ a_bulk_stream_resumes_after_an_outage :: proc(t: ^testing.T) {
     path := Link_Conditions{latency = 0.02, bandwidth = LINK}
     bulk_init(t, &b, 1, path)
     defer bulk_destroy(&b)
-    for round in 0..<8 {
-        bulk_run(t, &b, 2+f64(round)*0.13)
+    slowest, least := 0.0, 1.0
+    for round in 0..<40 {
+        bulk_run(t, &b, 2+f64(round%8)*0.13)
         world_conditions(&b.w, {latency = 0.02, loss = 1})
-        bulk_run(t, &b, 10)
+        bulk_run(t, &b, 10 if round < 4 else 3)
         world_conditions(&b.w, path)
         back := 0.0
         for back < 5 && b.received[0] == 0 || back == 0 { back += 0.05; bulk_run(t, &b, 0.05) }
         rate := bulk_run(t, &b, 2)[0]
-        fmt.printfln("back %.2f s after an outage of 10 s, then %.0f%% of the link", back, rate/LINK*100)
+        slowest, least = max(slowest, back), min(least, rate/LINK)
         testing.expectf(t, back < 1.5, "%.2f s", back)
         testing.expectf(t, rate > 0.7*LINK, "%.0f%% of the link", rate/LINK*100)
     }
+    fmt.printfln("40 outages: back within %.2f s, then at least %.0f%% of the link", slowest, least*100)
 }
 
 // Four streams of one connection.
