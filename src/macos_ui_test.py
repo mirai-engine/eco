@@ -44,7 +44,7 @@ def main(home):
         port.bind(("127.0.0.1", 0))
         address = f"127.0.0.1:{port.getsockname()[1]}"
     (state / "tray.conf").write_text(f"listen_addr={address}\nroot_path={home}\naccess_mode=run\n"
-                                     "auto_start_server=true\nterminal_command=Terminal.app\n")
+                                     "terminal_command=Terminal.app\n")
     env = {k: v for k, v in os.environ.items() if not k.startswith("ECO_")}
     # Another HOME keeps the account's login items out of this test.
     env.update(HOME=str(home), ECO_HOME=str(state), ECO_CONTROL_SOCKET=str(state / "control"))

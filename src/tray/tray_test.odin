@@ -15,12 +15,12 @@ config_roundtrip_and_failed_replacement :: proc(t: ^testing.T) {
     path := fmt.tprintf("%s/tray.conf",dir)
     defer _ = os.remove(path)
     cfg, ok := parse_config("", dir)
-    testing.expect(t, ok && cfg.mode == "read" && !cfg.server && cfg.address == "0.0.0.0:8443")
+    testing.expect(t, ok && cfg.mode == "read" && cfg.address == "0.0.0.0:8443")
     testing.expect(t, save_config(path,cfg))
-    cfg.agent, cfg.mode, cfg.server = .GPT, "run", true
+    cfg.agent, cfg.mode = .GPT, "run"
     testing.expect(t, save_config(path,cfg))
     bad := cfg
-    bad.root = "bad\nauto_start_server=true"
+    bad.root = "bad\nagent_command=codex"
     testing.expect(t, !save_config(path,bad))
     text, err := eco.read_config(path)
     parsed, valid := parse_config(string(text), dir)
@@ -28,6 +28,11 @@ config_roundtrip_and_failed_replacement :: proc(t: ^testing.T) {
     migrated := false
     updated, accepted := parse_config(fmt.tprintf("%sauto_start_desktop=true\n",text),dir,&migrated)
     testing.expect(t, accepted && migrated && updated == cfg)
+    for old in ([]string{"auto_start_server=true\n", "auto_start_server=false\n"}) {
+        migrated = false
+        updated, accepted = parse_config(fmt.tprintf("%s%s",text,old),dir,&migrated)
+        testing.expect(t, accepted && migrated && updated == cfg)
+    }
     for value in ([]string{"listen_addr=bad", "root_path=relative", "auto_start_server=1",
                             "auto_start_desktop=YES", "access_mode=admin","unknown=yes",
                             "agent_command=", "agent_command=claude --flag", "agent_command=sh",

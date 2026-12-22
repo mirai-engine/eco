@@ -243,7 +243,7 @@ run :: proc(a: ^App) {
     defer stop(&a.asking.process)
     defer stop(&a.checking.process)
     defer stop_server(a)
-    if a.cfg.server { start_server(a) }
+    start_server(a)
     a.t3 = load_t3(a.home)
     sync_quotas(a)
     for !a.quit && eco.eco_stopping() == 0 {

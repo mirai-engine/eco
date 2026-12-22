@@ -9,7 +9,6 @@ import eco ".."
 Config :: struct {
     address, root, mode, terminal: string,
     agent: Agent,
-    server: bool,
 }
 
 modes :: [?]string{"read", "write", "tunnel", "run"}
@@ -55,7 +54,7 @@ default_terminal :: proc() -> string {
 }
 
 parse_config :: proc(text, home: string, migrated: ^bool = nil) -> (cfg: Config, ok: bool) {
-    cfg = Config{"0.0.0.0:8443", home, "read", default_terminal(), .Claude, false}
+    cfg = Config{"0.0.0.0:8443", home, "read", default_terminal(), .Claude}
     rest := text
     seen := make(map[string]bool, context.temp_allocator)
     for line in strings.split_iterator(&rest, "\n") {
@@ -81,8 +80,9 @@ parse_config :: proc(text, home: string, migrated: ^bool = nil) -> (cfg: Config,
             if migrated == nil || (value != "true" && value != "false") { return {}, false }
             migrated^ = true
         case "auto_start_server":
+            // Written by earlier versions. Connections are now always allowed on open.
             if value != "true" && value != "false" { return {}, false }
-            cfg.server = value == "true"
+            if migrated != nil { migrated^ = true }
         case: return {}, false
         }
     }
@@ -94,10 +94,9 @@ save_config :: proc(path: string, cfg: Config) -> bool {
     text := fmt.tprintf(`listen_addr=%s
 root_path=%s
 access_mode=%s
-auto_start_server=%t
 agent_command=%s
 terminal_command=%s
-`, cfg.address, cfg.root, cfg.mode, cfg.server, agent_command(cfg.agent), cfg.terminal)
+`, cfg.address, cfg.root, cfg.mode, agent_command(cfg.agent), cfg.terminal)
     parsed, ok := parse_config(text, "")
     return ok && parsed == cfg && eco.save_private(path, transmute([]byte)text)
 }

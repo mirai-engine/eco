@@ -348,11 +348,9 @@ server_page :: proc(a: ^App, y0: int) -> int {
         y += 38
     }
     y = section(a,y+22,"Startup")
-    fill(a,{36,y,w-72,108},panel,true,12)
+    fill(a,{36,y,w-72,54},panel,true,12)
     toggle(a,{36,y,w-72,54},"Open Eco at login",{kind=.Login},a.login)
-    fill(a,{54,y+54,w-108,1},line)
-    toggle(a,{36,y+54,w-72,54},"Allow connections when Eco opens",{kind=.Auto},a.cfg.server)
-    y += 124
+    y += 70
     if !external {
         row(a,y,"Advanced","Address, shared root and limit for all devices","",{kind=.Settings})
         y += 76

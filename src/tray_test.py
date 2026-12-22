@@ -174,7 +174,8 @@ def main():
         eco("host", "add", "lab", address)
         tray = stack.enter_context(child(TRAY, "--hidden", env=env))
         wait(lambda: watcher.sender)
-        assert watcher.badge() == "ff96a2b4"
+        # Connections are allowed as soon as the tray opens.
+        wait(lambda: watcher.badge() == "ff46dca1")
         menu = watcher.menu()
         assert menu["Control Desktop"][1][0][1]["label"] == "lab"
         watcher.call(ITEM, "Activate", "(ii)", 0, 0)
@@ -189,6 +190,8 @@ def main():
         wait(lambda: entry.exists())
         ui.click(80, 395)
         wait(lambda: not entry.exists())
+        watcher.click("Stop Allowing Connections")
+        wait(lambda: watcher.badge() == "ff96a2b4" and not (home/"control").exists())
         watcher.click("Allow Connections")
         wait(lambda: watcher.badge() == "ff46dca1")
         assert watcher.menu()["Quit"][0] == menu["Quit"][0]
@@ -196,7 +199,7 @@ def main():
         ui.click(200, 185)
         wait(lambda: watcher.badge() == "ff96a2b4" and not (home/"control").exists())
         # The limit for all devices is under Advanced. Raising it does not start the server.
-        ui.click(120, 530)
+        ui.click(120, 476)
         wait(lambda: ui.pixel(60, 470) == 0x28524a)
         ui.click(690, 483)
         wait(lambda: "access_mode=run\n" in (home/"tray.conf").read_text())
@@ -388,7 +391,7 @@ def main():
         low.mkdir(mode=0o700)
         env = dict(env, ECO_HOME=str(low), ECO_CONTROL_SOCKET=str(low/"control"))
         (low/"tray.conf").write_text(f"listen_addr={limited}\nroot_path={root}\naccess_mode=read\n"
-                                     f"auto_start_server=true\nterminal_command={launcher}\n")
+                                     f"terminal_command={launcher}\n")
         pub = eco("keygen", low/"server.key")
         eco("trust", "add", low/"clients", key, "guest")
         eco("access", "set", key, "guest")

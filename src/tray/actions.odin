@@ -7,7 +7,7 @@ import s "vendor:sdl3"
 import eco ".."
 
 Action :: enum {
-    Page, Edit, Hide, Quit, Server, Login, Auto, Mode, Save,
+    Page, Edit, Hide, Quit, Server, Login, Mode, Save,
     Answer, Browse, Add, Remove, Select, Forget, Right, TTL, Grant, Revoke,
     Inspect, Kill, Pair, Default, Control, View, Agent, Shell, Shares, Cancel, Attach,
     Provider, Preset, Request, Scope, New, Settings, Host, Access, PC,
@@ -161,10 +161,6 @@ dispatch :: proc(a: ^App, i: Intent) {
                 return
             }
         }
-    case .Auto:
-        a.cfg.server = !a.cfg.server
-        if !save(a, false) { a.cfg.server = !a.cfg.server }
-        return
     case .Mode, .Raise: raise_limit(a, i.index); return
     case .RaiseAnswer:
         a.raise_requested = request(&a.control, i.key, s.GetTicks())

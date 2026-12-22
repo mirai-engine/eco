@@ -393,12 +393,12 @@ atomically replaced. Restart the tray after editing this file directly.
 | `listen_addr` | `0.0.0.0:8443` on all IPv4 interfaces. Use `127.0.0.1:8443` for local tests. |
 | `root_path` | Absolute home directory. Choose a narrower root before enabling access. |
 | `access_mode` | `read`. Other modes are `write`, `tunnel` and `run`. |
-| `auto_start_server` | `false`. Start the server when the tray starts. |
 | `agent_command` | One executable name only. GPT uses `codex`, Gemini uses `gemini`, Claude uses `claude` (default). |
 | `terminal_command` | An installed Linux terminal such as `konsole -e`, `Terminal.app` on macOS or `wt.exe` on Windows. Quote an executable path containing spaces with double quotes. Extra flags are space-separated. |
 
 **This PC** lists what each paired device can do here. Permissions belong to one device.
-**Allow connections to this computer** starts or stops the server for all of them.
+Eco allows connections whenever it opens. **Allow connections to this computer** stops the server
+for all of them until you turn it on again or reopen Eco.
 `access_mode` is a limit shared by every device, not a permission. It is under **Advanced** as
 **Read files**, **Read + write**, **Read + tunnel** or **Everything** (`run`). When it holds back
 a permission, Eco Control says so, names the other devices that raising it would affect and
