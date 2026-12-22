@@ -99,15 +99,21 @@ address_global :: proc "contextless" (address: Address) -> bool {
 // The address of this machine that the system routes to the internet from, for each family, with a
 // port: the private IPv4 one behind a router, the global IPv6 one. .None without a route.
 address_local :: proc(family: Address_Kind, port: int) -> Address {
-    probe, err := net.make_unbound_udp_socket(.IP6 if family == .IP6 else .IP4)
+    if family == .IP6 {
+        outside := Address{kind = .IP6, port = 53, ip = {0 = 0x26, 1 = 0x06, 2 = 0x47, 4 = 0x47, 14 = 0x11, 15 = 0x11}}
+        return address_toward(outside, port)
+    }
+    return address_toward(address_ip4(1, 1, 1, 1, 53), port)
+}
+
+// The address of this machine that its datagrams to another leave from.
+@(private)
+address_toward :: proc(other: Address, port: int) -> Address {
+    probe, err := net.make_unbound_udp_socket(.IP6 if other.kind == .IP6 else .IP4)
     if err != nil { return {} }
     defer net.close(probe)
     // Connecting a datagram socket sends nothing: it asks the routing table.
-    outside := address_ip4(1, 1, 1, 1, 53)
-    if family == .IP6 {
-        outside = {kind = .IP6, port = 53, ip = {0 = 0x26, 1 = 0x06, 2 = 0x47, 4 = 0x47, 14 = 0x11, 15 = 0x11}}
-    }
-    if !socket_connect(probe, outside) { return {} }
+    if !socket_connect(probe, other) { return {} }
     endpoint, bound_err := net.bound_endpoint(probe)
     if bound_err != nil { return {} }
     address := address_from_endpoint(endpoint)

@@ -2,7 +2,6 @@ package transport
 
 import "core:crypto"
 import "core:encoding/endian"
-import "core:net"
 import "core:sync"
 import "core:thread"
 import "core:time"
@@ -80,27 +79,25 @@ mapping_run :: proc(m: ^Port_Mapping) -> bool {
     if gateway.kind == .None { gateway = portmap_gateway() }
     if gateway.kind != .IP4 { return false }
     if gateway.port == 0 { gateway.port = 5351 }
-    udp: Udp
-    if !udp_open(&udp, address_ip4(0, 0, 0, 0, 0)) || !socket_connect(udp.socket, gateway) { udp_close(&udp); return false }
-    defer udp_close(&udp)
-    endpoint, err := net.bound_endpoint(udp.socket)
-    local := address_from_endpoint(endpoint)
-    if err != nil || local.kind != .IP4 { return false }
+    local := address_toward(gateway, int(m.port))
+    if local.kind != .IP4 { return false }
     if address_global(local) {
-        local.port = m.port
         mapping_publish(m, {.Mapped, .Direct, local})
         for !sync.atomic_load(&m.stop) { time.sleep(50*time.Millisecond) }
         return true
     }
+    udp: Udp
+    if !udp_open(&udp, address_ip4(0, 0, 0, 0, 0)) { return false }
+    defer udp_close(&udp)
     lease: Lease
     crypto.rand_bytes(lease.nonce[:])
     for method in ([?]Port_Mapping_Method{.PCP, .NAT_PMP}) {
-        if portmap_ask(m, &udp, local, &lease, method) { lease.method = method; break }
+        if portmap_ask(m, &udp, gateway, local, &lease, method) { lease.method = method; break }
         // The router may have granted it and the answer been lost.
-        if !sync.atomic_load(&m.stop) { portmap_release(m, &udp, local, &lease, method) }
+        if !sync.atomic_load(&m.stop) { portmap_release(m, &udp, gateway, local, &lease, method) }
     }
     if lease.method == .None { return sync.atomic_load(&m.stop) }
-    defer portmap_release(m, &udp, local, &lease, lease.method)
+    defer portmap_release(m, &udp, gateway, local, &lease, lease.method)
     start := time.tick_now()
     expires := f64(lease.seconds)
     renew := expires/2
@@ -113,7 +110,7 @@ mapping_run :: proc(m: ^Port_Mapping) -> bool {
             time.sleep(50*time.Millisecond)
             now := time.duration_seconds(time.tick_since(start))
             if now < renew { continue }
-            if portmap_ask(m, &udp, local, &lease, lease.method) {
+            if portmap_ask(m, &udp, gateway, local, &lease, lease.method) {
                 expires, renew = now+f64(lease.seconds), now+f64(lease.seconds)/2
                 break
             }
@@ -125,7 +122,7 @@ mapping_run :: proc(m: ^Port_Mapping) -> bool {
 
 // Asks for the lease, or for its renewal, and waits for the answer.
 @(private)
-portmap_ask :: proc(m: ^Port_Mapping, udp: ^Udp, local: Address, lease: ^Lease, method: Port_Mapping_Method) -> bool {
+portmap_ask :: proc(m: ^Port_Mapping, udp: ^Udp, gateway, local: Address, lease: ^Lease, method: Port_Mapping_Method) -> bool {
     start := time.tick_now()
     next, interval := 0.0, 0.1
     address, mapped: Address
@@ -137,9 +134,10 @@ portmap_ask :: proc(m: ^Port_Mapping, udp: ^Udp, local: Address, lease: ^Lease, 
         if now >= next {
             next = now+interval
             interval *= 2
-            portmap_send(m, udp, local, lease, method, PORTMAP_LEASE)
+            portmap_send(m, udp, gateway, local, lease, method, PORTMAP_LEASE)
         }
-        for bytes in udp_receive(udp, buffer[:]) {
+        for bytes, from in udp_receive(udp, buffer[:]) {
+            if from != gateway { continue }
             if method == .PCP {
                 reply := pcp_read(bytes, m.port, lease.nonce) or_continue
                 if reply.seconds == 0 { return false }
@@ -162,24 +160,23 @@ portmap_ask :: proc(m: ^Port_Mapping, udp: ^Udp, local: Address, lease: ^Lease, 
 }
 
 @(private)
-portmap_release :: proc(m: ^Port_Mapping, udp: ^Udp, local: Address, lease: ^Lease, method: Port_Mapping_Method) {
+portmap_release :: proc(m: ^Port_Mapping, udp: ^Udp, gateway, local: Address, lease: ^Lease, method: Port_Mapping_Method) {
     for _ in 0..<3 {
-        portmap_send(m, udp, local, lease, method, 0)
+        portmap_send(m, udp, gateway, local, lease, method, 0)
         time.sleep(10*time.Millisecond)
     }
 }
 
-// The socket is connected to the gateway, so it only hears from it.
 @(private)
-portmap_send :: proc(m: ^Port_Mapping, udp: ^Udp, local: Address, lease: ^Lease, method: Port_Mapping_Method, seconds: u32) {
+portmap_send :: proc(m: ^Port_Mapping, udp: ^Udp, gateway, local: Address, lease: ^Lease, method: Port_Mapping_Method, seconds: u32) {
     if method == .PCP {
         request := pcp_request(local, m.port, lease.external, lease.nonce, seconds)
-        _, _ = net.send(udp.socket, request[:])
+        udp_send(udp, gateway, request[:])
         return
     }
-    if seconds > 0 { _, _ = net.send(udp.socket, []u8{0, 0}) } // what is the public address?
+    if seconds > 0 { udp_send(udp, gateway, []u8{0, 0}) } // what is the public address?
     request := natpmp_request(m.port, lease.external.port if lease.external.port != 0 else m.port, seconds)
-    _, _ = net.send(udp.socket, request[:])
+    udp_send(udp, gateway, request[:])
 }
 
 @(private)
