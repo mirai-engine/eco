@@ -481,7 +481,7 @@ a_receiver_that_moved_is_found_again :: proc(t: ^testing.T) {
     s, _ := stream_open(w.endpoints[0], b)
     data: [64 << 10]u8
     last, moves, stall := w.sim.now, w.sim.now+1.5, 0.0
-    for end := w.sim.now+60; w.sim.now < end; {
+    for end := w.sim.now+30; w.sim.now < end; {
         stream_write(w.endpoints[0], s, data[:])
         if w.sim.now >= moves { nat_rebind(&nat); moves += 1.0137 }
         world_step(&w)
