@@ -958,8 +958,9 @@ respect the grant expiry. The job namespace binds to the client identity and gra
   an unknown result. Use detached jobs and their explicit IDs when restart recovery matters.
 - One sending rate for each connection follows the path, and its streams share it. There is nothing
   to configure.
-- When the other computer is silent for three seconds during a call and a coordinator is configured,
-  it is asked to introduce the two again, and the call goes on at the address that answers.
+- When either computer gets another address, a call goes on over it. Behind NATs the coordinator that
+  introduced the two says where the other is, within about a second. A link made without it asks after three
+  silent seconds, if one is configured. A change of the network of the computer itself is noticed at once.
 - Canceling a call resets its stream: what still waited to go is dropped and the remote process ends.
 
 The current implementation uses bounded copies in the framing and retransmission paths.

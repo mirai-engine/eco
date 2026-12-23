@@ -45,11 +45,13 @@ Bridge :: struct {
     claim: []byte,
     relay: Relay_Config,
     mapping: Mapping,
-    // One connection serves every call. While there is none, or it stands still, others are tried: to the
-    // address, and to where the coordinator says the peer is. The first that answers is taken.
+    // One connection serves every call. While there is none two are tried: to the address, and to where the
+    // coordinator says the peer is. The first that answers is taken. The one to the coordinator stays as long
+    // as a link that needed it, which finds the peer through it when either moves.
     link: Link,
     direct, introduced, hub: tp.Connection,
-    dialed: time.Tick,
+    coordinated, hub_ready: bool,
+    dialed, hub_tried: time.Tick,
     failure: tp.Disconnect_Reason,
     received: u64, // datagrams
     heard: time.Tick,
@@ -123,16 +125,21 @@ dial :: proc(b: ^Bridge) {
     b.direct, _ = tp.endpoint_connect(&b.net.endpoint, {peer = b.peer, claim = b.claim, addresses = {b.address, b.last}})
 }
 
-dial_introduced :: proc(b: ^Bridge) {
-    e := &b.net.endpoint
-    b.hub, _ = tp.endpoint_connect(e, {peer = b.relay.key, addresses = {b.relay.address}})
-    b.introduced, _ = tp.endpoint_connect(e, {peer = b.peer, claim = b.claim, coordinator = b.hub})
+dial_hub :: proc(b: ^Bridge) {
+    b.hub, _ = tp.endpoint_connect(&b.net.endpoint, {peer = b.relay.key, addresses = {b.relay.address}})
+    b.hub_tried = time.tick_now()
     if b.relay.mapped { mapping_begin(&b.mapping, &b.net.udp) }
 }
 
 end_dial :: proc(b: ^Bridge) {
-    for id in ([3]tp.Connection{b.direct, b.introduced, b.hub}) { _ = tp.endpoint_abort(&b.net.endpoint, id) }
-    b.direct, b.introduced, b.hub, b.dialed = 0, 0, 0, {}
+    for id in ([2]tp.Connection{b.direct, b.introduced}) { _ = tp.endpoint_abort(&b.net.endpoint, id) }
+    b.direct, b.introduced, b.dialed = 0, 0, {}
+    if !b.coordinated { drop_hub(b) }
+}
+
+drop_hub :: proc(b: ^Bridge) {
+    _ = tp.endpoint_abort(&b.net.endpoint, b.hub)
+    b.hub, b.hub_ready, b.coordinated = 0, false, false
 }
 
 // Of two attempts, the reason that says most: a refusal comes from the peer itself.
@@ -161,23 +168,28 @@ tick_dial :: proc(b: ^Bridge, now: time.Tick) {
     e := &b.net.endpoint
     if b.link.id != 0 {
         // An open stream brings something every two seconds. After that the peer, or the way to it, has moved,
-        // and an introduction says where it is.
+        // and the coordinator says where it is.
         stats, _ := tp.connection_stats(e, b.link.id)
         if stats.packets_received != b.received || !bridge_busy(b) {
             b.received, b.heard = stats.packets_received, now
-            b.net.silent = {}
         }
-        if b.relay.address.kind != .None && b.dialed == {} && time.tick_diff(b.heard, now) >= 3*time.Second {
-            b.dialed = now
-            dial_introduced(b)
+        b.coordinated ||= time.tick_diff(b.heard, now) >= 3*time.Second
+        if b.relay.address.kind != .None && b.coordinated && b.hub == 0 && time.tick_diff(b.hub_tried, now) >= time.Second {
+            dial_hub(b)
+            _ = tp.connection_coordinator(e, b.link.id, b.hub)
         }
+        if b.hub_ready && mapping_external(&b.mapping) != b.mapping.told { mapping_advertise(&b.mapping, e, b.hub, true) }
         return
     }
     if b.dialed == {} { return }
     refused := failure_rank(b.failure) == 3
     if b.relay.address.kind != .None && b.introduced == 0 && b.hub == 0 && !refused {
         if time.tick_diff(b.dialed, now) < 500*time.Millisecond && b.direct != 0 { return }
-        if time.tick_diff(b.dialed, now) < CONNECT_SECONDS*time.Second { dial_introduced(b); return }
+        if time.tick_diff(b.dialed, now) < CONNECT_SECONDS*time.Second {
+            dial_hub(b)
+            b.introduced, _ = tp.endpoint_connect(e, {peer = b.peer, claim = b.claim, coordinator = b.hub})
+            return
+        }
     }
     if refused || b.direct == 0 && b.introduced == 0 {
         text := connect_failure(b.failure)
@@ -195,25 +207,24 @@ bridge_event :: proc(b: ^Bridge, event: tp.Event) {
     e := &b.net.endpoint
     #partial switch event.kind {
     case .Connected:
-        if event.connection == b.hub { mapping_advertise(&b.mapping, e, b.hub); return }
-        if event.connection != b.direct && event.connection != b.introduced { return }
-        if b.link.id == 0 {
-            if event.connection == b.direct { b.direct = 0 } else { b.introduced = 0 }
-            b.link = {net = &b.net, id = event.connection}
-            b.received, b.heard = 0, time.tick_now()
-        } else {
-            old, _ := tp.connection_stats(e, b.link.id)
-            new, _ := tp.connection_stats(e, event.connection)
-            b.net.silent, b.net.answered = old.address, new.address
+        if event.connection == b.hub {
+            b.hub_ready = true
+            mapping_advertise(&b.mapping, e, b.hub)
+            if b.link.id != 0 { tp.endpoint_network_changed(e) } // it is here because the link is silent
+            return
         }
+        if event.connection != b.direct && event.connection != b.introduced { return }
+        b.coordinated = event.connection == b.introduced
+        if b.coordinated { b.introduced = 0 } else { b.direct = 0 }
+        b.link = {net = &b.net, id = event.connection}
+        b.received, b.heard = 0, time.tick_now()
         end_dial(b)
     case .Disconnected:
         switch event.connection {
         case b.link.id: lose_link(b, event.reason)
-        case b.hub: b.hub = 0
+        case b.hub: b.hub, b.hub_ready = 0, false
         case b.direct, b.introduced:
             if event.connection == b.direct { b.direct = 0 } else { b.introduced = 0 }
-            if b.link.id != 0 { end_dial(b); return }
             if b.failure == .None || failure_rank(event.reason) > failure_rank(b.failure) { b.failure = event.reason }
         }
     // This end serves nobody, whoever asks.
@@ -238,8 +249,8 @@ lose_link :: proc(b: ^Bridge, reason: tp.Disconnect_Reason) {
         }
     }
     b.last = tp.address_from_endpoint(link_remote(&b.link))
-    b.net.silent = {}
     b.link = {}
+    drop_hub(b)
 }
 
 read_call_input :: proc(call: ^Local_Call) -> ([]byte, bool) {
@@ -420,6 +431,7 @@ client_daemon :: proc(path: string, endpoint: net.Endpoint, own: tp.Key_Pair, pe
         _, _ = runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
         for event in tp.endpoint_update(&bridge.net.endpoint, seconds()) { bridge_event(bridge, event) }
         now := time.tick_now()
+        if net_changed(&bridge.net) { tp.endpoint_network_changed(&bridge.net.endpoint, &bridge.mapping.port) }
         tick_dial(bridge, now)
         for &call in bridge.calls {
             if call != nil { continue }

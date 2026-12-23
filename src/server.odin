@@ -818,6 +818,7 @@ serve :: proc(endpoint: net.Endpoint, own: tp.Key_Pair, clients: string,
         if server.invite.code != {} && !invite_live(&server.invite) { server.invite = {} }
         for eco_read(children, raw_data(buffer[:]), c.int(len(buffer))) > 0 {}
         update_net(server)
+        if net_changed(&server.network) { tp.endpoint_network_changed(&server.network.endpoint, &server.internet.mapping.port) }
         if server.relayed { tick_registration(server) }
         timeout: c.int = 1000
         if server.pairing.active {

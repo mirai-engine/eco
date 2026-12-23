@@ -57,7 +57,16 @@ stream_send_message(&e, s, bytes); stream_read_message(&e, s, buffer)
 - **Out of memory:** an allocation that fails ends the process, in the whole package. Only the thread of
   `mapping_start` cannot promise it: it uses the allocator of the context, and says `false` or
   `Unavailable`.
-- **Moving:** a connection follows its other end to a new address once that end answered there.
+- **Moving:** a connection follows its other end to a new address once that end answered there. When the
+  other end is behind a NAT, which drops what comes from a new address, the end that gets no answers asks
+  the coordinator with its second probe, and the two find each other within a second. Any connection to
+  that peer is found so, also one made without the coordinator, as long as each end has a connection to
+  it: the opener names its own with `coordinator` in the connect or later with `connection_coordinator`,
+  the other with `connection_advertise`.
+- **A change of network:** `endpoint_network_changed(&e, &mapping)` asks on every connection at once, tells
+  the coordinators the addresses again and has the router map the port anew. An application calls it when
+  the address of the machine changes or it wakes up. A silent connection otherwise notices with its next
+  question, up to `keepalive` later, and nothing can reach it behind its new address before.
 - **Introduction:** a coordinator is an endpoint with `coordinator = true` that both peers connect to.
   `connection_advertise` gives it the LAN, mapped (`mapping_start`) and IPv6 addresses, or none, and
   lets it introduce others to this end: a listener has to call it. Naming its connection in a connect

@@ -75,8 +75,8 @@ on clean shutdown. After a crash, the router can retain the mapping until the le
 
 The coordinator passes on the observed address and, when the reported external IPv4 address
 matches it, an alternate mapped port. The peers try both and verify the pinned identity.
-A missing mapping leaves hole punching available. If the path of a call goes silent, they are
-introduced again and the call goes on over the new one. Double NAT, restrictive firewalls and UDP
+A missing mapping leaves hole punching available. If the path of a call goes silent or either computer
+changes networks, they are introduced again and the call goes on over the new one. Double NAT, restrictive firewalls and UDP
 blocking can prevent a direct connection. IPv6 targets use direct connections independently.
 
 ## macOS local network access

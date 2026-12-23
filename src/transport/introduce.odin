@@ -5,10 +5,16 @@ package transport
 // hears first, and the other only when it agrees. Both then send to all of them, which opens the way
 // through their NATs. The coordinator learns keys and addresses. It
 // cannot stand for either peer, whose keys the two check.
+//
+// It does the same for two that are connected when one of them moved. What that one sends from its new
+// address the NAT of the other drops, and neither finds the other alone. The one that gets no answers asks,
+// also when it is the other that moved.
 
 @(private) ADDRESSES :: 6
 @(private) INTRODUCTIONS :: 8 // different ones that a peer may ask for in INTRODUCTION_INTERVAL
 @(private) INTRODUCTION_INTERVAL :: 0.2
+@(private) INTRODUCTION_BYTES :: 1+KEY_BYTES+ADDRESS_BYTES+1+ADDRESSES*ADDRESS_BYTES
+@(private) RECONNECT_PADDING :: INTRODUCTION_BYTES/3
 
 @(private)
 Address_List :: struct {
@@ -17,7 +23,13 @@ Address_List :: struct {
 }
 
 @(private)
-Introduction :: struct { key: Key, time: f64, waits: bool } // for that peer to agree
+Introduction :: struct {
+    key: Key,
+    time: f64,
+    waits: bool, // for that peer to agree
+    again: bool, // the two are connected
+    from: Address, // where it asked from: if it moved, the answer may come before the proof
+}
 
 @(private)
 put_addresses :: proc(w: ^Writer, list: ^Address_List) {
@@ -55,18 +67,52 @@ introduction_ask :: proc(p: ^Peer) {
     if c != nil && c.state == .Connected { key_send(c, .Introduce, p.key) }
 }
 
+// Names the coordinator, over a connection to it, that this one asks where its other end is when it gets no
+// answers. The one of the connect counts until then.
+connection_coordinator :: proc(e: ^Endpoint, c, coordinator: Connection) -> Error {
+    p := peer_from(e, c)
+    if p == nil || peer_from(e, coordinator) == nil { return .Gone }
+    p.coordinator = coordinator
+    return nil
+}
+
+// Asks for the other end of a connection that brings no answers: the coordinator that introduced the two, or
+// those that this end told its addresses.
+@(private)
+reconnect_ask :: proc(p: ^Peer) {
+    if p.introduces || p.key == {} { return }
+    e := p.endpoint
+    if c := peer_from(e, p.coordinator); c != nil && c.state == .Connected { key_send(c, .Reconnect, p.key); return }
+    for slot in e.slots {
+        if c := slot.peer; c != nil && c != p && c.introduces && c.state == .Connected { key_send(c, .Reconnect, p.key) }
+    }
+}
+
+// Sends to where the other end of a connection may be. That opens the way through the NAT here, and what
+// arrives makes the other end ask for a proof of this address.
+@(private)
+seek :: proc(p: ^Peer, to: Address) {
+    address := address_normalize(to)
+    if address.kind == .None || address == p.address || p.counter-p.tail >= SENT_WINDOW-1 { return }
+    w := datagram_begin(p, false)
+    put_u8(&w, u8(Frame.Ping))
+    datagram_send(p, &w, true, address)
+}
+
 @(private)
 key_send :: proc(p: ^Peer, frame: Frame, key: Key) {
     if p.counter-p.tail >= RECORD_WINDOW { return }
     w, key := datagram_begin(p), key
-    if room(&w) < 1+KEY_BYTES { return }
+    if room(&w) < 1+KEY_BYTES+RECONNECT_PADDING { return }
     put_u8(&w, u8(frame))
     put_bytes(&w, key[:])
+    // The answer may go to an address not proven yet, where less than three times this may arrive.
+    if frame == .Reconnect { for _ in 0..<RECONNECT_PADDING { put_u8(&w, u8(Frame.Ping)) } }
     datagram_send(p, &w, false)
 }
 
 @(private)
-introduce :: proc(p: ^Peer, key: Key) {
+introduce :: proc(p: ^Peer, key: Key, again: bool) {
     e := p.endpoint
     if !e.desc.coordinator || p.key == {} || key == {} || p.state != .Connected { return }
     // Each one makes this end send to two peers, and those to addresses that others chose.
@@ -77,6 +123,18 @@ introduce :: proc(p: ^Peer, key: Key) {
         if !recent && (place == nil || last.key == key) { place = &last }
     }
     if place == nil { return }
+    if again {
+        // The one that has the connection knows. The same device may be here more than once.
+        place^ = {key = key, time = e.now, waits = true, again = true, from = p.from}
+        count := 0
+        for slot in e.slots {
+            q := slot.peer
+            if q == nil || q == p || q.state != .Connected || q.opened || q.key != key || count == INTRODUCTIONS { continue }
+            introduction_send(q, p)
+            count += 1
+        }
+        return
+    }
     // Of the connections of that key, one that asked to be introduced, as the same device may be here to look
     // for others, and the one heard of last, as one that restarted has left its old connection behind.
     newest: ^Peer
@@ -85,7 +143,7 @@ introduce :: proc(p: ^Peer, key: Key) {
         if q == nil || q == p || q.state != .Connected || q.opened || q.key != key || !q.announces { continue }
         if newest == nil || q.last_receive > newest.last_receive { newest = q }
     }
-    place^ = {key, e.now, newest != nil}
+    place^ = {key = key, time = e.now, waits = newest != nil, from = p.from}
     // The same answer whether it is not here or does not agree. An address that follows takes its place.
     introduction_send(p, nil, key)
     if newest != nil { introduction_send(newest, p) }
@@ -94,31 +152,31 @@ introduce :: proc(p: ^Peer, key: Key) {
 // The peer that was asked for lets the one of this key have its addresses.
 @(private)
 agreed :: proc(p: ^Peer, key: Key) {
-    if !p.announces { return }
     for slot in p.endpoint.slots {
         q := slot.peer
         if q == nil || q.state != .Connected || q.key != key { continue }
         for &asked in q.introductions {
-            if !asked.waits || asked.key != p.key { continue }
+            if !asked.waits || asked.key != p.key || !asked.again && !p.announces { continue }
             asked.waits = false
-            introduction_send(q, p)
+            introduction_send(q, p, to = asked.from)
         }
     }
 }
 
-// Tells p where q is, or that nobody with this key is here.
+// Tells p where q is, which just said something, or that nobody with this key is here. If q moved, that is where
+// it says to be now: the proof is for p to ask, as for those that it advertises.
 @(private)
-introduction_send :: proc(p, q: ^Peer, absent := Key{}) {
+introduction_send :: proc(p, q: ^Peer, absent := Key{}, to := Address{}) {
     if p.counter-p.tail >= RECORD_WINDOW { return }
     w := datagram_begin(p)
-    if room(&w) < 1+KEY_BYTES+ADDRESS_BYTES+1+ADDRESSES*ADDRESS_BYTES { return }
+    if room(&w) < INTRODUCTION_BYTES { return }
     put_u8(&w, u8(Frame.Introduced))
     key, address, others := absent, Address{}, Address_List{}
-    if q != nil { key, address, others = q.key, q.address, q.announced }
+    if q != nil { key, address, others = q.key, q.from, q.announced }
     put_bytes(&w, key[:])
     put_address(&w, address)
     put_addresses(&w, &others)
-    datagram_send(p, &w, false)
+    datagram_send(p, &w, false, to)
 }
 
 // It counts from the coordinator that an attempt names, and from one that this end told its addresses.
@@ -150,8 +208,20 @@ introduced :: proc(p: ^Peer, r: ^Reader) -> bool {
         for &old in h.candidates[h.candidate_count:] { old = {} }
         if first && h.candidates != before { h.next = e.now } // later ones wait their turn
     }
+    if seen.kind == .None { return true }
+    connected := false
+    for slot in e.slots {
+        q := slot.peer
+        if q == nil || q == p || q.state != .Connected && q.state != .Closing || q.key != key { continue }
+        if !p.introduces && q.coordinator != peer_handle(p) { continue }
+        seek(q, seen)
+        for address in list.items[:list.count] { seek(q, address) }
+        q.ping ||= peer_waits(q) // the other NAT may be open now
+        connected = true
+    }
+    if connected { key_send(p, .Agree, key); return true }
     a := e.desc.authorize
-    if !p.introduces || a.check == nil || seen.kind == .None { return true }
+    if !p.introduces || a.check == nil { return true }
     // Who comes with the invitation has a key that nobody knows yet.
     if e.invitation.secret == {} && !a.check(a.data, key, nil) { return true }
     key_send(p, .Agree, key)

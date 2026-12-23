@@ -31,12 +31,11 @@ Net :: struct {
     outside_fd: c.int,
     outside_first: bool,
     pairing: ^Server, // whose pairing packets come to the same ports
-    // While a connection stands still, what goes to `silent` also goes to where the other end answered an
-    // introduction. It proves itself there, and the connection follows.
-    silent, answered: tp.Address,
     // The port of a computer on this network, which may have another address by now.
     lan_port: u16,
     asked, sent, probed: time.Tick,
+    local: tp.Address, // that this computer reaches the internet from
+    looked: time.Tick,
 }
 
 Link :: struct {
@@ -96,6 +95,16 @@ net_close :: proc(n: ^Net) {
     tp.udp_close(&n.outside)
 }
 
+// Whether this computer is in another network now, or slept.
+net_changed :: proc(n: ^Net) -> bool {
+    first, slept := n.looked == {}, time.tick_since(n.looked) >= 10*time.Second
+    if !first && time.tick_since(n.looked) < time.Second { return false }
+    n.looked = time.tick_now()
+    was := n.local
+    n.local = tp.address_local(n.udp.address.kind, 1)
+    return !first && n.local.kind != .None && (slept || n.local != was)
+}
+
 net_inside :: proc(address: tp.Address) -> bool { return address.kind == .IP4 && address.zone == INSIDE }
 
 // How long a loop may sleep, in milliseconds.
@@ -120,15 +129,11 @@ net_send :: proc(data: rawptr, batch: []tp.Datagram) {
         return
     }
     tp.udp_transport(&n.udp).send(&n.udp, batch)
-    if n.lan_port == 0 && n.silent.kind == .None { return }
+    if n.lan_port == 0 { return }
     now := time.tick_now()
     copies := time.tick_diff(n.probed, now) >= 100*time.Millisecond // a batch at a time, whole
     for datagram in batch {
-        if datagram.address == n.silent {
-            copied := [1]tp.Datagram{{n.answered, datagram.bytes}}
-            tp.udp_transport(&n.udp).send(&n.udp, copied[:])
-        }
-        if n.lan_port == 0 || datagram.address.port != n.lan_port { continue }
+        if datagram.address.port != n.lan_port { continue }
         if n.asked == {} || time.tick_diff(n.sent, now) > 2*time.Second { n.asked = now }
         n.sent = now
         if !copies || time.tick_diff(n.asked, now) < 400*time.Millisecond { continue }

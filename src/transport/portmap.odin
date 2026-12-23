@@ -13,6 +13,7 @@ Port_Mapping :: struct {
     lock: sync.Mutex,
     status: Port_Mapping_Status,
     stop: bool,
+    again, ended: bool, // to start over, and that the thread left without being told to; under lock
     port: u16,
     gateway: Address,
 }
@@ -61,15 +62,44 @@ mapping_close :: proc(m: ^Port_Mapping) {
     m^ = {status = {phase = .Closed}}
 }
 
+// Asks the router of the network this machine is in now. It does not wait for the old one.
+mapping_restart :: proc(m: ^Port_Mapping) {
+    if m.worker == nil { return }
+    sync.lock(&m.lock)
+    ended := m.ended
+    m.again = !ended
+    if !ended { m.status = {} }
+    sync.unlock(&m.lock)
+    if !ended { return }
+    port, gateway := m.port, m.gateway
+    mapping_close(m)
+    _ = mapping_start(m, port, gateway)
+}
+
 @(private)
 mapping_publish :: proc(m: ^Port_Mapping, status: Port_Mapping_Status) {
     sync.mutex_guard(&m.lock)
-    m.status = status
+    if !m.again { m.status = status }
+}
+
+@(private)
+mapping_leaves :: proc(m: ^Port_Mapping) -> bool {
+    if sync.atomic_load(&m.stop) { return true }
+    sync.mutex_guard(&m.lock)
+    return m.again
 }
 
 @(private)
 mapping_worker :: proc(m: ^Port_Mapping) {
-    mapping_publish(m, {phase = .Unavailable} if !mapping_run(m) else {phase = .Closed})
+    for {
+        mapped := mapping_run(m)
+        sync.mutex_guard(&m.lock)
+        if !m.again || sync.atomic_load(&m.stop) {
+            m.status, m.ended = {phase = .Closed if mapped else .Unavailable}, true
+            return
+        }
+        m.again = false
+    }
 }
 
 // False when nothing maps the port, or the router stopped renewing it.
@@ -83,7 +113,7 @@ mapping_run :: proc(m: ^Port_Mapping) -> bool {
     if local.kind != .IP4 { return false }
     if address_global(local) {
         mapping_publish(m, {.Mapped, .Direct, local})
-        for !sync.atomic_load(&m.stop) { time.sleep(50*time.Millisecond) }
+        for !mapping_leaves(m) { time.sleep(50*time.Millisecond) }
         return true
     }
     udp: Udp
@@ -94,9 +124,9 @@ mapping_run :: proc(m: ^Port_Mapping) -> bool {
     for method in ([?]Port_Mapping_Method{.PCP, .NAT_PMP}) {
         if portmap_ask(m, &udp, gateway, local, &lease, method) { lease.method = method; break }
         // The router may have granted it and the answer been lost.
-        if !sync.atomic_load(&m.stop) { portmap_release(m, &udp, gateway, local, &lease, method) }
+        if !mapping_leaves(m) { portmap_release(m, &udp, gateway, local, &lease, method) }
     }
-    if lease.method == .None { return sync.atomic_load(&m.stop) }
+    if lease.method == .None { return mapping_leaves(m) }
     defer portmap_release(m, &udp, gateway, local, &lease, lease.method)
     start := time.tick_now()
     expires := f64(lease.seconds)
@@ -106,7 +136,7 @@ mapping_run :: proc(m: ^Port_Mapping) -> bool {
         if !address_global(lease.external) { return false }
         mapping_publish(m, {.Mapped, lease.method, lease.external})
         for {
-            if sync.atomic_load(&m.stop) { return true }
+            if mapping_leaves(m) { return true }
             time.sleep(50*time.Millisecond)
             now := time.duration_seconds(time.tick_since(start))
             if now < renew { continue }
@@ -128,7 +158,7 @@ portmap_ask :: proc(m: ^Port_Mapping, udp: ^Udp, gateway, local: Address, lease:
     address, mapped: Address
     seconds: u32
     buffer: [PACKET_BYTES]u8
-    for !sync.atomic_load(&m.stop) {
+    for !mapping_leaves(m) {
         now := time.duration_seconds(time.tick_since(start))
         if now >= PORTMAP_ANSWER { return false }
         if now >= next {

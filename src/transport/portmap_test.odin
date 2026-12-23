@@ -86,6 +86,13 @@ a_port_is_mapped_renewed_and_given_back :: proc(t: ^testing.T) {
         } else {
             testing.expectf(t, status.phase == .Unavailable, "%s: %v", c.name, status)
         }
+        // In another network, here one with the same router: also when the last one had none to ask.
+        asked := sync.atomic_load(&r.asked)
+        mapping_restart(&m)
+        status = mapping_wait(&m)
+        testing.expect_value(t, status.method, c.method)
+        testing.expect_value(t, status.phase, Port_Mapping_Phase.Mapped if c.method != .None else .Unavailable)
+        if c.pcp || c.natpmp { testing.expectf(t, sync.atomic_load(&r.asked) > asked, "%s: it is asked anew", c.name) }
         mapping_close(&m)
         time.sleep(30*time.Millisecond)
         if c.pcp || c.natpmp { testing.expectf(t, sync.atomic_load(&r.released) > 0, "%s: it is given back", c.name) }

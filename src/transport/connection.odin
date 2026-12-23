@@ -20,6 +20,7 @@ import "core:encoding/endian"
 @(private) ACK_EVERY :: 4 // datagrams after which an acknowledgement does not wait
 @(private) ACK_TICK :: 16e-6 // seconds, the unit of the delay it says
 @(private) PROBE_LONGEST :: 1.0
+@(private) MOVED_PROBES :: 2 // with which the coordinator is asked where the other end is now
 @(private) CHECK_PROBES :: 3 // unanswered, after which the opener asks whether it is still known
 @(private) FORGOTTEN_SECONDS :: 0.5 // for an answer to come after all
 @(private) CLOSE_SECONDS :: 3.0 // for the Close to be acknowledged
@@ -80,6 +81,7 @@ Peer :: struct {
     key: Key,
     salt: u64, // of the handshake, which names the connection to who restarted
     address, observed: Address,
+    from: Address, // where the datagram that is being read came from
     elsewhere: Address, // challenged last
     here: u64, // the newest datagram that came from address
     echo: [PROOF_BYTES]u8, // of the last Challenge, which waits to go back
@@ -338,6 +340,7 @@ peer_due :: proc(p: ^Peer) -> f64 {
         due = min(due, quiet_due(p))
     }
     if p.forgotten > p.last_receive && !p.deaf { due = min(due, p.forgotten+FORGOTTEN_SECONDS) }
+    if p.ping && p.counter-p.tail < SENT_WINDOW-1 { return 0 }
     if peer_wants(p, window_full(p)) && p.counter-p.tail < RECORD_WINDOW {
         due = min(due, p.token_time+max(0, -p.tokens)/p.congestion.rate)
     }
@@ -360,8 +363,8 @@ probe_due :: proc(p: ^Peer) -> f64 {
     // Once something was heard after the last question, the path is back.
     if !peer_waits(p) { return p.last_asked+wait }
     if p.deaf { return max(p.asked_since, p.last_probe)+wait } // there is little time to be heard
-    // What is sent in vain does not put off the next probe.
-    return max(p.asked_since, p.last_probe)+min(wait*f64(uint(1) << min(p.probes, 10)), PROBE_LONGEST)
+    // What is sent in vain does not put off the next probe. The second follows as soon as the first.
+    return max(p.asked_since, p.last_probe)+min(wait*f64(uint(1) << uint(clamp(int(p.probes)-1, 0, 10))), PROBE_LONGEST)
 }
 
 @(private)
@@ -374,6 +377,7 @@ peer_send :: proc(p: ^Peer) {
     if p.in_flight > 0 && now >= probe_due(p) {
         p.ping, p.last_probe = true, now
         p.probes += 1
+        if p.probes >= MOVED_PROBES { reconnect_ask(p) }
         if p.opened && p.probes >= CHECK_PROBES {
             if p.probes == CHECK_PROBES { crypto.rand_bytes(([^]u8)(&p.check)[:8]) }
             check_send(e, p.address, .Check, p.salt, p.check, mac_key(p.key), p.remote)
@@ -522,6 +526,7 @@ echo_receive :: proc(p: ^Peer, proof: []u8) {
     if p.here >= counter { return }
     if path_differs(p.address, p.elsewhere) { congestion_restart(p) }
     p.address, p.here, p.elsewhere = p.elsewhere, counter, {}
+    flight_lost(p) // what went to the old address
 }
 
 // Fills the datagram. True when the extension put something in it.
@@ -599,7 +604,7 @@ data_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     p.stats.bytes_received += u64(len(bytes))
     if from == p.address { p.here = max(p.here, counter) }
     newest := !p.heard || counter > p.newest
-    p.proves = false
+    p.proves, p.from = false, from
     if !body_receive(p, body, counter) {
         if p.state != .Ended { peer_fail(p, .Protocol_Error) }
         return
@@ -645,6 +650,7 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
     silent := now-p.last_receive >= QUIET
     p.last_receive = now
     if take_u8(&r) != 0 && !ack_receive(p, &r) { return false }
+    if p.probes >= MOVED_PROBES { flight_lost(p) }
     asks, skipped, aborted := len(r.rest) > 0, false, false
     messages, chunks, introductions := 0, 0, 0
     if len(r.rest) > 1 { p.quiet = QUIET }
@@ -707,7 +713,12 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
             key: Key
             copy(key[:], take_bytes(&r, KEY_BYTES))
             if r.failed { return false }
-            introduce(p, key)
+            introduce(p, key, false)
+        case .Reconnect:
+            key: Key
+            copy(key[:], take_bytes(&r, KEY_BYTES))
+            if r.failed { return false }
+            introduce(p, key, true)
         case .Agree:
             key: Key
             copy(key[:], take_bytes(&r, KEY_BYTES))
@@ -844,6 +855,20 @@ settle :: proc(p: ^Peer) {
     if p.kept < p.counter { first = p.sent[p.kept%SENT_WINDOW].first }
     queue.consume_front(&p.records, int(first-p.records_from))
     p.records_from = first
+}
+
+// The path is back, or another one is there, and this end heard nothing of what it sent meanwhile: that goes
+// again now. It says nothing about the rate.
+@(private)
+flight_lost :: proc(p: ^Peer) {
+    for n in p.tail..<p.counter {
+        sent := &p.sent[n%SENT_WINDOW]
+        if sent.state != .Flight { continue }
+        sent.state = .Lost
+        resolve(p, n, sent, false)
+    }
+    p.probes, p.ping = 0, true
+    settle(p)
 }
 
 @(private)

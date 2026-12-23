@@ -268,6 +268,21 @@ endpoint_due :: proc(e: ^Endpoint) -> f64 {
     return max(due-e.now, 0)
 }
 
+// The network of this computer is another one, or came back. Without this a connection notices by itself
+// once it gets no answers, which takes a silent one up to Endpoint_Desc.keepalive. This asks on every
+// connection at once, tells the coordinators the addresses again, and has the router map the port anew. If
+// the addresses themselves changed, follow it with connection_advertise.
+endpoint_network_changed :: proc(e: ^Endpoint, mapping: ^Port_Mapping = nil) {
+    if mapping != nil { mapping_restart(mapping) }
+    for slot in e.slots {
+        p := slot.peer
+        if p == nil || p.state != .Connected && p.state != .Closing || p.deaf { continue }
+        p.ping, p.quiet, p.probes = true, QUIET, 0
+        p.addresses_due ||= p.introduces
+        reconnect_ask(p)
+    }
+}
+
 // Closes a connection in order. No more can be written from now on; what was still goes, and so does
 // what the other end had accepted, which can be read as before. A Disconnected event brings the outcome.
 // Reset the streams that nobody will read: what arrives on them has to go somewhere.
