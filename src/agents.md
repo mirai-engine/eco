@@ -10,8 +10,15 @@ T3 thread has open. There is no project mount or sync step.
 
 ## Quick start: lend a whole account
 
-Esteban lends the agents of his computer to Tomas. After [pairing](#permissions) the computers,
-one direction is enough, each one runs one command.
+Esteban lends the agents of his computer to Tomas, without a terminal and also while he is away.
+
+1. **Esteban** chooses **Devices → Invite friend → Use my AI agents** in Eco, then **Create & copy**,
+   and sends the code to Tomas.
+2. **Tomas** chooses **Devices → Pair computer → Enter code**, pastes it, and presses **Connect** and
+   then **Add to T3 Code**.
+
+See [Invite a friend](README.md#invite-a-friend) for what the code allows and how to withdraw it. For
+computers that are already [paired](#permissions), one direction is enough, each one can also run a command.
 
 ```sh
 # On Esteban's computer. The name is the one his Eco shows for Tomas's device.
@@ -27,7 +34,8 @@ T3 Code on Tomas's computer now has **Claude · esteban**, **Codex · esteban** 
 | Feature | Notes |
 | --- | --- |
 | Any folder | Each thread works in its own folder. No share or return connection is needed. |
-| Images | In prompts, and `eco_read_image` for PNG, JPEG, WebP and GIF files of the project. Codex and Claude only. |
+| Images | In prompts, and `eco_read_image` for PNG, JPEG, WebP and GIF files of the project. |
+| Effort | Next to the model, with the levels that each model takes, from low to max. |
 | Long commands | 5 minutes by default, up to 60 when the agent asks for it with `timeout_ms`. **Stop** ends the command and all it started. |
 | MCP servers of T3 Code | Including its own, so the agent can delegate to other providers, worktrees and linked computers. |
 | Resume | After a lost connection, a stopped turn or a restart of T3 Code. |
@@ -144,8 +152,8 @@ grant, run `eco control end-agents "$MAC_PUB"` with the requesting device's publ
 ### Preauthorize an unattended agent computer
 
 On the agent computer, **Devices → mac → What you allow mac → Let it use them…** lets
-you select a duration for all three CLIs and usage reporting. Set **Its folder** to
-`mirai` to limit the approval to that name. The default in this dialog is 12 hours.
+you select a duration for all three CLIs and usage reporting. Under **Its folder**
+choose **Any folder**, or **Only one folder** and enter `mirai`. The default in this dialog is 12 hours.
 For specific providers use `eco --host mac --share mirai agents allow --for 1d --no-usage codex claude`.
 The CLI's `--for` accepts `12h`, `1d`, `1w` or `always`. Omitting it retains the original
 permanent CLI grant. Omitting `--no-usage` enables limits. Each manual grant replaces the
@@ -194,13 +202,17 @@ without shell quoting. Create one entry for each provider you want.
 
 For one shared folder, add `--share` and `mirai` before `acp`.
 
-Choose the model in T3. Start with **Supervised**. Eco requests permission for each edit,
+Choose the model and its effort in T3. **CLI default** leaves the effort to the CLI. Codex gets it with
+each turn and Claude Code in the running session. Antigravity has a model for each effort, so Eco groups
+them and starts it again with the conversation so far when you change either.
+
+Start with **Supervised**. Eco requests permission for each edit,
 command and MCP call. T3 can answer automatically in other permission modes. Reading and
 listing files inside the folder needs no approval. Eco checks the folder and the device
 identity before sending a prompt and before each tool. With `--share`, it also checks the
 grant and requires the exact root of that share, so a worktree needs its own share.
 
-The adapter supports ACP v1 over stdio: model selection, text and image prompts, streamed
+The adapter supports ACP v1 over stdio: model and effort selection (`thought_level`), text and image prompts, streamed
 updates, permissions, MCP servers over stdio and HTTP, cancellation, `session/load` and session
 close. The T3 client negotiates v1 from its v2 probe. No command is automatically replayed
 after an interruption.
@@ -287,19 +299,22 @@ concurrent edits to the same file.
 - Claude Code runs in restricted mode with built-in tools disabled and one in-process
   MCP server with the same tools, also when it resumes.
 - Antigravity is **experimental**. Eco uses a temporary primary agent with only the
-  `finish` tool for returning structured decisions, strict permissions and deny rules.
-  It checks the startup profile, mode, schema and directory and stops on reported
-  native actions. The CLI can advertise its general tool registry even when the
+  `finish` tool for returning structured decisions, and rules that deny files, commands and URLs.
+  It checks the startup profile, mode, schema and directory and ends the process on any other
+  native action. The CLI can advertise its general tool registry even when the
   profile is restricted. This is a
   policy boundary inside the CLI. The CLI runs under the agent computer's user account.
-  Start a fresh session to change the Antigravity model. Its headless mode takes only text.
-  Images would need a tool that reads files of the agent computer, so Eco refuses them.
+  Its headless mode takes only text, and its own `read_file` opens any file of the agent computer once
+  it may open one, so that one stays denied. The images of a turn wait in a private temporary folder, and
+  a small MCP server of Eco shows them by number. It takes no path. No other tool or MCP server is allowed,
+  including those of the owner. Eco deletes the images after the turn, and the copies in the log of
+  the CLI when the session ends.
 
 Run `python3 -B src/agents_test.py -v` after building on macOS or Linux. The suite uses
 real loopback listeners and simulated providers. `python3 -B src/agents_cli_test.py` is an
 optional compatibility check with all three executables installed. It uses disposable homes and
 local model responses to check the tools that each CLI offers, that it reads no personal
-instructions, MCP, images, cancellation and resume. CLI versions tested on Apple Silicon were
+instructions, MCP, images, effort, cancellation and resume. CLI versions tested on Apple Silicon were
 Codex 0.179.0, Claude Code 2.1.357 and Antigravity 1.6.3.
 With Node.js and an installed T3 checkout, run
 `python3 -B src/agents_t3_test.py /path/to/t3code` to verify the ACP client and HTTP

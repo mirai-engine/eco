@@ -11,7 +11,7 @@ from pathlib import Path
 from agy import Agy
 from claude import Claude
 from codex import Codex
-from common import (Beat, Error, Inbox, MAX_PROMPT, PROTOCOL, PROVIDERS, images, provider_env, read, send,
+from common import (EFFORTS, Beat, Error, Inbox, MAX_PROMPT, PROTOCOL, PROVIDERS, images, provider_env, read, send,
                     target)
 from limits import windows
 from sessions import Session
@@ -37,12 +37,16 @@ def binary(provider):
 
 
 def model_list(items):
-    result = {"default": "CLI default"}
-    for key, value in items:
+    """What the CLI offers: rows of an id, a name and the efforts that the model takes."""
+    result, efforts = {"default": "CLI default"}, {}
+    for key, value, levels in items:
         if (isinstance(key, str) and key.strip() and len(key) <= 160 and key.isprintable() and
                 not key.startswith("-") and isinstance(value, str) and value.strip() and value.isprintable()):
             result[key] = value.strip()[:160]
-    return [{"modelId": k, "name": v} for k, v in result.items()]
+            efforts[key] = [e for e in EFFORTS if e in levels]
+        elif key == "default":
+            efforts[key] = [e for e in EFFORTS if e in levels]
+    return [{"modelId": k, "name": v, "efforts": efforts.get(k, [])} for k, v in result.items()]
 
 
 def inspect_agent(provider, usage):
@@ -108,13 +112,17 @@ def run_session(req, host, identity, peer, allowed):
                     return  # The caller left.
                 if msg.get("type") == "tool_progress":
                     continue
-                model = msg.get("model")
-                if msg.get("type") != "prompt" or model not in [m["modelId"] for m in models]:
+                model, effort = msg.get("model"), msg.get("effort", "default")
+                levels = next((m["efforts"] for m in models if m["modelId"] == model), None)
+                if msg.get("type") != "prompt" or levels is None:
                     raise Error("Invalid prompt or unavailable model")
+                if effort not in ("default", *levels):
+                    raise Error("That model does not take this effort")
                 text, pictures = prompt_content(msg)
                 with Beat(send, {"type": "progress"}):
                     try:
-                        proc.prompt(text, pictures, None if model == "default" else model, workspace)
+                        proc.prompt(text, pictures, None if model == "default" else model,
+                                    None if effort == "default" else effort, workspace)
                     finally:
                         workspace.flush()
                 send({"type": "done"})

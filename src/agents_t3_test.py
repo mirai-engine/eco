@@ -57,12 +57,15 @@ const program = Effect.gen(function* () {
     ));
     yield* Effect.gen(function* () {
       const acp = yield* AcpClient.AcpClient;
-      const permissions = [], updates = [];
+      const permissions = [], updates = [], said = [];
       yield* acp.handleRequestPermission(request => Effect.sync(() => {
         permissions.push(request.toolCall.kind);
         return { outcome: { outcome: "selected", optionId: "allow" } };
       }));
-      yield* acp.handleSessionUpdate(msg => Effect.sync(() => updates.push(msg.update.sessionUpdate)));
+      yield* acp.handleSessionUpdate(msg => Effect.sync(() => {
+        updates.push(msg.update.sessionUpdate);
+        if (msg.update.sessionUpdate === "agent_message_chunk") said.push(msg.update.content.text);
+      }));
       const init = yield* acp.agent.initialize({
         protocolVersion: 2, clientInfo: { name: "t3code", version: "1.0" },
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
@@ -70,7 +73,7 @@ const program = Effect.gen(function* () {
       assert.equal(init.protocolVersion, 1);
       const caps = init.agentCapabilities;
       assert.equal(caps.loadSession, true);
-      assert.equal(caps.promptCapabilities.image, provider !== "agy");
+      assert.equal(caps.promptCapabilities.image, true);
       // The shape that T3 gives its own server for an agent that defers tools through a proxy.
       const mcpServers = [{ name: "t3-code", command: process.env.MCP, args: ["--serve", "PRIVATE-ARGUMENT"],
         env: [{ name: "MCP_TOKEN", value: "PRIVATE-TOKEN" }] }];
@@ -79,25 +82,32 @@ const program = Effect.gen(function* () {
       const model = session.configOptions[0].options.at(-1).value;
       const config = yield* acp.agent.setSessionConfigOption({ sessionId, configId: "model", value: model });
       assert.equal(config.configOptions[0].currentValue, model);
+      // The option that T3 shows as Effort is found by its category.
+      const thought = config.configOptions.find(option => option.category === "thought_level");
+      assert(thought.type === "select" && thought.currentValue === "default");
+      assert(["low", "high"].every(level => thought.options.some(option => option.value === level)));
+      const harder = yield* acp.agent.setSessionConfigOption({ sessionId, configId: thought.id, value: "high" });
+      assert.equal(harder.configOptions.find(option => option.id === thought.id).currentValue, "high");
+      assert.equal(harder.configOptions[0].currentValue, model);
+      yield* acp.agent.prompt({ sessionId, prompt: [{ type: "text", text: "effort" }] });
+      assert.match(said.join(""), /high/);
       const response = yield* acp.agent.prompt({ sessionId, prompt: [{ type: "text", text: "go" }] });
       assert.equal(response.stopReason, "end_turn");
       assert.deepEqual(permissions, ["edit", "edit", "execute"]);
       assert(updates.includes("agent_message_chunk"));
       permissions.length = 0;
       const prompt = [{ type: "text", text: "mcp" }];
-      if (provider !== "agy") {
-        prompt.push({ type: "image", data: process.env.PNG, mimeType: "image/png" });
-      }
+      prompt.push({ type: "image", data: process.env.PNG, mimeType: "image/png" });
       assert.equal((yield* acp.agent.prompt({ sessionId, prompt })).stopReason, "end_turn");
       assert.deepEqual(permissions, ["other", "other"]);
       yield* acp.agent.closeSession({ sessionId });
       updates.length = 0;
       const loaded = yield* acp.agent.loadSession({ sessionId, cwd: process.env.PROJECT, mcpServers });
       assert.equal(loaded.configOptions[0].currentValue, "default");
-      assert.deepEqual(updates, ["user_message_chunk", "agent_message_chunk",
+      assert.deepEqual(updates, ["user_message_chunk", "agent_message_chunk", "user_message_chunk", "agent_message_chunk",
                                  "user_message_chunk", "agent_message_chunk"]);
       yield* acp.agent.closeSession({ sessionId });
-      console.log(provider, "model, approvals, tools, MCP, images and session load passed");
+      console.log(provider, "model, effort, approvals, tools, MCP, images and session load passed");
     }).pipe(Effect.provide(AcpClient.layerChildProcess(child)));
   }
 });

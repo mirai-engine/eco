@@ -20,6 +20,9 @@ MAX_IMAGES = 16 * 1024 * 1024  # Every image of a prompt or of a tool result, de
 MIMES = ("image/png", "image/jpeg", "image/webp", "image/gif")
 ECO = sys.argv[1] if len(sys.argv) > 1 else ""
 PROTOCOL = 2
+# How hard a model thinks, from less to more. Each model says which of these it takes.
+EFFORTS = {"none": "None", "minimal": "Minimal", "low": "Low", "medium": "Medium", "high": "High",
+           "xhigh": "Extra high", "max": "Max"}
 
 
 def interval(value):

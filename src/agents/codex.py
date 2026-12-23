@@ -20,7 +20,8 @@ class Codex(Child):
         self.thread = None
         self.cwd = cwd
         self.tools = [*TOOLS, *tools]
-        self.session = None
+        self.session = self.effort = None
+        self.usual = {}  # The effort of each model when nobody chooses one.
 
     @classmethod
     def open(cls, exe, cwd, tools, session):
@@ -62,8 +63,17 @@ class Codex(Child):
 
     def models(self):
         page = self.rpc("model/list", {"limit": 100})
-        return [(m["model"], m.get("displayName") or m["model"]) for m in page.get("data", [])
-                if m.get("model") and not m.get("hidden")]
+        rows = []
+        for m in page.get("data", []):
+            if not m.get("model") or m.get("hidden"):
+                continue
+            levels = [e.get("reasoningEffort") for e in m.get("supportedReasoningEfforts") or []]
+            rows.append((m["model"], m.get("displayName") or m["model"], levels))
+            self.usual[m["model"]] = m.get("defaultReasoningEffort")
+            if m.get("isDefault"):
+                rows.append(("default", "", levels))
+                self.usual[None] = m.get("defaultReasoningEffort")
+        return rows
 
     def usage(self):
         return self.rpc("account/rateLimits/read", {})
@@ -89,7 +99,7 @@ class Codex(Child):
                     {"type": "input_image", "image_url": url(p)} for p in pictures]}]})
         self.thread = thread
 
-    def prompt(self, text, pictures, model, workspace):
+    def prompt(self, text, pictures, model, effort, workspace):
         if not self.thread:
             self.start(model)
         self.session.user(text, pictures)
@@ -97,6 +107,10 @@ class Codex(Child):
             {"type": "image", "url": url(p)} for p in pictures]}
         if model:
             params["model"] = model
+        # A turn passes its effort on to the next ones, so going back to the usual one takes its name.
+        if chosen := effort or (self.usual.get(model) if self.effort else None):
+            params["effort"] = chosen
+        self.effort = effort
         turn = self.rpc("turn/start", params)["turn"]["id"]
         streamed = set()
         while True:

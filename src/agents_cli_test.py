@@ -118,6 +118,17 @@ class Model(BaseHTTPRequestHandler):
                     dict(type="message_stop"))
 
     def agy(self, payload):
+        # An image that the last message speaks of is looked at before anything else.
+        contents = payload["contents"]
+        texts = [i for i, c in enumerate(contents) if any("text" in p for p in c["parts"]) and c.get("role") == "user"]
+        said = json.dumps(contents[texts[-1]], ensure_ascii=False).replace('\\"', '"') if texts else ""
+        wanted = [(server, int(n)) for numbers, server in re.findall(r'image ([\d, ]+)\. To look.*?ServerName "([^"]+)"', said)
+                  for n in numbers.split(",")]
+        looked = sum("functionResponse" in p for c in contents[texts[-1]:] for p in c["parts"]) if texts else 0
+        if looked < len(wanted):
+            server, number = wanted[looked]
+            self.act("call_mcp_tool", {"ServerName": server, "ToolName": "image", "Arguments": {"number": number}})
+            return
         rows = [json.dumps(c, ensure_ascii=False) for c in payload["contents"] if c.get("role") == "user"]
         # The first message also carries the earlier conversation.
         rows = [r[r.rfind("User request:"):] if "User request:" in r else r for r in rows]
@@ -128,10 +139,22 @@ class Model(BaseHTTPRequestHandler):
         if step:
             tool, args = step
             answer = {"action": tool, **({"arguments_json": json.dumps(args)} if tool.startswith("mcp_") else args)}
-        part = {"functionCall": {"name": "finish", "args": answer}}
+        self.act("finish", answer)
+
+    def act(self, tool, args):
+        part = {"functionCall": {"name": tool, "args": args}}
         self.respond(b"data: " + json.dumps({"candidates": [{
             "content": {"role": "model", "parts": [part]}, "finishReason": "STOP"}]}).encode() + b"\n\n",
             "text/event-stream")
+
+
+def effort(provider, payload):
+    """The effort in what the CLI sends to the model."""
+    if provider == "codex":
+        return payload["reasoning"]["effort"]
+    if provider == "claude":
+        return payload["output_config"]["effort"]
+    return payload["generationConfig"]["thinkingConfig"]["thinkingLevel"].lower()
 
 
 def check(case, provider, server):
@@ -153,26 +176,38 @@ def check(case, provider, server):
     # The CLI must offer nothing that works on the agent computer.
     tools = last()[1]
     if provider == "agy":
-        assert "finish" in tools and tools <= {"finish", "manage_task"}, tools
+        # What it offers to the model besides finish. Eco ends it when it uses one, except for its own images.
+        assert {"finish", "call_mcp_tool"} <= tools <= {
+            "finish", "manage_task", "call_mcp_tool", "list_resources", "read_resource"}, tools
     else:
         assert TOOLS < tools and all(t.startswith(("eco_", "mcp_t3-code_")) for t in tools), tools
-        block = {"type": "image", "data": PNG, "mimeType": "image/png"}
-        before = last()[2].count(PNG)
-        assert case.turn(channel, "LOOK", [block])[1] == "done"
-        assert last()[2].count(PNG) >= before + 2, "the model did not get the images"
+    block = {"type": "image", "data": PNG, "mimeType": "image/png"}
+    before = last()[2].count(PNG)
+    assert case.turn(channel, "LOOK", [block])[1] == "done"
+    assert last()[2].count(PNG) >= before + 2, "the model did not get the images"
+    kept = [p for p in (Path(pair.host["HOME"]) / ".gemini").rglob("*") if p.is_file() and p.suffix in (".png", ".jpeg")]
+    for level in ("high", "low"):
+        assert case.choose(channel, "effort", level)["effort"]["currentValue"] == level
+        assert case.turn(channel, "recall " + level)[1] == "done"
+        got = effort(provider, json.loads(last()[2]))
+        assert got == level, f"{provider} asked for {got} effort instead of {level}"
+        assert "PINEAPPLE" in last()[2], "another effort lost the conversation"
     started = time.monotonic()
     assert case.turn(channel, "WAIT", cancel=lambda: time.sleep(.5))[0] == "cancelled"
     assert time.monotonic() - started < 6
     assert case.turn(channel, "recall one")[1] == "done"
     assert "PINEAPPLE" in last()[2] and last()[1] == tools, "the conversation or its limits were lost"
     channel.close()
+    if provider == "agy":
+        assert kept, "the CLI keeps no copy of an image any more, so Eco has none to delete"
+        wait_for(lambda: not any(p.exists() for p in kept))
     again = case.open(provider, folder, [case.mcp()], load=channel.sid)
     assert ("user_message_chunk", "PINEAPPLE") in again.replayed
     assert case.turn(again, "recall two")[1] == "done"
     assert "PINEAPPLE" in last()[2] and last()[1] == tools, "the conversation or its limits were lost"
     leaked = {w for r in server.requests if r[0] == provider for w in re.findall("PERSONAL-[A-Z]+", r[2])}
     assert not leaked, f"{provider} read personal files of the agent computer: {leaked}"
-    print(provider, "isolation, tools, MCP, long text, cancellation and resume passed", flush=True)
+    print(provider, "isolation, tools, MCP, long text, images, effort, cancellation and resume passed", flush=True)
 
 
 def main():

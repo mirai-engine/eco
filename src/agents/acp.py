@@ -9,7 +9,7 @@ import time
 import uuid
 from pathlib import Path
 
-from common import STALL, Beat, Error, MAX_PROMPT, eco_info, images, read, send, target
+from common import EFFORTS, STALL, Beat, Error, MAX_PROMPT, eco_info, images, read, send, target
 from local import Local
 from mcp_client import Servers
 from tools import KINDS, validate
@@ -25,7 +25,7 @@ def failed(rid, message, code=-32603):
     send({"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}})
 
 
-def prompt_content(blocks, pictures_allowed):
+def prompt_content(blocks):
     """Text and images, within what the agent computer accepts."""
     values, pictures = [], []
     for part in blocks:
@@ -36,11 +36,10 @@ def prompt_content(blocks, pictures_allowed):
             values.append(part["uri"])
         elif "text" in resource:
             values.append(resource["text"])
-        elif part["type"] == "image" and pictures_allowed:
+        elif part["type"] == "image":
             pictures.append({"data": part.get("data"), "mimeType": part.get("mimeType")})
         else:
-            raise Error("Only text, images and text resources are supported" if pictures_allowed else
-                        "This agent only supports text prompts and text resources")
+            raise Error("Only text, images and text resources are supported")
     text = "\n".join(values)
     if len(text.encode()) > MAX_PROMPT:
         raise Error("The text of a prompt must fit in 512 KiB")
@@ -55,7 +54,7 @@ class Session:
         self.cwd = Path(params["cwd"])
         self.cancel = threading.Event()
         self.pending = self.turn = self.channel = None
-        self.model = "default"
+        self.model = self.effort = "default"
         self.keys = target(owner.host)
         # Without a shared folder the tools run here, in the folder of this session.
         if owner.share:
@@ -98,7 +97,7 @@ class Session:
         self.channel.close()
         before = self.remote
         self.connect()
-        if self.model not in [m["modelId"] for m in self.models]:
+        if self.model not in [m["modelId"] for m in self.models] or self.effort not in ("default", *self.efforts()):
             raise Error("Selected model unavailable after reconnect")
         if self.remote != before:
             self.update("agent_message_chunk", content={"type": "text", "text":
@@ -134,11 +133,38 @@ class Session:
                 return
         raise Error("Open the exact folder shared as " + self.owner.share + " before sending a prompt")
 
+    def efforts(self):
+        """Those of the selected model. An older Eco on the other computer names none."""
+        return next((m.get("efforts") or [] for m in self.models if m["modelId"] == self.model), [])
+
     def options(self):
         # ACP v1 names it id. Older versions of T3 Code read configId.
-        return [{"id": "model", "configId": "model", "category": "model", "type": "select", "name": "Model",
+        rows = [{"id": "model", "configId": "model", "category": "model", "type": "select", "name": "Model",
                  "currentValue": self.model,
                  "options": [{"value": m["modelId"], "name": m["name"]} for m in self.models]}]
+        if levels := self.efforts():
+            rows.append({"id": "effort", "configId": "effort", "category": "thought_level", "type": "select",
+                         "name": "Effort", "currentValue": self.effort,
+                         "options": [{"value": "default", "name": "CLI default"}] +
+                                    [{"value": e, "name": EFFORTS.get(e, e)} for e in levels]})
+        return rows
+
+    def choose_model(self, value):
+        effort = None
+        if value not in [m["modelId"] for m in self.models]:
+            # Antigravity has a model for each effort, and a choice saved before names one of those.
+            value, effort = next(((m["modelId"], e) for m in self.models for e in m.get("efforts") or []
+                                  if value == m["modelId"] + "-" + e), (None, None))
+            if value is None:
+                raise Error("Unknown model")
+        self.model = value
+        if effort or self.effort not in self.efforts():
+            self.effort = effort or "default"
+
+    def choose_effort(self, value):
+        if value not in ("default", *self.efforts()):
+            raise Error("The selected model does not take that effort")
+        self.effort = value
 
     def update(self, event, **fields):
         send({"jsonrpc": "2.0", "method": "session/update",
@@ -225,7 +251,7 @@ class Session:
         try:
             if not self.channel.alive():
                 self.reconnect()
-            message = {"type": "prompt", "content": content, "model": self.model}
+            message = {"type": "prompt", "content": content, "model": self.model, "effort": self.effort}
             if self.cancel.is_set():
                 raise Error("Canceled")
             try:
@@ -278,7 +304,6 @@ class Session:
 class ACP:
     def __init__(self, host, share, provider, connect):
         self.host, self.share, self.provider, self.connect = host, share, provider, connect
-        self.images = provider != "agy"
         self.sessions = {}
 
     def handle(self, msg):
@@ -290,7 +315,7 @@ class ACP:
         if method == "initialize":
             reply(rid, {"protocolVersion": 1, "agentInfo": {"name": "eco-" + self.provider,
                         "version": "1"}, "agentCapabilities": {"loadSession": True,
-                        "promptCapabilities": {"embeddedContext": True, "image": self.images},
+                        "promptCapabilities": {"embeddedContext": True, "image": True},
                         "mcpCapabilities": {"http": True, "sse": False},
                         "sessionCapabilities": {"close": {}}}, "authMethods": []})
             return
@@ -325,16 +350,16 @@ class ACP:
         elif s.turn:
             raise Error("A prompt is already running in this session")
         elif method in ("session/set_model", "session/set_config_option"):
-            if method == "session/set_config_option" and params["configId"] != "model":
-                raise Error("Only model selection is supported")
-            model = params["modelId"] if method == "session/set_model" else params["value"]
-            if model not in [m["modelId"] for m in s.models]:
-                raise Error("Unknown model")
-            s.model = model
+            if method == "session/set_model":
+                s.choose_model(params["modelId"])
+            elif params["configId"] in ("model", "effort"):
+                (s.choose_model if params["configId"] == "model" else s.choose_effort)(params["value"])
+            else:
+                raise Error("Only the model and its effort can be selected")
             reply(rid, {} if method == "session/set_model" else {"configOptions": s.options()})
         elif method == "session/prompt":
             s.check_project()
-            content = prompt_content(params["prompt"], self.images)
+            content = prompt_content(params["prompt"])
             s.cancel.clear()
             if s.local:
                 s.local.resume()

@@ -249,7 +249,7 @@ class AntigravityTests(unittest.TestCase):
         sent = []
 
         class Fake(Agy):
-            def start(self, model):
+            def start(self, *_):
                 self.child = self
 
             def write(self, row):
@@ -268,9 +268,9 @@ class AntigravityTests(unittest.TestCase):
             for i in range(300):
                 session.agent(f"{i} " + "ñ\n" * 600)
             with session:
-                Fake("agy", tmp, [], session).prompt("REQUEST", [], None, Workspace)
+                Fake("agy", tmp, [], session).prompt("REQUEST", [], None, None, Workspace)
                 with self.assertRaisesRegex(Error, "too long"):
-                    Fake("agy", tmp, [], session).prompt("x" * 200000, [], None, Workspace)
+                    Fake("agy", tmp, [], session).prompt("x" * 200000, [], None, None, Workspace)
         self.assertTrue(sent[0].endswith("User request:\nREQUEST"))
         self.assertIn("299 ñ", sent[0])
         self.assertIn("Earlier messages omitted", sent[0])
@@ -476,15 +476,24 @@ class Tests(Case):
         with ExitStack() as stack:
             self.pair = Pair(stack, {"NO_ISOLATION": "1"})
             self.pair.allow("codex", "agy")
-            for provider, message in (("codex", "isolatedDynamicTools"), ("agy", "strict permissions")):
+            for provider, message in (("codex", "isolatedDynamicTools"), ("agy", "profile and its permissions")):
                 with self.assertRaisesRegex(Error, message):
                     self.prompt(self.session(provider), "go")
                 self.assertFalse((self.pair.project / (provider + ".txt")).exists())
 
     def test_agy_refuses_native_actions(self):
         self.pair.allow("agy")
-        with self.assertRaisesRegex(Error, "native tool"):
-            self.prompt(self.session("agy"), "native")
+        images = {"ToolName": "image", "Arguments": {"number": 1}}
+        for tool, args in (("run_command", {"CommandLine": "id"}), ("read_file", {"Path": "/etc/hosts"}),
+                           # Nor by way of the folder of the images. Those never go by a path.
+                           ("read_file", {"Path": "_eco_images/../../secret"}), ("read_file", {}),
+                           ("call_mcp_tool", {"ServerName": "personal", **images}),
+                           ("call_mcp_tool", {**images}), ("read_resource", {"ServerName": "personal", "Uri": "file:///"})):
+            with self.subTest(tool=tool, args=args):
+                with self.assertRaisesRegex(Error, "native tool"):
+                    self.prompt(self.session("agy"), "native " + json.dumps([tool, args]))
+        time.sleep(.6)
+        self.assertFalse((Path(self.pair.host["HOME"]) / "survived").exists(), "it went on after a native tool")
 
     def test_agy_rejects_plain_text_actions(self):
         self.pair.allow("agy")
@@ -935,7 +944,7 @@ class ClientSide(Case):
 
     def test_images(self):
         block = {"type": "image", "data": PNG, "mimeType": "image/png"}
-        for provider in ("codex", "claude"):
+        for provider in ("codex", "claude", "agy"):
             with self.subTest(provider=provider):
                 channel = self.open(provider)
                 self.assertTrue(channel.capabilities["promptCapabilities"]["image"])
@@ -948,10 +957,56 @@ class ClientSide(Case):
                             {**block, "data": "%"}, {"type": "audio"}):
                     with self.assertRaises(Error):
                         self.turn(channel, "see", [bad])
+        # Those that Antigravity looked at do not stay on its computer.
+        self.assertFalse(list(self.pair.base.rglob("img_*")))
+
+    def choose(self, channel, option, value):
+        """Change an option as T3 Code does, and return all of them by name."""
+        channel.write({"jsonrpc": "2.0", "id": 5, "method": "session/set_config_option",
+                       "params": {"sessionId": channel.sid, "configId": option, "value": value}})
+        row = channel.next(5)
+        if "error" in row:
+            raise Error(row["error"]["message"])
+        return {o["id"]: o for o in row["result"]["configOptions"]}
+
+    def test_effort(self):
+        levels = {"codex": ["low", "medium", "high", "xhigh"], "claude": ["low", "medium", "high", "xhigh", "max"],
+                  "agy": ["low", "high"]}
+        # What each CLI is told: Codex goes back to the usual effort by its name, and Antigravity has a model for each.
+        told = {"codex": ("gpt-test high", "gpt-test low", "gpt-test medium"),
+                "claude": ("sonnet-test high", "sonnet-test low", "sonnet-test None"),
+                "agy": ("gem-test-high None", "gem-test-low None", "gem-test None")}
+        for provider in levels:
+            with self.subTest(provider=provider):
+                channel = self.open(provider)
+                self.assertEqual(self.turn(channel, "PINEAPPLE")[1], "done")
+                models = self.choose(channel, "model", "default")["model"]["options"]
+                options = self.choose(channel, "model", models[-1]["value"])
+                effort = options["effort"]
+                self.assertEqual((effort["category"], effort["type"], effort["currentValue"], effort["configId"]),
+                                 ("thought_level", "select", "default", "effort"))
+                self.assertEqual([o["value"] for o in effort["options"]], ["default", *levels[provider]])
+                for bad in ("turbo", "none", ""):
+                    with self.assertRaisesRegex(Error, "does not take that effort"):
+                        self.choose(channel, "effort", bad)
+                for value, seen in zip(("high", "low", "default"), told[provider]):
+                    self.assertEqual(self.choose(channel, "effort", value)["effort"]["currentValue"], value)
+                    self.assertEqual(self.turn(channel, "effort")[1], seen)
+                # A new process for another effort still knows the conversation.
+                self.choose(channel, "effort", "high")
+                self.assertEqual(self.turn(channel, "recall")[1], "remembers")
+                channel.close()
+        # A choice that T3 Code saved when each effort was a model.
         channel = self.open("agy")
-        self.assertFalse(channel.capabilities["promptCapabilities"]["image"])
-        with self.assertRaisesRegex(Error, "only supports text"):
-            self.turn(channel, "see", [block])
+        options = self.choose(channel, "model", "gem-test-low")
+        self.assertEqual((options["model"]["currentValue"], options["effort"]["currentValue"]), ("gem-test", "low"))
+        # The CLI takes an effort for its own choice of a model too.
+        self.assertEqual(self.choose(channel, "model", "default")["effort"]["currentValue"], "low")
+        self.assertEqual(self.turn(channel, "effort")[1], "None low")
+        with self.assertRaisesRegex(Error, "Unknown model"):
+            self.choose(channel, "model", "gem-test-max")
+        with self.assertRaisesRegex(Error, "Only the model and its effort"):
+            self.choose(channel, "mode", "x")
 
     def test_long_commands(self):
         for provider in ("codex", "claude", "agy"):

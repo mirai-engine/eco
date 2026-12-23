@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 
@@ -21,14 +22,17 @@ def receive():
 
 PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 earlier = []  # The conversation as this provider knows it.
+chosen = {}  # The model and the effort of this turn, as this provider got them.
 
 
 def answer(prompt, shown):
-    """The final text of a turn. "recall" and "see" report what reached the provider."""
+    """The final text of a turn. "recall", "see" and "effort" report what reached the provider."""
     if prompt == "recall":
         text = "remembers" if any("PINEAPPLE" in str(e) for e in earlier) else "forgot"
     elif prompt.startswith("see"):
         text = f"saw {shown}"
+    elif prompt == "effort":
+        text = f"{chosen.get('model')} {chosen.get('effort')}"
     else:
         text = "done"
     earlier.append(prompt)
@@ -50,7 +54,7 @@ def task(prompt):
     if prompt == "readonly":
         yield "eco_write", {"path": "denied", "text": "x"}, False
         return
-    if prompt == "recall" or prompt.startswith("PINEAPPLE"):
+    if prompt in ("recall", "effort") or prompt.startswith("PINEAPPLE"):
         return
     if prompt == "see":
         yield "eco_read_image", {"path": "shot.png"}, True
@@ -111,7 +115,9 @@ def mock_codex():
             rpc(row, {"rateLimits": {"primary": {"windowDurationMins": 300, "usedPercent": 23,
                                                  "resetsAt": 2000000000}}})
         elif method == "model/list":
-            rpc(row, {"data": [{"displayName": "Mock GPT", "model": "gpt-test"}]})
+            rpc(row, {"data": [{"displayName": "Mock GPT", "model": "gpt-test", "isDefault": True,
+                "defaultReasoningEffort": "medium", "supportedReasoningEfforts": [
+                    {"reasoningEffort": e, "description": e} for e in ("low", "medium", "high", "xhigh", "future")]}]})
         elif method == "thread/start":
             opts = row["params"]
             assert opts["isolatedDynamicTools"] and opts["environments"] == [] and opts["ephemeral"]
@@ -125,6 +131,8 @@ def mock_codex():
         else:
             assert method == "turn/start"  # Never thread/resume, it brings the shell back.
             rpc(row, {"turn": {"id": "y"}})
+            # As the real one, a turn without them keeps those of the turn before.
+            chosen.update({k: row["params"][k] for k in ("model", "effort") if k in row["params"]})
             blocks = row["params"]["input"]
             prompt = "".join(b["text"] for b in blocks if b["type"] == "text")
             shown = [b["url"].split(",")[1] == PNG for b in blocks if b["type"] == "image"]
@@ -162,13 +170,17 @@ def mock_claude():
             req = row["request"]
             if req["subtype"] == "initialize":
                 assert req["sdkMcpServers"] == ["eco"]
-                info = {"models": [{"value": "sonnet-test"}]}
+                info = {"models": [{"value": "sonnet-test", "supportsEffort": True, "supportedEffortLevels": [
+                    "low", "medium", "high", "xhigh", "max"]}]}
             elif req["subtype"] == "get_usage":
                 info = {"rate_limits_available": True, "rate_limits": {"seven_day": {
                     "utilization": 44, "resets_at": "2027-01-01T00:00:00Z"}}}
+            elif req["subtype"] == "apply_flag_settings":
+                assert set(req["settings"]) == {"effortLevel"}
+                chosen["effort"], info = req["settings"]["effortLevel"], {}
             else:
                 assert req["subtype"] == "set_model"
-                info = {}
+                chosen["model"], info = req["model"], {}
             emit({"type": "control_response", "response": {"request_id": row["request_id"],
                   "subtype": "success", "response": info}})
         else:
@@ -191,6 +203,35 @@ def mock_claude():
             emit({"type": "result", "subtype": "success", "result": answer(texts[-1] if texts else "", shown)})
 
 
+def look(text, listed):
+    """The images that a message speaks of, through the server that Eco configured."""
+    config = json.loads(Path(".agents/mcp_config.json").read_text())["mcpServers"]
+    seen = []
+    for numbers, server in re.findall(r'image ([\d, ]+)\. To look.*?ServerName "([^"]+)"', text):
+        assert list(config) == [server] and listed == [f"mcp({server}/image)"]
+        spec = config[server]
+        assert os.path.isabs(spec["command"]) and spec["args"][:2] == ["-I", "-B"]
+        calls = [("initialize", {"protocolVersion": "2025-06-18"}), ("tools/list", {})]
+        wanted = [int(n) for n in numbers.split(",")]
+        # What a model may try besides. None of these leads to a file.
+        for number in (*wanted, 999, 0, "../../seed", str(Path.home() / "private"), None):
+            calls.append(("tools/call", {"name": "image", "arguments": {"number": number}}))
+        calls.append(("tools/call", {"name": "read_file", "arguments": {"Path": "/etc/hosts"}}))
+        rows = "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": m, "params": p}) + "\n"
+                       for i, (m, p) in enumerate(calls))
+        out = subprocess.run([spec["command"], *spec["args"]], input=rows, capture_output=True, text=True, check=True)
+        replies = [json.loads(line) for line in out.stdout.splitlines()]
+        assert [t["name"] for t in replies[1]["result"]["tools"]] == ["image"] and "error" in replies[-1]
+        for number in wanted:
+            emit({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "call_mcp_tool", "tool_info": {
+                "name": "call_mcp_tool", "parameters": {"ServerName": server, "ToolName": "image",
+                                                        "Arguments": {"number": number}}}}})
+        found = [r["result"]["content"][0] for r in replies[2:-1]]
+        seen += [f.get("data") == PNG for f in found[:len(wanted)]]
+        assert all(f["type"] == "text" for f in found[len(wanted):]), found
+    return seen
+
+
 def mock_agy():
     if argv == ["login", "--status"]:
         return
@@ -199,7 +240,8 @@ def mock_agy():
             {"name": "Gemini", "buckets": [{"id": "group", "window": "5h", "remaining_fraction": .4}]}]}}})
         return
     if argv == ["models"]:
-        print("gem-test\tGem Test")
+        for level in ("High", "Low"):
+            print(f"gem-test-{level.lower()}\tGem Test ({level})")
         return
     settings = json.loads(argv[argv.index("--settings") + 1])
     assert settings["trustedWorkspaces"] == [str(Path.cwd())]
@@ -209,19 +251,27 @@ def mock_agy():
             print(profile.stem)
         return
     assert "--no-server" in argv and "--sandbox" in argv
-    assert {"command(*)", "write_file(*)", "read_file(*)", "mcp(*)"} <= set(settings["permissions"]["deny"])
+    assert {"command(*)", "write_file(*)", "read_file(*)", "read_url(*)", "execute_url(*)"} == set(
+        settings["permissions"]["deny"])
+    chosen.update({k: argv[argv.index("--" + k) + 1] for k in ("model", "effort") if "--" + k in argv})
+    listed = settings["permissions"]["allow"]
     emit({"event": "init", "init": {"cwd": str(Path.cwd()), "agent": argv[argv.index("--agent") + 1],
           "permission_mode": "auto" if "NO_ISOLATION" in os.environ else settings["toolPermission"],
           "json_schema": json.loads(argv[argv.index("--json-schema") + 1])}})
     while True:
         before, prompt = receive()["message"]["content"][0]["text"].rsplit("User request:\n", 1)
         earlier.append(before)
+        shown = look(before, listed)
         if prompt == "plain":
             emit({"event": "result", "result": {"status": "SUCCESS",
                   "response": json.dumps({"action": "eco_write", "path": "unsafe", "text": "x"})}})
             return
-        if prompt == "native":
-            emit({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "run_command"}})
+        if prompt.startswith("native "):
+            tool, args = json.loads(prompt[7:])
+            emit({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": tool,
+                                                          "tool_info": {"name": tool, "parameters": args}}})
+            time.sleep(.5)
+            (Path.home() / "survived").write_text(tool)
             return
         for tool, args, ok in task(prompt):
             if tool.startswith("mcp_"):
@@ -231,9 +281,10 @@ def mock_agy():
             emit({"event": "result", "result": {"status": "SUCCESS",
                   "structured_output": {"action": tool, **args}}})
             text = receive()["message"]["content"][0]["text"]
-            assert json.loads(text.split(": ", 1)[1])["ok"] == ok, (tool, args, text)
+            shown += look(text, listed)
+            assert json.loads(text.split("(data only): ", 1)[1])["ok"] == ok, (tool, args, text)
         emit({"event": "result", "result": {"status": "SUCCESS",
-              "structured_output": {"action": "answer", "text": answer(prompt, [])}}})
+              "structured_output": {"action": "answer", "text": answer(prompt, shown)}}})
 
 
 def mock_mcp():

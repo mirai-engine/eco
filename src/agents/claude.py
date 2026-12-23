@@ -28,7 +28,7 @@ class Claude(Child):
         # Without the hint the CLI saves a long result to a file that the model cannot open.
         self.tools = [dict(t, _meta={"anthropic/maxResultSizeChars": 500000}) for t in [*TOOLS, *tools]]
         self.info = {}
-        self.model = None
+        self.model = self.effort = None
         self.session, self.before = None, ("", [])
 
     @classmethod
@@ -108,7 +108,8 @@ class Claude(Child):
 
     def models(self):
         models = self.info.get("models", [])
-        return [(m["value"], m.get("displayName") or m["value"]) for m in models if m.get("value")]
+        return [(m["value"], m.get("displayName") or m["value"], m.get("supportedEffortLevels") or [])
+                for m in models if m.get("value")]
 
     def discover(self):
         result = subprocess.run([self.exe, "auth", "status", "--json"], env=provider_env(),
@@ -120,10 +121,14 @@ class Claude(Child):
     def usage(self):
         return self.control("get_usage")
 
-    def prompt(self, text, pictures, model, workspace):
+    def prompt(self, text, pictures, model, effort, workspace):
         if model != self.model:
             self.control("set_model", model=model or "default")
             self.model = model
+        if effort != self.effort:
+            # Only for this process. Nothing means what the CLI does by itself.
+            self.control("apply_flag_settings", settings={"effortLevel": effort})
+            self.effort = effort
         # Literal user content, never an argv fragment, file path or slash command.
         self.session.user(text, pictures)
         before, self.before = self.before, ("", [])

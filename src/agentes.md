@@ -6,9 +6,24 @@ siempre se usan en tu Mac.
 
 ## Lo más corto: que un amigo te preste su cuenta
 
-Esteban te presta los agentes de su PC para usarlos en **cualquier carpeta** de la tuya.
-Primero vinculen las dos PCs como indica el [punto 2](#2-conectá-las-dos-casas). Alcanza con que la
-tuya llegue a la de él. Después cada uno ejecuta un comando.
+Esteban te presta los agentes de su PC para usarlos en **cualquier carpeta** de la tuya. Nadie abre
+una terminal, y él no tiene que estar frente a su PC cuando te conectás.
+
+1. **Esteban** abre Eco y elige **Devices → Invite friend → Use my AI agents**. Marca los agentes, cuánto
+   dura el acceso y hasta cuándo sirve el código. Con **Create & copy** lo copia y te lo manda por un
+   chat privado.
+2. **Vos** abrís Eco y elegís **Devices → Pair computer → Enter code**. Tocá **Paste** y **Connect**. No hay
+   dígitos para comparar ni nada que aprobar del otro lado.
+3. **Vos** tocás **Add to T3 Code**. Listo.
+
+La PC de Esteban tiene que estar prendida y con Eco aceptando conexiones. El código es una contraseña:
+sirve **una sola vez**, vence, y quien lo tenga recibe lo que Esteban eligió. Lo puede anular con
+**Revoke** en **Devices → Open invites** mientras nadie lo haya usado. Si están en casas distintas, Esteban
+necesita un [coordinador](relay.md) configurado en **This PC → Advanced**. El tuyo se configura solo con
+el código. Con el mismo botón puede compartir una carpeta o dar acceso completo a su PC.
+
+Si las PCs ya están vinculadas, como indica el [punto 2](#2-conectá-las-dos-casas), también alcanza
+con un comando en cada una.
 
 ```sh
 # En la PC de Esteban. El nombre es el que su Eco muestra para tu equipo.
@@ -21,7 +36,8 @@ eco --host esteban t3 add
 En T3 Code te aparecen **Claude · esteban**, **Codex · esteban** y **Antigravity · esteban**.
 
 - **Cualquier carpeta o worktree**. Cada hilo trabaja en la carpeta que tiene abierta.
-- **Imágenes** en los mensajes, y el agente puede mirar las del proyecto. Solo con Claude y Codex.
+- **Imágenes** en los mensajes, y el agente puede mirar las del proyecto.
+- **Esfuerzo** al lado del modelo, con los niveles que acepta cada uno, de bajo a máximo.
 - **Comandos largos**, de 5 minutos o hasta 60 si el agente lo pide. **Stop** los corta en el acto.
 - **Subagentes en tus otras PCs**. El agente usa los servidores MCP de tu T3 Code, incluido el
   propio, así que puede delegar tareas a otros agentes, worktrees y equipos que tengas vinculados.
@@ -134,11 +150,11 @@ no reinicia el plazo. Al vencer se corta la sesión de agentes aunque esté abie
 Si vence primero, los agentes pierden el acceso al proyecto aunque sigan visibles.
 
 **Si va a quedar sola la otra PC**, podés habilitar el acceso de antemano en
-**Devices → mac → What you allow mac → Let it use them…**. En **Its folder** poné
-`mirai`, elegí el plazo y presioná **Allow all three**. El plazo empieza en ese momento.
+**Devices → mac → What you allow mac → Let it use them…**. En **Its folder** elegí
+**Any folder**, o **Only one folder** y escribí `mirai`. Elegí el plazo y presioná **Allow all three**. El plazo empieza en ese momento.
 Para elegir agentes por terminal, por ejemplo por 12 horas sin compartir las cuotas, usá
 `eco --host mac --share mirai agents allow --for 12h --no-usage codex claude`. La
-activación manual reemplaza el permiso anterior. Si dejás el campo vacío u omitís
+activación manual reemplaza el permiso anterior. Con **Any folder**, o si omitís
 `--share`, podés usar los agentes en cualquier carpeta de tu Mac, sin compartirla.
 
 ## 4. Agregá los agentes a T3 Code
