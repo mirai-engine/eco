@@ -638,12 +638,18 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
         p.newest, p.newest_time, p.heard = counter, now, true
         p.last_arrival, p.last_arrival_time = counter, now
     }
+    silent := now-p.last_receive >= QUIET
     p.last_receive = now
     if take_u8(&r) != 0 && !ack_receive(p, &r) { return false }
     asks, skipped, aborted := len(r.rest) > 0, false, false
     messages, chunks, introductions := 0, 0, 0
     if len(r.rest) > 1 { p.quiet = QUIET }
-    else if asks { p.quiet = min(p.quiet*QUIET_GROWTH, e.desc.keepalive) } // one end asks for both
+    else if asks {
+        // Only a question. One end asks for both, and after a silence it is answered before it asks again.
+        // During a transfer the answer takes its time, as the rate is measured by it.
+        p.quiet = min(p.quiet*QUIET_GROWTH, e.desc.keepalive)
+        p.ack_now ||= silent
+    }
     reason: u8
     code: u64
     for len(r.rest) > 0 {

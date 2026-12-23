@@ -9,10 +9,8 @@ with different ones do not connect and say so.
 
 ## Build and pair
 
-The verified builds are macOS arm64 and Ubuntu 24.04 Linux arm64. Build with Odin containing
-`core:crypto/noise` and `core:crypto/aegis` (tested with `dev-2026-10`; Windows builds need
-`dev-2026-11` or newer, whose `wmain` entry point delivers arguments as UTF-8), a C toolchain and
-Git. The
+The verified builds are macOS arm64 and Linux x64. Build with Odin `dev-2026-12` or newer (set `ODIN`
+to its path if another one is first in `PATH`), a C toolchain and Git. The
 script fetches pinned odin-blake3 sources. On Linux, `pkg-config` and liburing development
 headers enable the optional io_uring backend. All cryptography is Odin's; nothing links OpenSSL.
 
