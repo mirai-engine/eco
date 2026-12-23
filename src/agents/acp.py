@@ -137,6 +137,23 @@ class Session:
         """Those of the selected model. An older Eco on the other computer names none."""
         return next((m.get("efforts") or [] for m in self.models if m["modelId"] == self.model), [])
 
+    def available_models(self):
+        """ACP ModelInfo rows, advertising each model's effort levels in _meta."""
+        rows = []
+        for m in self.models:
+            levels = m.get("efforts") or []
+            row = {"modelId": m["modelId"], "name": m["name"]}
+            if levels:
+                row["_meta"] = {
+                    "reasoningEfforts": [{"value": "default", "label": "CLI default"}]
+                    + [{"value": e, "label": EFFORTS.get(e, e)} for e in levels],
+                    "reasoningEffort": "default",
+                }
+            else:
+                row["_meta"] = {"supportsReasoningEffort": False}
+            rows.append(row)
+        return rows
+
     def options(self):
         # ACP v1 names it id. Older versions of T3 Code read configId.
         rows = [{"id": "model", "configId": "model", "category": "model", "type": "select", "name": "Model",
@@ -330,7 +347,7 @@ class ACP:
             for row in s.history:
                 s.update(row["role"] + "_message_chunk", content={"type": "text", "text": row["text"]})
             reply(rid, {**({} if load else {"sessionId": s.id}),
-                        "models": {"currentModelId": s.model, "availableModels": s.models},
+                        "models": {"currentModelId": s.model, "availableModels": s.available_models()},
                         "configOptions": s.options()})
             return
         if "id" not in msg and method != "session/cancel":

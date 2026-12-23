@@ -108,8 +108,11 @@ class Claude(Child):
 
     def models(self):
         models = self.info.get("models", [])
-        return [(m["value"], m.get("displayName") or m["value"], m.get("supportedEffortLevels") or [])
+        rows = [(m["value"], m.get("displayName") or m["value"], m.get("supportedEffortLevels") or [])
                 for m in models if m.get("value")]
+        if rows and not any(k == "default" for k, _, _ in rows):
+            rows.append(("default", "", rows[0][2]))
+        return rows
 
     def discover(self):
         result = subprocess.run([self.exe, "auth", "status", "--json"], env=provider_env(),

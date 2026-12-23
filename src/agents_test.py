@@ -872,6 +872,7 @@ class ClientSide(Case):
             channel.replayed.append((update["sessionUpdate"], update["content"]["text"]))
         if "error" in row:
             raise Error(row["error"]["message"])
+        channel.setup = row["result"]
         channel.sid = load or row["result"]["sessionId"]
         self.assertEqual("sessionId" in row["result"], not load)
         return channel
@@ -979,6 +980,13 @@ class ClientSide(Case):
         for provider in levels:
             with self.subTest(provider=provider):
                 channel = self.open(provider)
+                # Initial discovery already advertises effort on default and per model in _meta.
+                initial = {o["id"]: o for o in channel.setup["configOptions"]}
+                self.assertIn("effort", initial)
+                listed = channel.setup["models"]["availableModels"]
+                self.assertTrue(all("efforts" not in m for m in listed))
+                advertised = [o["value"] for o in listed[-1]["_meta"]["reasoningEfforts"]]
+                self.assertEqual(advertised, ["default", *levels[provider]])
                 self.assertEqual(self.turn(channel, "PINEAPPLE")[1], "done")
                 models = self.choose(channel, "model", "default")["model"]["options"]
                 options = self.choose(channel, "model", models[-1]["value"])
