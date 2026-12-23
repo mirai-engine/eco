@@ -19,7 +19,7 @@ from smoke import BINARY, background, cli, send_message, read_message
 
 
 def relay(sock, target, stop, drop):
-    """Pass everything both ways, except one large packet from the server when `drop` is set."""
+    """Pass everything both ways, except one packet of video from the server when `drop` is set."""
     client = None
     sock.settimeout(0.1)
     while not stop.is_set():
@@ -30,7 +30,7 @@ def relay(sock, target, stop, drop):
         if source != target:
             client = source
             sock.sendto(packet, target)
-        elif len(packet) > 1000 and drop.is_set():
+        elif len(packet) > 150 and drop.is_set():
             drop.clear()
         else:
             sock.sendto(packet, client)

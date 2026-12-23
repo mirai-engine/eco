@@ -84,6 +84,7 @@ Peer :: struct {
     here: u64, // the newest datagram that came from address
     echo: [PROOF_BYTES]u8, // of the last Challenge, which waits to go back
     echo_due: bool,
+    proves: bool, // the datagram that came last has a Challenge or an Echo
     secure: Secure,
     handshake: ^Handshake, // until confirmed
     stats: Connection_Stats,
@@ -494,6 +495,16 @@ challenge_send :: proc(p: ^Peer, to: Address, counter: u64) {
     datagram_send(p, &w, true, to)
 }
 
+@(private)
+echo_send :: proc(p: ^Peer, to: Address) {
+    if p.counter-p.tail >= SENT_WINDOW-1 { return }
+    p.echo_due = false
+    w := datagram_begin(p, false)
+    put_u8(&w, u8(Frame.Echo))
+    put_bytes(&w, p.echo[:])
+    datagram_send(p, &w, true, to)
+}
+
 // Whether this comes back from the Challenge to this address. counter is that of the datagram it answered.
 @(private)
 echo_proves :: proc(p: ^Peer, proof: []u8, address: Address) -> bool {
@@ -584,11 +595,16 @@ data_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     p.stats.bytes_received += u64(len(bytes))
     if from == p.address { p.here = max(p.here, counter) }
     newest := !p.heard || counter > p.newest
+    p.proves = false
     if !body_receive(p, body, counter) {
         if p.state != .Ended { peer_fail(p, .Protocol_Error) }
         return
     }
-    if newest && from != p.address { challenge_send(p, from, counter) }
+    if from == p.address { return }
+    // The other end asks from an address that is new here too, as both moved: the old one leads nowhere.
+    if p.echo_due { echo_send(p, from) }
+    // Not for what proves an address, or two that moved would ask each other without end.
+    if newest && !p.proves { challenge_send(p, from, counter) }
 }
 
 // False: it cannot be parsed. The connection may have ended when it returns true.
@@ -642,10 +658,12 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
             copy(p.echo[:], take_bytes(&r, PROOF_BYTES))
             moved := take_u8(&r) != 0
             if r.failed { return false }
-            p.echo_due = true
+            p.echo_due, p.proves = true, true
             // This end moved, which it does not see itself.
             if moved { congestion_restart(p) }
-        case .Echo: echo_receive(p, take_bytes(&r, PROOF_BYTES))
+        case .Echo:
+            p.proves = true
+            echo_receive(p, take_bytes(&r, PROOF_BYTES))
         case .Window: stream_window_read(e, p, &r) or_return
         case .Reset: stream_reset_read(e, p, &r) or_return
         case .Streams:

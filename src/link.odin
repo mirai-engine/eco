@@ -132,16 +132,17 @@ net_send :: proc(data: rawptr, batch: []tp.Datagram) {
     }
     tp.udp_transport(&n.udp).send(&n.udp, batch)
     if n.lan_port == 0 && n.silent.kind == .None { return }
+    now := time.tick_now()
+    copies := time.tick_diff(n.probed, now) >= 100*time.Millisecond // a batch at a time, whole
     for datagram in batch {
         if datagram.address == n.silent {
             copied := [1]tp.Datagram{{n.answered, datagram.bytes}}
             tp.udp_transport(&n.udp).send(&n.udp, copied[:])
         }
         if n.lan_port == 0 || datagram.address.port != n.lan_port { continue }
-        now := time.tick_now()
         if n.asked == {} || time.tick_diff(n.sent, now) > 2*time.Second { n.asked = now }
         n.sent = now
-        if time.tick_diff(n.asked, now) < 400*time.Millisecond || time.tick_diff(n.probed, now) < 100*time.Millisecond { continue }
+        if !copies || time.tick_diff(n.asked, now) < 400*time.Millisecond { continue }
         n.probed = now
         copied := [1]tp.Datagram{{tp.address_ip4(255, 255, 255, 255, int(n.lan_port)), datagram.bytes}}
         tp.udp_transport(&n.udp).send(&n.udp, copied[:])

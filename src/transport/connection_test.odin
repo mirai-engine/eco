@@ -124,6 +124,36 @@ a_connection_follows_its_other_end_and_a_replay_moves_nothing :: proc(t: ^testin
     testing.expect(t, stats.address == address_memory(2), "a replay moves nothing")
 }
 
+// Both ends get another address at once, and one datagram of one of them comes to the new one of the other,
+// as with a broadcast. They find each other with few datagrams.
+@(test)
+two_that_move_at_once_find_each_other :: proc(t: ^testing.T) {
+    w: World
+    world_init(&w, 4)
+    defer world_destroy(&w)
+    world_conditions(&w, {latency = 0.01})
+    a, b, _ := world_connect(t, &w)
+    server, client := w.endpoints[0], w.endpoints[1]
+    for _ in 0..<200 { world_step(&w) }
+    server.desc.transport = sim_transport(&w.sim, 2)
+    copied := false
+    tap := Tap{inner = sim_transport(&w.sim, 3), data = &copied, sends = proc(data: rawptr, datagram: ^Datagram) -> bool {
+        copied := (^bool)(data)
+        if !copied^ { copied^, datagram.address = true, address_memory(2) }
+        return true
+    }}
+    client.desc.transport = tap_transport(&tap)
+    w.endpoints[2].desc.transport, w.endpoints[3].desc.transport = sim_transport(&w.sim, 0), sim_transport(&w.sim, 1)
+    before, _ := connection_stats(server, b)
+    message_send(client, a, 0, []u8{1})
+    for _ in 0..<500 { world_step(&w) }
+    here, _ := connection_stats(client, a)
+    there, _ := connection_stats(server, b)
+    testing.expect_value(t, here.address, address_memory(2))
+    testing.expect_value(t, there.address, address_memory(3))
+    testing.expectf(t, there.packets_sent-before.packets_sent < 15, "%d datagrams", there.packets_sent-before.packets_sent)
+}
+
 @(test)
 both_ends_hear_how_a_connection_ends :: proc(t: ^testing.T) {
     w: World
