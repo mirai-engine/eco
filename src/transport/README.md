@@ -37,7 +37,7 @@ stream_send_message(&e, s, bytes); stream_read_message(&e, s, buffer)
 - **Handshakes:** Noise IK against a pinned key. `check(peer, claim)` judges a key the handshake
   proved, and its verdict comes back sealed in the one answer: `Connected` always means accepted. The
   accepting end asks it again and hears `Connected`, and takes data, once the client proved it is no
-  copy. It must only decide. A claim is up to 512 bytes.
+  copy. It must only decide. A claim is up to 512 bytes. An empty one may be an introduction (below).
 - **Invitations:** with `endpoint_invite(&e, secret, seconds)` on one end and `secret` in the connect,
   Noise NKpsk0. It brings one connection, and the one that connects hears it a round trip later than
   with a key, when nobody else can take it any more.
@@ -53,7 +53,9 @@ stream_send_message(&e, s, bytes); stream_read_message(&e, s, buffer)
 - **Introduction:** a coordinator is an endpoint with `coordinator = true` that both peers connect to.
   `connection_advertise` gives it the LAN, mapped (`mapping_start`) and IPv6 addresses, or none, and
   lets it introduce others to this end: a listener has to call it. Naming its connection in a connect
-  makes it send each peer the other's addresses, and both open their NAT.
+  makes it ask the other peer, whose `check` hears the key with an empty claim. If it agrees, each gets
+  the addresses of the other, and both open their NAT. If not, it is `Absent`. While an invitation is
+  open, it agrees to everybody.
   `stats.observed` is the address the other end sees, which replaces a UDP echo.
 - **Extension** is the boundary for replication: `write`, `read` and `resolved` add bytes to the
   datagrams of a connection and hear which arrived.

@@ -663,11 +663,14 @@ process_stream :: proc(server: ^Server, slot: ^^Stream) -> bool {
 }
 
 // Who may connect. The transport asks for the handshake and again when the other end has proved itself.
+// Without a claim it asks whether the coordinator may tell a device where this computer is.
 // A claim is a byte and a grant. The byte says whether a guest without rights here may still connect, to ask
 // for some.
 admits :: proc(data: rawptr, peer: tp.Key, claim: []u8) -> bool {
+    s, peer := cast(^Server)data, peer
+    if len(claim) == 0 { return trust_permits(s.clients, peer[:]) }
     binding: Binding
-    grant, scope := authorize(cast(^Server)data, peer, claim, &binding)
+    grant, scope := authorize(s, peer, claim, &binding)
     defer close_fd(&scope)
     return scope >= 0 || grant.scope != "" && grant.mask == 0
 }
@@ -764,7 +767,7 @@ serve :: proc(endpoint: net.Endpoint, own: tp.Key_Pair, clients: string,
     if !ecdh.private_key_set_bytes(&server.own, .X25519, server.identity.private[:]) { return error_exit("invalid identity") }
     defer ecdh.private_key_clear(&server.own)
     server.relayed = relay.address.kind != .None
-    desc := tp.Endpoint_Desc{identity = own, authorize = {server, admits}, max_connections = LINKS_MAX+1, max_per_key = LINKS_MAX} // and the coordinator
+    desc := tp.Endpoint_Desc{identity = own, authorize = {server, admits}, max_connections = LINKS_MAX+1} // and the coordinator
     server.network.pairing = server
     if !net_open(&server.network, endpoint, desc) {
         exit := error_exit("cannot listen on UDP. The port may be in use")

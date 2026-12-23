@@ -93,7 +93,8 @@ idle for two minutes and check the route again.
 ## Trust and limits
 
 The coordinator uses separate Noise IK control sessions. It sees public identities, addresses,
-and the timing of introductions. Both endpoints still enforce pairing and grants.
+and the timing of introductions. It tells a device where a listener is only when that listener agrees,
+which it does for the devices in its own trust store. Both endpoints still enforce pairing and grants.
 Use `eco trust revoke peers "$MAC_PUB"` on the coordinator to remove admission. Manage device
 trust and folder permissions on the host separately. Address-based pairing is disabled on the WAN
 socket. An internet invitation publishes a temporary code to the coordinator over the

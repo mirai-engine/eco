@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the coordinator and its introductions entirely on loopback."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 from select import select
@@ -147,6 +147,9 @@ def main():
                 with client(stale, **options) as env:
                     error = rejected(env, *HOST, "route")
                     assert b"cannot establish Noise session" in error, (options, error)
+                    # The coordinator knows this one and the listener does not: it learns no more than of nobody.
+                    if options.get("identity") == "relay_only":
+                        assert b"at the coordinator it is not there or does not know this device" in error, error
 
             with ThreadPoolExecutor(max_workers=4) as pool:
                 pairing = pool.submit(rejected, dict(settings, ECO_KEY=str(base / "client")),
@@ -158,8 +161,14 @@ def main():
             assert process.poll() is None
             process.terminate()
             process.wait(timeout=4)
-            with client(address) as env:
-                route(env, "udp", address)
+            # One device may hold eight connections and leaves room for the others.
+            with ExitStack() as stack:
+                for _ in range(8):
+                    route(stack.enter_context(client(address)), "udp", address)
+                with client(address) as env:
+                    assert b"too many connections" in rejected(env, *HOST, "route")
+                with client(address, "server_only") as env:
+                    route(env, "udp", address)
 
         with listening(admin, *hub), filtered_nat(relay_port) as (left, inbound), \
                 filtered_nat(relay_port) as (right, outbound), \

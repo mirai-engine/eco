@@ -12,6 +12,7 @@ PROTOCOL :: "eco 4" // of everything the two computers say to each other through
 STREAM_MAX :: 16
 STREAM_BYTES :: 4 << 20
 CONNECT_SECONDS :: 4.0
+INSIDE :: 1
 // One operation and its bytes. On a local stream its length goes before it in two bytes.
 MESSAGE_MAX :: 16*1024
 FRAME_MAX :: MESSAGE_MAX+2
@@ -22,14 +23,13 @@ Net :: struct {
     endpoint: tp.Endpoint, // stays where it is
     fd: c.int,
     // A listener with a coordinator has a second socket for the internet, and a connection may move from one
-    // to the other. What goes to an address that the first heard from last leaves there, and the rest here.
+    // to the other. An address that the first heard from has INSIDE as its zone, and what goes there leaves by
+    // it. Both sockets are IPv4, whose addresses have no zone of their own.
     // Keep LAN replies off the outbound mapping. On macOS a local exchange can make later sends to the public
     // relay on the same socket fail with EHOSTUNREACH.
     outside: tp.Udp,
     outside_fd: c.int,
     outside_first: bool,
-    inside: [64]tp.Address,
-    inside_next: int,
     pairing: ^Server, // whose pairing packets come to the same ports
     // While a connection stands still, what goes to `silent` also goes to where the other end answered an
     // introduction. It proves itself there, and the connection follows.
@@ -96,18 +96,7 @@ net_close :: proc(n: ^Net) {
     tp.udp_close(&n.outside)
 }
 
-net_inside :: proc(n: ^Net, address: tp.Address) -> int {
-    for known, i in n.inside { if known == address { return i } }
-    return -1
-}
-
-net_heard :: proc(n: ^Net, address: tp.Address, inside: bool) {
-    at := net_inside(n, address)
-    if inside && at < 0 {
-        n.inside[n.inside_next] = address
-        n.inside_next = (n.inside_next+1) % len(n.inside)
-    } else if !inside && at >= 0 { n.inside[at] = {} }
-}
+net_inside :: proc(address: tp.Address) -> bool { return address.kind == .IP4 && address.zone == INSIDE }
 
 // How long a loop may sleep, in milliseconds.
 net_wait :: proc(n: ^Net, most: c.int) -> c.int {
@@ -121,9 +110,9 @@ net_send :: proc(data: rawptr, batch: []tp.Datagram) {
     n := cast(^Net)data
     if n.outside.open {
         for start := 0; start < len(batch); {
-            inside := net_inside(n, batch[start].address) >= 0
+            inside := net_inside(batch[start].address)
             end := start+1
-            for end < len(batch) && (batch[end].address == batch[start].address || (net_inside(n, batch[end].address) >= 0) == inside) { end += 1 }
+            for end < len(batch) && net_inside(batch[end].address) == inside { end += 1 }
             udp := &n.udp if inside else &n.outside
             tp.udp_transport(udp).send(udp, batch[start:end])
             start = end
@@ -164,8 +153,8 @@ socket_receive :: proc(n: ^Net, udp: ^tp.Udp, batch: []tp.Datagram) -> int {
     if len(batch) == 0 { return 0 }
     count := tp.udp_transport(udp).receive(udp, batch)
     kept := 0
-    for datagram, i in batch[:count] {
-        if n.outside.open && (i == 0 || datagram.address != batch[i-1].address) { net_heard(n, datagram.address, udp == &n.udp) }
+    for &datagram in batch[:count] {
+        if n.outside.open && udp == &n.udp && datagram.address.kind == .IP4 { datagram.address.zone = INSIDE }
         if n.lan_port != 0 && datagram.address.port == n.lan_port { n.asked = {} }
         if n.pairing != nil && len(datagram.bytes) >= 4 && string(datagram.bytes[:4]) == PAIR_MARKER {
             from, _ := tp.address_to_endpoint(datagram.address)

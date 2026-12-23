@@ -704,6 +704,11 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
             copy(key[:], take_bytes(&r, KEY_BYTES))
             if r.failed { return false }
             introduce(p, key)
+        case .Agree:
+            key: Key
+            copy(key[:], take_bytes(&r, KEY_BYTES))
+            if r.failed { return false }
+            agreed(p, key)
         case .Introduced:
             introductions += 1
             if introductions > 1 { return false }

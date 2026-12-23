@@ -240,3 +240,32 @@ addresses_of_both_families_keep_their_form :: proc(t: ^testing.T) {
         testing.expect(t, !address_global(a), text)
     }
 }
+
+// A listener is asked before the coordinator says where it is. Who it does not know gets nothing from it,
+// and hears the same as of a listener that is not there.
+@(test)
+a_listener_agrees_before_it_is_found :: proc(t: ^testing.T) {
+    w: World
+    world_init(&w, 3, {coordinator = true, connect_timeout = 2})
+    defer world_destroy(&w)
+    listener, stranger := w.endpoints[1], w.endpoints[2]
+    a, _, _ := world_connect(t, &w, 1, 0)
+    connection_advertise(listener, a, {address_memory(1)})
+    b, _, _ := world_connect(t, &w, 2, 0)
+    for _ in 0..<50 { world_step(&w) }
+    spent := Spent{to = address_memory(2)}
+    tap: Tap
+    spent_tap(&tap, &spent, listener)
+    w.admitted = false
+    c, _ := endpoint_connect(stranger, {peer = w.keys[1].public, coordinator = b})
+    attempt := peer_from(stranger, c)
+    for _ in 0..<1000 { world_step(&w); testing.expect_value(t, attempt.handshake.candidate_count, 0) }
+    testing.expect(t, w.peer == w.keys[2].public && len(w.claim) == 0, "it was asked about the stranger")
+    event, _ := world_wait(&w, 2, .Disconnected)
+    testing.expect_value(t, event.reason, Disconnect_Reason.Absent)
+    testing.expect_value(t, spent.there, 0)
+    w.admitted = true
+    endpoint_connect(stranger, {peer = w.keys[1].public, coordinator = b})
+    _, found := world_wait(&w, 1, .Connected, 1)
+    testing.expect(t, found)
+}

@@ -1,8 +1,9 @@
 package transport
 
 // A coordinator introduces the peers connected to it: it tells each the addresses of the other,
-// which are the one its datagrams come from and those the peer advertised. Both then send to all of
-// them, which opens the way through their NATs. The coordinator learns keys and addresses. It
+// which are the one its datagrams come from and those the peer advertised. The one that is asked for
+// hears first, and the other only when it agrees. Both then send to all of them, which opens the way
+// through their NATs. The coordinator learns keys and addresses. It
 // cannot stand for either peer, whose keys the two check.
 
 @(private) ADDRESSES :: 6
@@ -16,7 +17,7 @@ Address_List :: struct {
 }
 
 @(private)
-Introduction :: struct { key: Key, time: f64 }
+Introduction :: struct { key: Key, time: f64, waits: bool } // for that peer to agree
 
 @(private)
 put_addresses :: proc(w: ^Writer, list: ^Address_List) {
@@ -51,12 +52,17 @@ connection_advertise :: proc(e: ^Endpoint, c: Connection, addresses: []Address) 
 @(private)
 introduction_ask :: proc(p: ^Peer) {
     c := peer_from(p.endpoint, p.handshake.coordinator)
-    if c == nil || c.state != .Connected || c.counter-c.tail >= RECORD_WINDOW { return }
-    w := datagram_begin(c)
+    if c != nil && c.state == .Connected { key_send(c, .Introduce, p.key) }
+}
+
+@(private)
+key_send :: proc(p: ^Peer, frame: Frame, key: Key) {
+    if p.counter-p.tail >= RECORD_WINDOW { return }
+    w, key := datagram_begin(p), key
     if room(&w) < 1+KEY_BYTES { return }
-    put_u8(&w, u8(Frame.Introduce))
-    put_bytes(&w, p.key[:])
-    datagram_send(c, &w, false)
+    put_u8(&w, u8(frame))
+    put_bytes(&w, key[:])
+    datagram_send(p, &w, false)
 }
 
 @(private)
@@ -71,7 +77,6 @@ introduce :: proc(p: ^Peer, key: Key) {
         if !recent && (place == nil || last.key == key) { place = &last }
     }
     if place == nil { return }
-    place^ = {key, e.now}
     // Of the connections of that key, one that asked to be introduced, as the same device may be here to look
     // for others, and the one heard of last, as one that restarted has left its old connection behind.
     newest: ^Peer
@@ -80,9 +85,25 @@ introduce :: proc(p: ^Peer, key: Key) {
         if q == nil || q == p || q.state != .Connected || q.opened || q.key != key || !q.announces { continue }
         if newest == nil || q.last_receive > newest.last_receive { newest = q }
     }
-    if newest == nil { introduction_send(p, nil, key); return }
-    introduction_send(p, newest)
-    introduction_send(newest, p)
+    place^ = {key, e.now, newest != nil}
+    // The same answer whether it is not here or does not agree. An address that follows takes its place.
+    introduction_send(p, nil, key)
+    if newest != nil { introduction_send(newest, p) }
+}
+
+// The peer that was asked for lets the one of this key have its addresses.
+@(private)
+agreed :: proc(p: ^Peer, key: Key) {
+    if !p.announces { return }
+    for slot in p.endpoint.slots {
+        q := slot.peer
+        if q == nil || q.state != .Connected || q.key != key { continue }
+        for &asked in q.introductions {
+            if !asked.waits || asked.key != p.key { continue }
+            asked.waits = false
+            introduction_send(q, p)
+        }
+    }
 }
 
 // Tells p where q is, or that nobody with this key is here.
@@ -114,7 +135,10 @@ introduced :: proc(p: ^Peer, r: ^Reader) -> bool {
         q := slot.peer
         if q == nil || q.state != .Connecting || q.key != key || q.handshake.coordinator != peer_handle(p) { continue }
         h := q.handshake
-        if seen.kind == .None { h.denied = .Absent; continue }
+        if seen.kind == .None {
+            if !h.introduced { h.denied = .Absent }
+            continue
+        }
         if h.denied == .Absent { h.denied = .None }
         first := !h.introduced
         h.introduced = true
@@ -126,9 +150,13 @@ introduced :: proc(p: ^Peer, r: ^Reader) -> bool {
         for &old in h.candidates[h.candidate_count:] { old = {} }
         if first && h.candidates != before { h.next = e.now } // later ones wait their turn
     }
-    if !p.introduces || e.desc.authorize.check == nil { return true }
+    a := e.desc.authorize
+    if !p.introduces || a.check == nil || seen.kind == .None { return true }
+    // Who comes with the invitation has a key that nobody knows yet.
+    if e.invitation.secret == {} && !a.check(a.data, key, nil) { return true }
+    key_send(p, .Agree, key)
     punch := [1]u8{u8(Packet.Punch)}
-    if seen.kind != .None { send_copy(e, seen, punch[:]) }
+    send_copy(e, seen, punch[:])
     for address in list.items[:list.count] { if address.kind != .None { send_copy(e, address, punch[:]) } }
     return true
 }

@@ -152,7 +152,7 @@ connect_failure :: proc(reason: tp.Disconnect_Reason) -> string {
     case .Protocol: detail = "that computer runs another version of Eco. Update both"
     case .Full: detail = "that computer has too many connections"
     case .No_Path: detail = "no authenticated direct path. The coordinator reached that computer, and nothing gets through between the two networks"
-    case .Absent: detail = "no authenticated direct path. That computer does not answer at its address and is not connected to the coordinator"
+    case .Absent: detail = "no authenticated direct path. That computer does not answer at its address, and at the coordinator it is not there or does not know this device"
     }
     return fmt.tprintf("cannot establish Noise session: %s", detail)
 }

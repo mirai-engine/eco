@@ -6,6 +6,7 @@ import "core:os"
 import "core:strings"
 import "core:testing"
 import "core:time"
+import tp "transport"
 import "deps:blake3"
 
 @(test)
@@ -41,6 +42,42 @@ relay_forgets_who_is_revoked :: proc(t: ^testing.T) {
     hub.checked = {}
     relay_expire(hub)
     testing.expect(t, hub.peers[0].id == 1 && hub.peers[1].id == 0)
+}
+
+// What answers a computer leaves by the socket it wrote to, however many others wrote since.
+@(test)
+answers_leave_by_the_socket_that_heard :: proc(t: ^testing.T) {
+    local := net.Endpoint{address = net.IP4_Loopback}
+    n := new(Net)
+    defer free(n)
+    owner, stranger: tp.Udp
+    testing.expect(t, tp.udp_open(&n.udp, tp.address_from_endpoint(local)) && tp.udp_open(&n.outside, tp.address_from_endpoint(local)) &&
+                      tp.udp_open(&owner, tp.address_from_endpoint(local)))
+    defer { tp.udp_close(&n.udp); tp.udp_close(&n.outside); tp.udp_close(&owner) }
+    buffers: [4][tp.PACKET_BYTES]byte
+    batch: [4]tp.Datagram
+    hear :: proc(n: ^Net, from, to: ^tp.Udp, batch: []tp.Datagram, buffers: [][tp.PACKET_BYTES]byte) -> tp.Address {
+        for &datagram, i in batch { datagram.bytes = buffers[i][:] }
+        one := [1]tp.Datagram{{to.address, {1}}}
+        tp.udp_transport(from).send(from, one[:])
+        for _ in 0..<100 { if net_receive(n, batch) > 0 { break }; tp.udp_wait(to, 0.01) }
+        return batch[0].address
+    }
+    heard := hear(n, &owner, &n.udp, batch[:], buffers[:])
+    for _ in 0..<70 {
+        testing.expect(t, tp.udp_open(&stranger, tp.address_from_endpoint(local)))
+        hear(n, &stranger, &n.udp, batch[:], buffers[:])
+        tp.udp_close(&stranger)
+    }
+    for expected in ([2]^tp.Udp{&n.udp, &n.outside}) {
+        if expected == &n.outside { heard = hear(n, &owner, &n.outside, batch[:], buffers[:]) }
+        answer := [1]tp.Datagram{{heard, {2}}}
+        net_send(n, answer[:])
+        tp.udp_wait(&owner, 1)
+        batch[0].bytes = buffers[0][:]
+        testing.expect_value(t, tp.udp_transport(&owner).receive(&owner, batch[:1]), 1)
+        testing.expect_value(t, batch[0].address, expected.address)
+    }
 }
 
 @(test)
