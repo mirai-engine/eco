@@ -31,37 +31,8 @@ from agent_fixture import PNG
 
 class Pair:
     def __init__(self, stack, overrides=None, rendezvous=False, invite=False, one_way=False, tee=False):
-        self.stack = stack
-        base = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="eco-ag-", dir="/tmp"))).resolve()
-        self.base = base
-        self.project = base / "Project"
-        self.project.mkdir()
-        self.project.joinpath("seed").write_text("hello")
-        self.test_bin = base / "bin"
-        self.test_bin.mkdir()
-        self.flags = ["--host", "casa"]
-        self.guest = "mac"  # The name of the project computer on the agent computer.
-        self.acp = [BINARY, *self.flags, "--share", "mirai", "acp"]
-        self.cli = {}
-        for driver in ("codex", "claude", "agy", "mcp"):
-            exe = self.test_bin / driver
-            shutil.copyfile(Path(__file__).parent / "agent_fixture.py", exe)
-            exe.chmod(0o700)
-            self.cli["ECO_AGENT_" + driver.upper()] = str(exe)
-        self.cli.update(overrides or {})
-        self.cli["ECO_AGENT_PYTHON"] = sys.executable
-
-        def computer(alias):
-            home = base / alias
-            home.mkdir(mode=0o700)
-            (home / "private").mkdir()
-            env = dict(HOME=str(home), PATH=os.environ["PATH"], ECO_HOME=str(home), TMPDIR=str(base), HOSTNAME=alias,
-                       ECO_CONTROL_SOCKET=str(home / "control"),
-                       ECO_LAN="1" if invite and not rendezvous else "0", ECO_JOBS="", LANG="en_US.UTF-8", **self.cli)
-            key = output(env, "keygen", home / "server.key").strip()
-            assert output(env, "identity").strip() == key
-            return env, key
-
+        self.prepare(stack, overrides, invite and not rendezvous)
+        base, computer = self.base, self.computer
         self.client, self.clientkey = computer("mac")
         self.host, self.hostkey = computer("casa")
         if tee:
@@ -147,6 +118,39 @@ class Pair:
         self.daemon = self.connect()
         connect(self.host, "mac", mac, self.clientkey)
         connect(self.host, "mac", mac, self.clientkey, "mirai")
+
+    def prepare(self, stack, overrides=None, lan=False):
+        self.stack, self.lan = stack, lan
+        base = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="eco-ag-", dir="/tmp"))).resolve()
+        self.base = base
+        self.project = base / "Project"
+        self.project.mkdir()
+        self.project.joinpath("seed").write_text("hello")
+        self.test_bin = base / "bin"
+        self.test_bin.mkdir()
+        self.flags = ["--host", "casa"]
+        self.guest = "mac"  # The name of the project computer on the agent computer.
+        self.acp = [BINARY, *self.flags, "--share", "mirai", "acp"]
+        self.cli = {}
+        for driver in ("codex", "claude", "agy", "mcp"):
+            exe = self.test_bin / driver
+            shutil.copyfile(Path(__file__).parent / "agent_fixture.py", exe)
+            exe.chmod(0o700)
+            self.cli["ECO_AGENT_" + driver.upper()] = str(exe)
+        self.cli.update(overrides or {})
+        self.cli["ECO_AGENT_PYTHON"] = sys.executable
+
+    def computer(self, alias):
+        """The environment and the public key of one that ran Eco before."""
+        home = self.base / alias
+        home.mkdir(mode=0o700)
+        (home / "private").mkdir()
+        env = dict(HOME=str(home), PATH=os.environ["PATH"], ECO_HOME=str(home), TMPDIR=str(self.base), HOSTNAME=alias,
+                   ECO_CONTROL_SOCKET=str(home / "control"),
+                   ECO_LAN="1" if self.lan else "0", ECO_JOBS="", LANG="en_US.UTF-8", **self.cli)
+        key = output(env, "keygen", home / "server.key").strip()
+        assert output(env, "identity").strip() == key
+        return env, key
 
     def pair_one_way(self, casa):
         """The project computer can reach the agent computer. The way back does not exist."""

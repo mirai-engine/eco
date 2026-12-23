@@ -31,7 +31,7 @@ RELAY_REFUSED :: "no direct path to that computer: through the coordinator Eco c
 relay_allows :: proc(op: Op, moved: u64 = 0) -> bool {
     #partial switch op {
     case .Ping, .Stat, .List, .Hash, .Watch, .Run, .Tty, .Start, .Attach, .Jobs, .Kill, .Snapshot, .Job_Send, .Job_Wait,
-         .Shares, .Request_Share, .Agent, .Request_Agents, .Desktop_Input, .Desktop_Query, .Desktop_Control: return true
+         .Shares, .Request_Share, .Agent, .Request_Agents, .Redeem, .Desktop_Input, .Desktop_Query, .Desktop_Control: return true
     case .Read, .Write: return moved <= RELAY_FILE_MAX
     }
     return false
@@ -91,23 +91,33 @@ relay_unicast :: proc(ep: net.Endpoint) -> bool {
            !net.is_limited_broadcast(ep.address)
 }
 
+Saved_Relay :: struct { address, key: string, mapped: bool }
+
+// The coordinator of this computer, from the environment or relay.conf. No address: it has none.
+saved_relay :: proc() -> (r: Saved_Relay, ok: bool) {
+    r = {env("ECO_RELAY"), env("ECO_RELAY_PEER"), env("ECO_PORTMAP") == "1"}
+    if r.address == "" && r.key == "" {
+        home := eco_home()
+        if home == "" { return }
+        data, err := read_config(fmt.tprintf("%s/relay.conf", home), 192)
+        if err == .Not_Exist { return {}, true }
+        if err != nil { return }
+        parts := strings.split_n(strings.trim_space(string(data)), "\t", 4, context.temp_allocator)
+        if len(parts) == 3 && parts[2] == "map" { r.mapped, parts = true, parts[:2] }
+        if len(parts) != 2 { return }
+        r.address, r.key = parts[0], parts[1]
+    }
+    _, ok = parse_relay(r.address, r.key, "")
+    return
+}
+
 // A single environment snapshot binds the on-demand daemon to the selected relay and pin.
 load_relay_settings :: proc() -> bool {
     if env("ECO_RELAY") == "" && env("ECO_RELAY_PEER") == "" {
-        home := eco_home()
-        if home == "" { return false }
-        data, err := read_config(fmt.tprintf("%s/relay.conf", home), 192)
-        if err == nil {
-            line := strings.trim_space(string(data))
-            parts := strings.split_n(line, "\t", 4, context.temp_allocator)
-            if len(parts) == 3 && parts[2] == "map" {
-                if env("ECO_PORTMAP") == "" && os.set_env("ECO_PORTMAP", "1") != nil { return false }
-                parts = parts[:2]
-            }
-            if len(parts) != 2 || !valid_field(parts[0]) || !valid_field(parts[1]) ||
-               os.set_env("ECO_RELAY", parts[0]) != nil ||
-               os.set_env("ECO_RELAY_PEER", parts[1]) != nil { return false }
-        } else if err != .Not_Exist { return false }
+        saved := saved_relay() or_return
+        if saved.address != "" &&
+           (saved.mapped && env("ECO_PORTMAP") == "" && os.set_env("ECO_PORTMAP", "1") != nil ||
+            os.set_env("ECO_RELAY", saved.address) != nil || os.set_env("ECO_RELAY_PEER", saved.key) != nil) { return false }
     }
     mapping := env("ECO_PORTMAP")
     if mapping != "" && mapping != "1" && mapping != "0" { return false }
@@ -192,6 +202,8 @@ Registration :: struct {
     mapping: Mapping,
     published: Invite_Code,
     announced: time.Tick,
+    admitted: [32]byte, // digest of what publish_admissions said last
+    admitted_at, scanned: time.Tick,
 }
 
 tick_registration :: proc(s: ^Server) {
@@ -203,6 +215,7 @@ tick_registration :: proc(s: ^Server) {
     if !r.connected { return }
     if mapping_external(&r.mapping) != r.mapping.told { mapping_advertise(&r.mapping, e, r.id, true) }
     publish_invite(s)
+    publish_admissions(s)
 }
 
 registration_event :: proc(s: ^Server, event: tp.Event) {
@@ -213,7 +226,10 @@ registration_event :: proc(s: ^Server, event: tp.Event) {
         mapping_advertise(&r.mapping, e, r.id, true)
     case .Disconnected:
         r.id, r.connected, r.published, r.tried = 0, false, {}, time.tick_now()
-    case .Message: receive_invite_match(s, event.data)
+        r.admitted = {}
+    case .Message:
+        receive_invite_match(s, event.data)
+        receive_guest(s, event.data)
     // It introduces, and has no rights here.
     case .Opened: _ = tp.stream_reset(e, event.stream)
     }
@@ -221,7 +237,7 @@ registration_event :: proc(s: ^Server, event: tp.Event) {
 
 // What a device and the coordinator say to each other besides, in messages that are repeated until they are
 // answered.
-Hub_Message :: enum u8 { Publish = 1, Lookup, Match }
+Hub_Message :: enum u8 { Publish = 1, Lookup, Match, Admit, Guest }
 
 HUB_PEERS :: 128
 
@@ -230,12 +246,14 @@ Hub_Peer :: struct {
     key: [32]byte,
     published: Invite_Code,
     published_at: time.Tick,
+    tag: [32]byte, // of the invite it came with
 }
 
 Relay_Hub :: struct {
     net: Net,
     clients: string,
     peers: [HUB_PEERS]Hub_Peer,
+    admissions: [HUB_ADMISSIONS]Admission,
     checked: time.Tick,
 }
 
@@ -247,18 +265,26 @@ hub_event :: proc(hub: ^Relay_Hub, event: tp.Event) {
     case .Connected:
         if peer == nil { _ = tp.endpoint_abort(&hub.net.endpoint, event.connection); return }
         peer^ = {id = event.connection, key = event.peer}
+        if tag, given := claim_tag(event.data); given && hub_admitted(hub, tag, false) {
+            peer.tag = tag
+            hub_announce(hub, peer)
+        }
     case .Disconnected: if peer != nil { peer^ = {} }
     case .Message: if peer != nil { hub_message(hub, peer, event.data) }
     case .Opened: _ = tp.stream_reset(&hub.net.endpoint, event.stream)
     }
 }
 
-// Withdrawing a device from the store ends what it has here.
+// Withdrawing a device from the store ends what it has here, and what it said of others.
 relay_expire :: proc(hub: ^Relay_Hub) {
     if hub.checked != {} && time.tick_since(hub.checked) < time.Second { return }
     hub.checked = time.tick_now()
     for &peer in hub.peers {
-        if peer.id == 0 || trust_permits(hub.clients, peer.key[:]) { continue }
+        if peer.id == 0 { continue }
+        if peer.tag != {} { if hub_admitted(hub, peer.tag, false) { hub_announce(hub, &peer) } else { peer.tag = {} } }
+        if trust_permits(hub.clients, peer.key[:]) { continue }
+        for &a in hub.admissions { if a.sponsor == peer.key { a = {} } }
+        if peer.tag != {} || hub_admitted(hub, peer.key, true) { continue }
         _ = tp.endpoint_abort(&hub.net.endpoint, peer.id)
         peer = {}
     }
@@ -285,8 +311,7 @@ relay_cli :: proc(args: []string) -> int {
     if !valid_rate { return error_exit("ECO_RELAY_RATE: expected KiB per second, or 0") }
     desc := tp.Endpoint_Desc{identity = own, coordinator = true, relay = limits, max_connections = HUB_PEERS, max_per_key = HUB_PEERS}
     desc.authorize = {hub, proc(data: rawptr, peer: tp.Key, claim: []u8) -> bool {
-        peer := peer
-        return trust_permits((cast(^Relay_Hub)data).clients, peer[:])
+        return hub_admits(cast(^Relay_Hub)data, peer, claim)
     }}
     if !net_open(&hub.net, ep, desc) { return error_exit("cannot listen on relay UDP") }
     defer net_close(&hub.net)

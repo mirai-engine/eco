@@ -9,7 +9,7 @@ import s "vendor:sdl3"
 import eco ".."
 
 Child :: enum {Server, Helper, Query, Detached}
-Remote :: enum {None, Pair, Join, Shares, Agent, Request, PC, Control, View, DiscoverAgents, RequestAgents, T3Add, T3Remove}
+Remote :: enum {None, Pair, Join, Shares, Agent, Request, PC, Control, View, DiscoverAgents, RequestAgents, T3Add, T3Remove, Redeem}
 Task :: struct {
     process: ^s.Process,
     kind: Remote,
@@ -348,6 +348,19 @@ end run`
     detach(a, args[:])
 }
 
+// Hands a code to Eco by its stdin, where no other program of this computer sees it.
+send_code :: proc(a: ^App, code: string) -> bool {
+    input := s.GetProcessInput(a.task.process)
+    data := fmt.tprintf("%s\n", code)
+    if input != nil && s.WriteIO(input, raw_data(data), uint(len(data))) == uint(len(data)) && s.CloseIO(input) {
+        replace(&a.invite_input, "")
+        return true
+    }
+    stop(&a.task.process)
+    notice(a, "Cannot pass the invitation to Eco.")
+    return false
+}
+
 query :: proc(a: ^App, kind: Remote, host: string, share := "") {
     if a.task.process != nil { notice(a, "Finish or cancel the current request first"); return }
     exe := eco.sibling("eco")
@@ -358,6 +371,16 @@ query :: proc(a: ^App, kind: Remote, host: string, share := "") {
         if host != "" && !eco.valid_name(host) { notice(a, "Choose a short computer name without spaces."); return }
         args = {exe, "join"}
         if host != "" { args = {exe, "join", host} }
+    case .Redeem:
+        code, valid := eco.parse_unattended(a.invite_input)
+        if !valid { notice(a, "That invite is not complete. Copy all of it and paste it again."); return }
+        if host != "" && !eco.valid_name(host) { notice(a, "Choose a short computer name without spaces."); return }
+        list := make([dynamic]string, context.temp_allocator)
+        append(&list, exe, "invite", "join", "-")
+        if host != "" { append(&list, host) }
+        // The button says so before.
+        if conflict, _ := eco.unattended_conflict(&code); conflict { append(&list, "--replace-coordinator") }
+        args = list[:]
     case .Pair:
         if !eco.valid_host({name = host, address = a.address}) { notice(a, "Use an alias and numeric IP:port"); return }
         if a.server != nil && a.status.mode != "" {
@@ -383,19 +406,13 @@ query :: proc(a: ^App, kind: Remote, host: string, share := "") {
     case .T3Remove: args = {exe, "--host", host, "t3", "remove"}
     case .None: return
     }
-    a.task.process = spawn(a, .Query, args, kind == .Join)
+    a.task.process = spawn(a, .Query, args, kind == .Join || kind == .Redeem)
     if a.task.process == nil { notice(a, "Cannot launch eco"); return }
     if kind == .Join {
-        input := s.GetProcessInput(a.task.process)
         code, _ := eco.parse_invite(a.invite_input)
-        data := fmt.tprintf("%s\n", eco.invite_text(code))
-        if input == nil || s.WriteIO(input, raw_data(data), uint(len(data))) != uint(len(data)) || !s.CloseIO(input) {
-            stop(&a.task.process)
-            notice(a, "Cannot pass the invitation to Eco.")
-            return
-        }
-        replace(&a.invite_input, "")
+        if !send_code(a, eco.invite_text(code)) { return }
     }
+    if kind == .Redeem && !send_code(a, one_line(a.invite_input)) { return }
     a.task.kind, a.task.used = kind, 0
     replace(&a.task.host, host)
     message := "Connecting..."
@@ -430,6 +447,33 @@ verification_digits :: proc(message: string) -> string {
     return rest[:9]
 }
 
+// Opens the page of the computer that made the invite, with what it gave.
+redeemed :: proc(a: ^App, output: string) {
+    host, agents, result := "", false, ""
+    rest := output
+    for line in strings.split_lines_iterator(&rest) {
+        f := strings.split(line, "\t", context.temp_allocator)
+        if len(f) == 3 && f[0] == "paired" && eco.valid_name(f[1]) { host = f[1] }
+        grant, ok := eco.parse_invite_grant(f)
+        if !ok { continue }
+        switch grant.kind {
+        case .Agents: agents = true
+        case .Share: result = fmt.tprintf("You can use the folder %s.", grant.what)
+        case .Full: result = "You have full access to that computer."
+        }
+    }
+    if host == "" { notice(a, "Unexpected answer. Look for the computer in Devices."); return }
+    result = strings.clone(result, context.temp_allocator)
+    name := strings.clone(host, context.temp_allocator)
+    dispatch(a, {kind = .Host, key = name})
+    a.page, a.adding, a.refresh, a.focus = .Devices, false, 0, nil
+    replace(&a.joined, name if agents else "")
+    replace(&a.alias, "")
+    replace(&a.result, result)
+    replace(&a.task.host, name)
+    notice(a, fmt.tprintf("Paired with %s", name))
+}
+
 poll_task :: proc(a: ^App) {
     task := &a.task
     if task.process == nil { return }
@@ -453,6 +497,7 @@ poll_task :: proc(a: ^App) {
         }
         if output == "" { output = "Finding the other computer…" }
     }
+    if at := strings.index(output, "eco: "); task.kind == .Redeem && done && code != 0 && at >= 0 { output = output[at+len("eco: "):] }
     replace(&a.result, fmt.tprintf("%s   %s", task.host, output))
     a.dirty = true
     if !done { return }
@@ -470,9 +515,11 @@ poll_task :: proc(a: ^App) {
         terminal(a, task.host, output)
         replace(&a.result, fmt.tprintf("%s   Remote PTY   %s", task.host, output))
     } else if task.kind == .Shares && output == "" { replace(&a.result, "Connected. No folders available.") }
+    else if task.kind == .Redeem { redeemed(a, output) }
     else if task.kind == .Request { replace(&a.result, "Access approved. Select Use folder to connect.") }
     else if task.kind == .RequestAgents { notice(a, "Approved. Choose Add to T3 Code to use them.") }
     else if task.kind == .T3Add || task.kind == .T3Remove {
+        replace(&a.joined, "")
         replace(&a.result, output)
         a.t3 = load_t3(a.home)
         // Restart it so the new computer's limits do not wait for the next refresh.

@@ -431,6 +431,47 @@ in all peer and share namespaces under `ECO_JOBS` (default `ECO_HOME/jobs`). Sel
 inspect its owner and directory. **Stop job** requests cancellation using the same marker as
 `eco kill`.
 
+### Invite a friend
+
+An invite pairs one computer while nobody is at this one. Neither side uses a terminal.
+
+1. **Here**, choose **Devices → Invite friend**. Pick **Use my AI agents**, **Share a folder** or
+   **Full PC access**, how long the access lasts and until when the code can be used. **Create &
+   copy** puts one long code, `eco-invite-1:…`, on the clipboard. Send it in a private chat.
+2. **On the other computer**, choose **Devices → Pair computer → Enter code → Paste → Connect**.
+   After an invite for the agents, **Add to T3 Code** is the only step left.
+
+This computer has to be on, with Eco accepting connections. The code brings the address of the
+[coordinator](relay.md), if this computer has one, and the other one saves it. A computer that already uses
+another coordinator is asked before changing. Without one the code works on the same network only. Set
+yours in **This PC → Advanced → Coordinator**.
+
+| | |
+| --- | --- |
+| Uses | One computer, once. That computer can repeat it for a minute, in case the answer got lost, and gets nothing more. |
+| Withdraw | **Devices → Open invites → Revoke**, until it is used. Later, the device under **Devices**, as any other. |
+| Gives | What you chose, from the moment it is used. The other computer can connect here and not the other way around. |
+| Agents | On any folder of the other computer, with the agents you picked. No access to files, screen or commands here. |
+| Folder | Read, write, or also run, on one shared folder. |
+| Full access | As **Full access** for a device, after a second click. When its time ends the device is no longer paired. |
+
+Whoever has the code can use it, so treat it as a password. Eco keeps only a BLAKE3 digest of its
+128-bit secret in `ECO_HOME/invites.conf`, next to what it gives and until when. The secret goes
+inside the encrypted handshake, which also proves the keys of both computers. A wrong, used, expired or
+withdrawn code gets the same answer, and an address that keeps trying has to wait.
+A device that was removed gets none of its old permissions back with an invite.
+
+```sh
+eco invite create --agents claude,codex --for 1w --expires 24h --name ana   # prints the code
+eco invite create --share docs rw --for 1d
+eco invite create --full --for 12h
+eco invite list                       # ID, seconds left, name and what it gives
+eco invite revoke ID
+eco invite join                       # reads the code from stdin; --replace-coordinator to change it
+```
+
+The secret in an argument of `eco invite join CODE` is visible to the other programs of that user.
+
 ### Devices
 
 With both managed servers running, choose **Devices → Pair computer → Create code**.
@@ -1034,6 +1075,7 @@ detached job, and pairing through the approval dialog with denial, approval and 
 ./src/build.sh test
 python3 -B src/smoke.py
 python3 -B src/shares_test.py
+python3 -B src/unattended_test.py
 python3 -B src/extended_test.py
 python3 -B src/pty_job_test.py
 python3 -B src/shell_test.py
@@ -1056,6 +1098,11 @@ checks a real configured-shell runner, PTY geometry, arguments, input, exit stat
 The terminal benchmark uses a 120 by 40 PTY and a loopback datagram counter. It compares full
 and incremental updates of the same counter at 60 Hz, then measures an idle editor and typing.
 UDP payload counts include acknowledgments and exclude IP and UDP headers.
+
+The unattended test uses invites over a real coordinator that knows only the computer that made them:
+agents, a folder and full access, without any way but the relay, used twice, expired, withdrawn and forged.
+`./src/build.sh test` also presses the buttons of Eco Control on both computers, on windows that are never shown.
+Set `ECO_TRAY_SHOTS` to a folder to keep a picture of each page.
 
 The shares test covers pairing, control framing, concurrent selections, expiry and Linux DRM access.
 The loopback tests cover binary files, verified atomic replacement, concurrent streams, terminal

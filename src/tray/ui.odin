@@ -265,7 +265,9 @@ access_summary :: proc(a: ^App, peer: ^eco.Trust_Entry) -> string {
     i := eco.peer_index(&a.policy,peer.key)
     if i < 0 { return "Full access" if is_trusted(a,peer) else "No access" }
     parts := make([dynamic]string,context.temp_allocator)
-    if is_trusted(a,peer) { append(&parts,"Full access") }
+    if is_trusted(a,peer) {
+        append(&parts,"Full access" if peer.expires_at == 0 else fmt.tprintf("Full access, %s",time_left(peer.expires_at,eco.unix_now())))
+    }
     if a.policy.peers[i].view_only { append(&parts,"Watch screen") }
     folders, now := 0, eco.unix_now()
     for rule in a.policy.rules {
@@ -310,7 +312,7 @@ advanced_page :: proc(a: ^App, y0: int) -> int {
     if names := also_unlocked(a,len(modes)-1,""); names != "" {
         y += 8+paragraph(a,36,y+8,w-72,fmt.tprintf("Holding back permissions you gave to %s.",names),warn)
     }
-    return y+20
+    return relay_section(a,y+28)+20
 }
 
 server_page :: proc(a: ^App, y0: int) -> int {
@@ -596,8 +598,12 @@ device_page :: proc(a: ^App, y0: int, peer: ^eco.Trust_Entry, trusted: bool) -> 
         } else if a.confirm == .Agents {
             y += 10+paragraph(a,36,y,w-72,fmt.tprintf("%s can send prompts, spend your quota and see your subscription limits. The agents work on its files, not on this computer.",name),warn)
             text(a,{36,y,132,42},"Its folder")
-            field(a,{176,y,w-212,42},&a.manual_share,"Any of its folders")
+            segment(a,{176,y,w-212,42},{"Any folder","Only one folder"},int(a.manual_one),.ManualFolder)
             y += 54
+            if a.manual_one {
+                field(a,{176,y,w-212,42},&a.manual_share,"Folder name as shown in Eco there")
+                y += 54
+            }
             labels := agent_labels
             text(a,{36,y,132,42},"Duration")
             segment(a,{176,y,w-212,42},labels[1:],a.manual_period,.ManualPeriod)
@@ -605,7 +611,7 @@ device_page :: proc(a: ^App, y0: int, peer: ^eco.Trust_Entry, trusted: bool) -> 
             button(a,{36,y,120,38},"Cancel",{kind=.Select,key=key})
             if a.manual_share != "" && alias == "" {
                 text(a,{176,y,w-212,38},"Pair both ways to choose one folder, or leave it empty.",warn,0)
-            } else if a.manual_share == "" || eco.valid_name(a.manual_share) {
+            } else if !a.manual_one || eco.valid_name(a.manual_share) {
                 // A device that paired in one direction has no name here, only its key.
                 button(a,{w-220,y,184,38},"Allow all three",
                        {kind=.AllowAgents,key=key,value=alias if alias != "" else key},ink,true)
@@ -629,6 +635,11 @@ is_trusted :: proc(a: ^App, peer: ^eco.Trust_Entry) -> bool {
     return !a.policy.enabled || (i>=0 && a.policy.peers[i].trusted)
 }
 
+host_address :: proc(h: eco.Host) -> string {
+    address := "Through the coordinator" if strings.has_prefix(h.address,eco.UNATTENDED_NOWHERE) else h.address
+    return address if h.share=="" else fmt.tprintf("%s   /   %s",address,h.share)
+}
+
 devices_page :: proc(a: ^App, y0: int) -> int {
     y,w := y0,a.width
     if a.peer != "" {
@@ -638,14 +649,16 @@ devices_page :: proc(a: ^App, y0: int) -> int {
             }
         }
     }
+    if a.inviting { return invite_page(a,y0) }
     if a.adding || a.host != "" { return remote_page(a,y0) }
     heading(a,y,"Devices","Pair computer",{kind=.New},true)
+    button(a,{w-340,y,148,40},"Invite friend",{kind=.Invite})
     if len(a.hosts)+len(a.peers) > 0 { text(a,{w-332,y+46,286,24},"You allow it",muted,0,true) }
     y += 74
     for h in a.hosts {
         both := a.peer_by_address[h.address]!=""
         selected := a.current==h.name || strings.has_prefix(a.current,fmt.tprintf("%s/",h.name))
-        address := h.address if h.share=="" else fmt.tprintf("%s   /   %s",h.address,h.share)
+        address := host_address(h)
         if selected { address = fmt.tprintf("%s   ·   Default",address) }
         label := "Can’t connect"
         if both {
@@ -665,6 +678,7 @@ devices_page :: proc(a: ^App, y0: int) -> int {
         y += 76
     }
     if y == y0+74 { text(a,{36,y,w-72,36},"No paired devices yet.",muted); y += 44 }
+    if open_invites(a) > 0 { y = invite_rows(a,y+22) }
     if len(a.jobs)>0 { y += 28; text(a,{36,y,w-72,38},"Active jobs",ink,2); y += 46 }
     for job in a.jobs {
         row(a,y,fmt.tprintf("%s   %s","Terminal" if job.tty else "Job",job.id[:12]),
@@ -708,15 +722,7 @@ pair_by_code :: proc(a: ^App, y0: int, busy: bool) -> int {
         return y+216
     }
     if busy { return y }
-    text(a, {36, y, 140, 42}, "Code", muted)
-    field(a, {176, y, w-212, 42}, &a.invite_input, "Eight characters from the other computer")
-    y += 58
-    text(a, {36, y, 140, 42}, "Name", muted)
-    field(a, {176, y, w-212, 42}, &a.alias, "Optional name for this computer in Devices")
-    y += 62
-    text(a, {36, y, w-254, 40}, "You’ll verify the pairing on the other computer.", muted, 0)
-    button(a, {w-196, y, 160, 40}, "Connect", {kind = .Join}, ink, true)
-    return y+56
+    return redeem_section(a, y)
 }
 
 remote_page :: proc(a: ^App, y0: int) -> int {
@@ -748,18 +754,20 @@ remote_page :: proc(a: ^App, y0: int) -> int {
                 button(a, {w-200, y+68, 164, 40}, "Pair both ways" if both else "Pair", {kind = .Pair}, ink, true)
             }
             y += 130
+            // An invite needs no server here.
+            if !both && !busy { y = redeem_section(a, section(a, y, "Or use an invite you received")) }
         }
     } else if a.host != "" {
         heading(a,y,a.host,"All devices",back)
         y += 46
         for h in a.hosts {
             if h.name != a.host { continue }
-            address := h.address if h.share=="" else fmt.tprintf("%s   /   %s",h.address,h.share)
-            text(a,{36,y,w-270,30},address,muted,0)
+            text(a,{36,y,w-270,30},host_address(h),muted,0)
             selected := a.current==h.name || strings.has_prefix(a.current,fmt.tprintf("%s/",h.name))
             if selected { text(a,{w-184,y,148,30},"Default",accent,0,true) }
             else { button(a,{w-184,y,148,32},"Set default",{kind=.Default,key=h.name},accent) }
             y += 58
+            y = joined_banner(a,y,h.name)
             y = connect_section(a,y,h,busy)
             if key := a.peer_by_address[h.address]; key != "" {
                 y = remote_agents(a,y,h.name,key)
@@ -770,6 +778,10 @@ remote_page :: proc(a: ^App, y0: int) -> int {
                 }
                 y += 84
             } else {
+                // One that paired in this direction only can still lend its agents.
+                offered := remote_allowed(a,h.name).agents != "" || a.joined == h.name
+                for entry in a.t3 { offered ||= entry.host == h.name }
+                if offered { y = remote_agents(a,y,h.name,"") }
                 y = section(a,y+6,fmt.tprintf("What you allow %s on this computer",h.name))
                 text(a,{36,y,w-72,30},"Nothing. It can’t connect to this computer.",muted)
                 y += 42
@@ -779,7 +791,7 @@ remote_page :: proc(a: ^App, y0: int) -> int {
     }
     if agent_task(a.task.kind) && a.task.host == a.host && !a.adding { return y+16 }
     if busy && !a.adding { button(a,{w-164,y,128,36},"Cancel",{kind=.Cancel},danger) }
-    if busy || a.task.host == a.host || a.adding && (a.task.kind == .Pair || a.task.kind == .Join) {
+    if busy || a.task.host == a.host || a.adding && (a.task.kind == .Pair || a.task.kind == .Join || a.task.kind == .Redeem) {
         if busy && a.task.kind == .Join {
             if code := verification_digits(a.result); code != "" {
                 fill(a, {36, y, w-72, 116}, panel, true, 12)
@@ -903,13 +915,14 @@ remote_agents :: proc(a: ^App, y0: int, host, key: string) -> int {
     added := T3_Entry{}
     for entry in a.t3 { if entry.host == host { added = entry } }
     x := 36
-    if r.agents == "" {
+    given := r.agents != "" || a.joined == host
+    if !given && key != "" {
         button(a,{x,y,176,40},"Close" if a.choosing_agent_folder else "Ask to use agents",
                {kind=.RequestAgents,key=host},ink,!a.choosing_agent_folder)
         x += 188
     }
-    if r.agents != "" || !r.known {
-        button(a,{x,y,178,40},"Add to T3 Code" if added == {} else "Update T3 Code",{kind=.T3Add,key=host},ink,r.agents != "" && added == {})
+    if given || !r.known {
+        button(a,{x,y,178,40},"Add to T3 Code" if added == {} else "Update T3 Code",{kind=.T3Add,key=host},ink,given && added == {})
         x += 190
         button(a,{x,y,178,40},"Check availability",{kind=.DiscoverAgents,key=host},muted)
     }

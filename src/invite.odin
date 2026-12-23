@@ -84,6 +84,9 @@ invite_control :: proc(s: ^Server, action: string) -> string {
 }
 
 invite_cli :: proc(args: []string) -> int {
+    if len(args) > 1 {
+        switch args[1] { case "create", "list", "revoke", "join": return unattended_cli(args[1:]) }
+    }
     if len(args) > 2 { return error_exit(USAGE) }
     mode := args[1] if len(args) == 2 else "lan"
     if mode != "lan" && mode != "internet" && mode != "cancel" { return error_exit(USAGE) }
@@ -236,14 +239,16 @@ publish_invite :: proc(s: ^Server) {
 
 hub_message :: proc(hub: ^Relay_Hub, peer: ^Hub_Peer, message: []byte) {
     code: Invite_Code
-    if len(message) < 9 { return }
+    if len(message) > 0 && message[0] == byte(Hub_Message.Admit) { hub_admit(hub, peer, message[1:]); return }
+    // With only an invite it can be introduced to whose it is, and nothing else.
+    if len(message) < 9 || !hub_admits(hub, peer.key, nil) { return }
     copy(code[:], message[1:])
     switch Hub_Message(message[0]) {
     case .Publish:
         if len(message) == 9 && (code == {} || valid_wan_code(code)) { peer.published, peer.published_at = code, time.tick_now() }
     case .Lookup:
         if len(message) == 17 && valid_wan_code(code) { introduce_invitation(hub, peer, code, get_u64(message[9:])) }
-    case .Match:
+    case .Match, .Admit, .Guest:
     }
 }
 

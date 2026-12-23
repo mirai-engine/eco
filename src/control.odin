@@ -98,7 +98,7 @@ control_action :: proc(s: ^Server, request: string) -> string {
             }
         }
         for l in s.links {
-            if request == "pending" || l == nil || l.closing { continue }
+            if request == "pending" || l == nil || l.closing || l.invite != {} { continue }
             fmt.sbprintf(&b, "session\t%s\t%s\t%s\t%d\t%s\n", hex_key(l.client_key),
                          binding_name(&l.binding), rights_text(l.rights), l.grant_expiry,
                          net.endpoint_to_string(link_remote(l), context.temp_allocator))

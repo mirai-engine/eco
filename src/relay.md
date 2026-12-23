@@ -55,6 +55,21 @@ the files from step 2 in `/etc/eco-relay`. The service account must own the priv
 mode 0600 and be able to read the trust store. Use the unit in place of the foreground command.
 The service only needs read access to those files. Run trust updates outside the service.
 
+## Computers that come with an invite
+
+A computer that uses an [invite](README.md#invite-a-friend) needs no `eco trust add` here. The computer that
+made the invite, which `peers` names, tells the coordinator over its authenticated connection the digest of
+a second secret of the code. Whoever brings that secret is admitted while the invite is open, with up to
+four connections, and can only be introduced. Once the invite is used, the same computer vouches for the key
+that used it, for as long as it stays paired there.
+
+- The coordinator learns no secret that opens the other computer. The two secrets do not lead to each other.
+- It writes nothing. It forgets what a computer said ten seconds after that one stops repeating it.
+- Only the computers in `peers` can bring others. One that came with an invite cannot.
+- `eco trust revoke peers KEY` also ends what KEY brought.
+
+Both the coordinator and the computer that makes the invite need this version.
+
 ## Optional port mapping
 
 To let Eco request a temporary UDP mapping on this computer's gateway, configure it with

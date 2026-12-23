@@ -23,7 +23,7 @@ when ODIN_OS == .Darwin {
 
 Page :: enum {Server, Shares, Devices}
 // Permissions that need a second click, with their consequences on screen.
-Confirm :: enum {None, Agents, Full, Watch}
+Confirm :: enum {None, Agents, Full, Watch, Invite}
 App :: struct {
     home, config_path, clients, server_key, client_key, desktop_path, focus_path: string,
     cfg: Config,
@@ -61,6 +61,15 @@ App :: struct {
     request_host, request_name: string,
     invite_input: string,
     pair_mode: int,
+    // An invite being made, the last one made and those that nobody used yet.
+    inviting: bool,
+    offer: Offer,
+    invite_code: string,
+    invites: []eco.Unattended,
+    relay: eco.Saved_Relay,
+    relay_valid: bool,
+    joined: string, // the computer whose invite was just used, when it gave its agents
+    draft_relay: string,
     host, draft_address, draft_path: string,
     adding, custom, settings: bool,
     confirm: Confirm,
@@ -74,6 +83,7 @@ App :: struct {
     agent_mask: u8,
     agent_period, manual_period: int,
     manual_share: string,
+    manual_one: bool, // only the folder that manual_share names
     notice_until: u64,
     rights: u8,
     ttl: int,
@@ -117,6 +127,13 @@ folder_callback :: proc "c" (data: rawptr, files: [^]cstring, filter: i32) {
     event.user.code = -1
     event.user.data1 = s.strdup(files[0])
     if !s.PushEvent(&event) { s.free(event.user.data1) }
+}
+
+// What comes from a chat may end in a line break, and an invite may have them inside.
+one_line :: proc(text: string) -> string {
+    out := make([dynamic]byte, 0, len(text), context.temp_allocator)
+    for b in transmute([]byte)strings.trim_space(text) { if b != '\n' && b != '\r' { append(&out, b) } }
+    return string(out[:])
 }
 
 edit :: proc(a: ^App, text: string, back := false) {
@@ -180,7 +197,7 @@ handle :: proc(a: ^App, e: ^s.Event) {
         case s.K_ESCAPE:
             if a.focus != nil { a.focus, a.dirty = nil, true }
             else if a.settings { dispatch(a, {kind=.Settings}) }
-            else if a.adding || a.host != "" || a.peer != "" || a.grant != "" {
+            else if a.adding || a.inviting || a.host != "" || a.peer != "" || a.grant != "" {
                 dispatch(a, {kind=.Page,index=int(a.page)})
             } else { show(a, false) }
         case s.K_Q: if ctrl { a.quit = true }
@@ -190,7 +207,7 @@ handle :: proc(a: ^App, e: ^s.Event) {
         case s.K_V:
             if ctrl && a.focus != nil {
                 clip := s.GetClipboardText()
-                if clip != nil { edit(a, string(cstring(clip))); s.free(clip) }
+                if clip != nil { edit(a, one_line(string(cstring(clip)))); s.free(clip) }
             }
         }
     case .TEXT_INPUT: edit(a, string(e.text.text))
@@ -208,6 +225,11 @@ load_data :: proc(a: ^App) {
     a.t3 = load_t3(a.home)
     a.policy, valid = eco.load_policy(eco.policy_path())
     if !valid { a.load_error = "Invalid policy" }
+    invites: eco.Invites
+    invites, valid = eco.load_invites()
+    if !valid { a.load_error = "Invalid invites.conf" }
+    a.invites = invites.open[:]
+    a.relay, a.relay_valid = eco.saved_relay()
     if a.visible {
         a.peers, valid = eco.trust_load(a.clients)
         if !valid { a.load_error = "Invalid trust store" }

@@ -40,6 +40,12 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   identity                           print the local managed server public key
   invite [lan|internet|cancel]       create or cancel a five-minute pairing code
   join [NAME [LAN_PORT]]             enter the other computer's code on stdin
+  invite create [--agents codex,claude,agy [--no-usage] | --share NAME RIGHTS | --full]
+                [--for 12h|1d|1w|always] [--expires 1h|24h|7d|SECONDS] [--name NAME] [--address IP:PORT]
+                                     print a code that pairs one computer by itself, once
+  invite join [CODE|- [NAME]] [--replace-coordinator]
+                                     use such a code; - or nothing reads it from stdin
+  invite list | invite revoke ID     open codes: ID, seconds left, name and what they allow
   trust add STORE PUBLIC_KEY [LABEL [TTL_SECONDS]] | revoke STORE PUBLIC_KEY | list STORE
   issuer-keygen KEY
   grant ISSUER_KEY SERVER_KEY CLIENT_KEY RWXT TTL_SECONDS PATH

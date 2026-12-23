@@ -33,6 +33,7 @@ jobs:
           python3 -B src/tools_test.py
           python3 -B src/relay_test.py
           python3 -B src/shares_test.py
+          python3 -B src/unattended_test.py
           python3 -B src/pty_job_test.py
           python3 -B src/agents_test.py
           otool -L bin/eco bin/eco-tray bin/eco-desktop bin/eco-viewer.dylib

@@ -99,16 +99,19 @@ agent_choices :: proc(a: ^App, ticket: string) {
     a.agent_mask, a.agent_period = 15, 0
 }
 
-agent_answer :: proc(q: Share_Request, mask: u8, period: int) -> string {
-    if !q.agents || !hex_id(q.ticket,32) || mask & 7 == 0 || period < 0 ||
-       period >= len(agent_periods) { return "" }
-    providers := ""
+chosen_agents :: proc(mask: u8) -> (providers: string) {
     for name, i in ([?]string{"codex","claude","agy"}) {
         if mask & (u8(1)<<uint(i)) == 0 { continue }
         providers = name if providers == "" else fmt.tprintf("%s,%s",providers,name)
     }
+    return
+}
+
+agent_answer :: proc(q: Share_Request, mask: u8, period: int) -> string {
+    if !q.agents || !hex_id(q.ticket,32) || mask & 7 == 0 || period < 0 ||
+       period >= len(agent_periods) { return "" }
     periods := agent_periods
-    return fmt.tprintf("allow-agents\t%s\t%s\t%s\t%s",q.ticket,periods[period],providers,
+    return fmt.tprintf("allow-agents\t%s\t%s\t%s\t%s",q.ticket,periods[period],chosen_agents(mask),
                        "usage" if mask & 8 != 0 else "no-usage")
 }
 

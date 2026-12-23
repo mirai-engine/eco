@@ -9,6 +9,7 @@ import "core:net"
 import "core:os"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:thread"
 import "core:time"
 import "deps:blake3"
@@ -109,7 +110,16 @@ Pair_Prompt :: struct {
 }
 
 machine_name :: proc() -> string {
-    return os.get_env("COMPUTERNAME" when ODIN_OS == .Windows else "HOSTNAME", context.temp_allocator)
+    name := os.get_env("COMPUTERNAME" when ODIN_OS == .Windows else "HOSTNAME", context.temp_allocator)
+    when ODIN_OS != .Windows {
+        // A desktop session has no HOSTNAME.
+        if name == "" {
+            buffer: [256]byte
+            if posix.gethostname(raw_data(buffer[:]), len(buffer)-1) == .OK { name = strings.clone_from_cstring(cstring(&buffer[0]), context.temp_allocator) }
+            name = strings.split_n(name, ".", 2, context.temp_allocator)[0]
+        }
+    }
+    return name
 }
 
 pair_commitment :: proc(static_key, nonce: []byte) -> [32]byte {
@@ -585,13 +595,11 @@ pair_client :: proc(address: string, name: string, port := 0, invite: Invite_Cod
     ecdh.public_key_bytes(&handshake.rs, server_key[:])
     if invite != {} && expected != server_key { return error_exit("invitation identity changed") }
     if invite != {} && name == "" {
-        name = string(server_name[:server_name_len])
-        fallback := fmt.tprintf("pc-%s", hex_key(server_key)[:12])
-        if !valid_name(name) || name == "server" || name == "peer" { name = fallback }
         hosts, valid := load_hosts(fmt.tprintf("%s/hosts.conf", eco_home()))
         if !valid { return error_exit("cannot read computer names") }
-        for h in hosts { if h.name == name { name = fallback; break } }
-        for h in hosts { if h.name == name { return error_exit("choose a new computer name") } }
+        unique: bool
+        name, unique = new_host_name(hosts[:], string(server_name[:server_name_len]), server_key)
+        if !unique { return error_exit("choose a new computer name") }
     }
     fmt.printfln("verification code %s from %s; approve it on the server if it shows the same code",
                  string(code[:]), string(server_name[:server_name_len]))

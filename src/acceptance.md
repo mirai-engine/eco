@@ -33,6 +33,7 @@ packets more than 5 ms late. The rows with no conditions show what the machine i
 | Only pinned servers and admitted keys, revocation is prompt | `smoke`, `shares_test`, `acceptance` |
 | A command never runs twice. Damaged and replayed packets do no harm | `acceptance`, `extended` |
 | Pairing codes, share and session approval | `shares_test` |
+| An invite pairs one computer with nobody there, once, and gives only what it says | `unattended_test`, `build.sh test` |
 | Direct connection through two NATs. Without one, commands go by the coordinator and large files say why not | `acceptance`, `relay_test` |
 | A call goes on when its path is cut and the coordinator knows another, or is one | `relay_test` |
 | Port mapping, LAN discovery | the transport library's tests, `lan_test` (Linux namespaces) |

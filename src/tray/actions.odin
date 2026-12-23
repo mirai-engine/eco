@@ -14,7 +14,9 @@ Action :: enum {
     DiscoverAgents, ConfirmAgents, AllowAgents, RevokeAgents,
     Full, GiveFull, Watch, GiveWatch, Raise, RaiseAnswer, NewShare, T3Add, T3Remove, MacAllow,
     RequestAgents, AgentChoice, AgentPeriod, ManualPeriod,
-    PairMode, Join,
+    PairMode, Join, PasteCode,
+    Invite, OfferKind, OfferAgent, OfferShare, OfferRights, OfferPeriod, OfferLife, CreateInvite, CopyInvite, RevokeInvite,
+    ManualFolder, SaveRelay,
 }
 Intent :: struct {
     kind: Action,
@@ -97,14 +99,16 @@ dispatch :: proc(a: ^App, i: Intent) {
     a.dirty = true
     ok := true
     confirmed := a.confirm if a.peer == i.key else .None
-    if i.kind != .ManualPeriod && !(i.kind == .Edit && i.field == &a.manual_share) {
+    if i.kind != .ManualPeriod && i.kind != .ManualFolder && !(i.kind == .Edit && i.field == &a.manual_share) {
         a.confirm = .None
     }
     switch i.kind {
     case .Page:
         a.choosing_agent_folder = false
         a.page, a.scroll, a.refresh = Page(i.index), 0, 0
-        a.adding, a.settings, a.focus = false, false, nil
+        a.adding, a.settings, a.inviting, a.focus = false, false, false, nil
+        replace(&a.invite_code, "")
+        replace(&a.invite_input, "")
         replace(&a.host, "")
         replace(&a.peer, "")
         replace(&a.grant, "")
@@ -126,7 +130,30 @@ dispatch :: proc(a: ^App, i: Intent) {
         a.focus = &a.invite_input if i.index == 1 else (&a.alias if i.index == 2 else nil)
         replace(&a.result, "")
         return
-    case .Join: query(a, .Join, a.alias); return
+    case .Join: query(a, .Redeem if eco.is_unattended(a.invite_input) else .Join, a.alias); return
+    case .PasteCode:
+        if clip := s.GetClipboardText(); clip != nil {
+            replace(&a.invite_input, one_line(string(cstring(clip))))
+            s.free(clip)
+        }
+        return
+    case .Invite:
+        a.inviting, a.offer, a.scroll = true, OFFER_DEFAULT, 0
+        replace(&a.invite_code, "")
+        return
+    case .OfferKind: a.offer.kind = eco.Invite_Kind(i.index); return
+    case .OfferAgent: a.offer.agents ~= u8(1)<<uint(i.index); return
+    case .OfferShare: replace(&a.offer.share, i.value); return
+    case .OfferRights: a.offer.rights = i.index; return
+    case .OfferPeriod: a.offer.period = i.index; return
+    case .OfferLife: a.offer.life = i.index; return
+    case .CreateInvite:
+        if a.offer.kind == .Full && confirmed != .Invite { a.confirm = .Invite; return }
+        create_invite(a)
+        return
+    case .CopyInvite: copy_invite(a); return
+    case .RevokeInvite: ok = eco.revoke_unattended(i.key)
+    case .SaveRelay: ok = save_relay(a)
     case .T3Add, .T3Remove:
         query(a, .T3Add if i.kind == .T3Add else .T3Remove, i.key)
         return
@@ -142,6 +169,7 @@ dispatch :: proc(a: ^App, i: Intent) {
         if a.settings {
             replace(&a.draft_address, a.cfg.address)
             replace(&a.draft_path, a.cfg.root if a.page == .Server else a.cfg.terminal)
+            replace(&a.draft_relay, relay_text(a.relay))
         }
         return
     case .Edit: a.focus = i.field; return
@@ -273,6 +301,12 @@ dispatch :: proc(a: ^App, i: Intent) {
     case .ConfirmAgents:
         a.confirm, a.manual_period = .Agents if a.peer == i.key else .None, 0
         replace(&a.manual_share, "")
+        a.manual_one = false
+        return
+    case .ManualFolder:
+        a.manual_one = i.index == 1
+        if !a.manual_one { replace(&a.manual_share, "") }
+        a.focus = &a.manual_share if a.manual_one else nil
         return
     case .AllowAgents:
         periods := agent_periods

@@ -50,6 +50,7 @@ Link :: struct {
     rights: u8,
     confined: bool,
     scope_key, client_key: [32]byte,
+    invite: [32]byte, // it came to use this one, and does nothing else
 }
 
 Stream :: struct {

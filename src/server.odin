@@ -18,7 +18,7 @@ Op :: enum u8 {
     Desktop_Capture = 24, Desktop_Stream, Desktop_Input, Command_Spec, Arguments, Snapshot,
     Desktop_Query = 30, Desktop_Control,
     Stdout = 32, Stderr, Entry, Info, Digest, Done, Failure, Ready, Output_End,
-    Shares = 41, Request_Share, Route, Job_Send, Job_Wait, Agent, Request_Agents,
+    Shares = 41, Request_Share, Route, Job_Send, Job_Wait, Agent, Request_Agents, Redeem,
 }
 
 Access :: enum { Read, Write, Run, Tunnel }
@@ -37,6 +37,7 @@ Server :: struct {
     relayed: bool,
     listen: net.Endpoint,
     invite: Invitation,
+    expected: [8]Expected_Guest, // that the coordinator saw with an invite of this computer
     identity: tp.Key_Pair,
     own: ecdh.Private_Key, // the same, for pairing
     // Trust store of client keys, read on every handshake so a revocation applies at once.
@@ -279,6 +280,7 @@ open_run :: proc(stream: ^Stream, call: ^Server_Call, body: []byte) {
 }
 
 open_call :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, message: []byte) {
+    if stream.link.invite != {} { redeem_invite(server, stream, call, message); return }
     if !binding_valid(&stream.link.binding, true) {
         fail_call(stream, call, "access changed, reconnect")
         stream.link.binding.checked = {}
@@ -685,7 +687,8 @@ process_stream :: proc(server: ^Server, slot: ^^Stream) -> bool {
 // for some.
 admits :: proc(data: rawptr, peer: tp.Key, claim: []u8) -> bool {
     s, peer := cast(^Server)data, peer
-    if len(claim) == 0 { return trust_permits(s.clients, peer[:]) }
+    if len(claim) == 0 { return trust_permits(s.clients, peer[:]) || guest_expected(s, peer) }
+    if claim[0] == CLAIM_INVITE { _, ok := invite_admits(s, peer, claim); return ok }
     binding: Binding
     grant, scope := authorize(s, peer, claim, &binding)
     defer close_fd(&scope)
@@ -693,6 +696,7 @@ admits :: proc(data: rawptr, peer: tp.Key, claim: []u8) -> bool {
 }
 
 accept_link :: proc(server: ^Server, n: ^Net, event: tp.Event) {
+    if len(event.data) > 0 && event.data[0] == CLAIM_INVITE { accept_invited(server, n, event); return }
     slot: ^^Link
     for &link in server.links { if link == nil { slot = &link; break } }
     binding: Binding
