@@ -91,6 +91,34 @@ a_refused_key_leaves_room_for_others :: proc(t: ^testing.T) {
     testing.expectf(t, gate.checks <= FAILED_BURST+2+2, "judged %d times", gate.checks)
 }
 
+// The same with a recorded Initiate that the server would accept: it never proves to be more than a copy. Of
+// real clients behind one address, twelve at once connect, and each time it is asked again.
+@(test)
+an_accepted_copy_pays_too_and_real_clients_do_not :: proc(t: ^testing.T) {
+    w: World
+    world_init(&w, 3, {max_per_key = 64})
+    defer world_destroy(&w)
+    world_conditions(&w, {latency = 0.02})
+    server := w.endpoints[0]
+    buffer: [PACKET_BYTES]u8
+    world_step(&w)
+    recorded := initiate_of(&w, buffer[:], {})
+    for _ in 0..<1000 {
+        for i in 0..<20 {
+            // Another cookie each time, and another slot as soon as it would be free.
+            if i == 0 { for slot in server.slots { if slot.peer != nil && slot.peer.state == .Confirming { peer_free(slot.peer) } } }
+            prove(server, recorded, address_memory(1))
+            forge(server, recorded, address_memory(1))
+        }
+        world_step(&w)
+    }
+    testing.expectf(t, w.asked <= FAILED_BURST+2, "%d exchanges for a copy", w.asked)
+    connected := 0
+    for _ in 0..<12 { endpoint_connect(w.endpoints[2], {peer = w.keys[0].public, addresses = {address_memory(0)}}) }
+    for _ in 0..<1500 { world_step(&w); for event in w.endpoints[2].events { if event.kind == .Connected { connected += 1 } } }
+    testing.expect_value(t, connected, 12)
+}
+
 // An address that is no peer answers each Initiate with a Retry of its own making before the peer can,
 // also when the peer asks for a cookie itself.
 @(test)

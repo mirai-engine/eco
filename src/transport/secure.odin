@@ -63,7 +63,7 @@ Authorize :: struct {
 @(private) HANDSHAKE_BURST :: 40.0
 @(private) BUSY_SECONDS :: 1.0
 
-// An Initiate that is wrong or refused costs its sender: an address (an IPv6 /64) presents FAILED_BURST
+// An Initiate that leads to no connection costs its sender: an address (an IPv6 /64) presents FAILED_BURST
 // of them, then one every FAILED_INTERVAL. due is the time up to which it spent its allowance. An
 // address has one allowance with a cookie and another without, which others can spend in its name.
 @(private) FAILED_WAYS :: 8
@@ -250,6 +250,11 @@ failed_spent :: proc(g: ^Guard, from: Address, now: f64, proven: bool) -> bool {
 failed_charge :: proc(g: ^Guard, from: Address, now: f64, proven: bool) {
     key, record := failed_record(g, from, proven)
     record^ = {key, (max(record.due, now) if record.key == key else now)+FAILED_INTERVAL}
+}
+
+@(private)
+failed_refund :: proc(g: ^Guard, from: Address, proven: bool) {
+    if key, record := failed_record(g, from, proven); record.key == key { record.due -= FAILED_INTERVAL }
 }
 
 // Whether the accepting end computes one more key exchange now.

@@ -140,9 +140,13 @@ congestion_round :: proc(p: ^Peer, round: ^Rate_Round) {
     c.first_sent = round.sent
     starts := round.delivered >= c.round_end
     if starts {
-        c.round += 1
         c.round_end = c.delivered
-        c.best[c.round%BBR_ROUNDS] = 0
+        // A round short of data shows what the application wrote and not what the path takes. It does not
+        // push out one that did, or the rate would follow the application down.
+        if !round.idle {
+            c.round += 1
+            c.best[c.round%BBR_ROUNDS] = 0
+        }
         // A queue that lasted a whole round and overflowed says that together the connections on this
         // link claim more than there is: each kept its best rate of before, and the drops take most
         // from the smallest. Then only the last rate counts, which is this one's part. One measured

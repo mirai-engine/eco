@@ -262,7 +262,7 @@ endpoint_update :: proc(e: ^Endpoint, now: f64) -> []Event {
 // Seconds after the last update until the next one has something to do, unless a datagram comes
 // first. Zero after writing something that may go now.
 endpoint_due :: proc(e: ^Endpoint) -> f64 {
-    if e.received == RECEIVE_LIMIT { return 0 }
+    if e.received == RECEIVE_LIMIT || e.batch_count > 0 { return 0 }
     due := e.now+e.desc.keepalive
     for slot in e.slots { if slot.peer != nil { due = min(due, peer_due(slot.peer)) } }
     return max(due-e.now, 0)

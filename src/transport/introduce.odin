@@ -72,15 +72,17 @@ introduce :: proc(p: ^Peer, key: Key) {
     }
     if place == nil { return }
     place^ = {key, e.now}
-    found := false
+    // Of the connections of that key, one that asked to be introduced, as the same device may be here to look
+    // for others, and the one heard of last, as one that restarted has left its old connection behind.
+    newest: ^Peer
     for slot in e.slots {
         q := slot.peer
-        if q == nil || q == p || q.state != .Connected || q.opened || q.key != key { continue }
-        introduction_send(p, q)
-        introduction_send(q, p)
-        found = true
+        if q == nil || q == p || q.state != .Connected || q.opened || q.key != key || !q.announces { continue }
+        if newest == nil || q.last_receive > newest.last_receive { newest = q }
     }
-    if !found { introduction_send(p, nil, key) }
+    if newest == nil { introduction_send(p, nil, key); return }
+    introduction_send(p, newest)
+    introduction_send(newest, p)
 }
 
 // Tells p where q is, or that nobody with this key is here.
@@ -114,6 +116,7 @@ introduced :: proc(p: ^Peer, r: ^Reader) -> bool {
         h := q.handshake
         if seen.kind == .None { h.denied = .Absent; continue }
         if h.denied == .Absent { h.denied = .None }
+        first := !h.introduced
         h.introduced = true
         // What it says now takes the place of what it said before.
         before := h.candidates
@@ -121,7 +124,7 @@ introduced :: proc(p: ^Peer, r: ^Reader) -> bool {
         candidate_add(h, seen)
         for address in list.items[:list.count] { candidate_add(h, address) }
         for &old in h.candidates[h.candidate_count:] { old = {} }
-        if h.candidates != before { h.next = e.now }
+        if first && h.candidates != before { h.next = e.now } // later ones wait their turn
     }
     if !p.introduces || e.desc.authorize.check == nil { return true }
     punch := [1]u8{u8(Packet.Punch)}

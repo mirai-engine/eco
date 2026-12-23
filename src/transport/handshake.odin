@@ -41,6 +41,7 @@ Handshake :: struct {
     ephemeral: Key,
     // Accepting end
     invitation: u32, // the one it came with, zero for a key
+    proven: bool, // the allowance that this one took from
 }
 
 Connect_Desc :: struct {
@@ -310,6 +311,8 @@ initiate_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
         if !proven { retry_send(e, from, salt); return }
     }
     if !handshake_allowed(g, e.now) { e.stats.deferred += 1; return }
+    // Every exchange costs its address, and who then proves to be no copy gets it back.
+    failed_charge(g, from, e.now, proven)
 
     state: noise.Handshake_State
     defer noise.handshake_reset(&state)
@@ -319,7 +322,6 @@ initiate_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     plain, status := noise.handshake_read_message(&state, body[INITIATE_HEADER:], payload[:])
     if status != .Handshake_Pending {
         // No answer tells a guesser that it guessed wrong.
-        failed_charge(g, from, e.now, proven)
         e.stats.invalid += 1
         return
     }
@@ -331,7 +333,6 @@ initiate_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     p: ^Peer
     if a := e.desc.authorize; !a.check(a.data, peer, claim) {
         verdict = .Unauthorized
-        failed_charge(g, from, e.now, proven)
     } else {
         p = peer_make(e) if key_has_room(e, peer) else nil
         if p == nil { verdict = .Full }
@@ -359,6 +360,7 @@ initiate_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
         take_setup(&setup, p)
         h.started, h.ephemeral = e.now, ephemeral
         h.invitation = e.invitation.id if invited else 0
+        h.proven = proven
         h.claim_size = copy(h.claim[:], claim)
         h.size = copy(h.message[:], message[:])
     }
@@ -372,6 +374,7 @@ initiate_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
 handshake_confirm :: proc(p: ^Peer) -> bool {
     e, h := p.endpoint, p.handshake
     claim := h.claim[:h.claim_size]
+    failed_refund(&e.guard, p.address, h.proven)
     a := e.desc.authorize
     if h.invitation != 0 && h.invitation != e.invitation.id || !a.check(a.data, p.key, claim) || !key_has_room(e, p.key) {
         peer_free(p)

@@ -282,6 +282,11 @@ a_disconnect_is_due_at_once :: proc(t: ^testing.T) {
     for _ in 0..<100 { world_step(&w) }
     endpoint_disconnect(w.endpoints[1], a)
     testing.expect_value(t, endpoint_due(w.endpoints[1]), 0.0)
+    for _ in 0..<100 { world_step(&w) }
+    a, _, _ = world_connect(t, &w)
+    for _ in 0..<100 { world_step(&w) }
+    endpoint_abort(w.endpoints[1], a)
+    testing.expect_value(t, endpoint_due(w.endpoints[1]), 0.0)
 }
 
 // Either end or both leave at any moment, with bytes on their way in both directions on several

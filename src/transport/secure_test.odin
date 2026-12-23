@@ -189,12 +189,8 @@ a_flood_of_initiates_leaves_room_for_who_returns_the_cookie :: proc(t: ^testing.
     world_conditions(&w, {latency = 0.01})
     w.endpoints[0].guard.tokens = 2
     buffer: [PACKET_BYTES]u8
-    for i in 0..<20 {
-        batch := [1]Datagram{{address_memory(0), initiate_of(&w, buffer[:], {})}}
-        sim_send(&w.sim.endpoints[2], batch[:])
-        _ = i
-    }
-    for _ in 0..<15 { world_step(&w) }
+    // Each from another address, as one alone is stopped before.
+    for i in 0..<20 { forge(w.endpoints[0], initiate_of(&w, buffer[:], {}), address_ip4(9, 9, 9, u8(i+1), 5)) }
     busy := w.endpoints[0].guard.busy_until
     testing.expect(t, busy > w.sim.now, "it asks for cookies")
     c, _ := endpoint_connect(w.endpoints[1], {peer = w.keys[0].public, addresses = {address_memory(0)}})

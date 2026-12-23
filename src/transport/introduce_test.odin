@@ -165,6 +165,7 @@ a_coordinator_sends_little_for_who_asks_much :: proc(t: ^testing.T) {
 
     c, _ := endpoint_connect(w.endpoints[2], {peer = key_pair().public, coordinator = asker, addresses = {address_memory(90)}})
     attempt := peer_from(w.endpoints[2], c)
+    turn: f64 = 1e9
     for round in 0..<10 {
         buffer: [PACKET_BYTES]u8
         list := Address_List{count = ADDRESSES}
@@ -176,10 +177,45 @@ a_coordinator_sends_little_for_who_asks_much :: proc(t: ^testing.T) {
         r := Reader{rest = buffer[:writer.used]}
         testing.expect(t, introduced(p, &r))
         h := attempt.handshake
+        // Only the first list makes it send at once.
+        testing.expect_value(t, h.next, w.endpoints[2].now if round == 0 else turn)
+        h.next = turn
         testing.expect_value(t, h.candidate_count, 2+ADDRESSES)
         testing.expect(t, h.candidates[0] == address_memory(90) && h.candidates[2] == list.items[0])
     }
 }
+
+// A listener that restarted at another address has left its old connection at the coordinator, in a slot
+// before or after the new one, and the same device is there a third time to look for somebody.
+@(test)
+the_listener_that_is_there_is_introduced :: proc(t: ^testing.T) {
+    for old_first in ([2]bool{true, false}) {
+        w: World
+        world_init(&w, 5, {coordinator = true})
+        defer world_destroy(&w)
+        hub := w.endpoints[0]
+        for i in ([]int{3, 4}) { w.endpoints[i].desc.identity, w.keys[i] = w.keys[1], w.keys[1]; w.endpoints[i].guard.mac = mac_key(w.keys[1].public) }
+        old, now := 1, 3
+        filler: Connection
+        if !old_first { filler, _, _ = world_connect(t, &w, 4, 0) }
+        a, _, _ := world_connect(t, &w, old, 0)
+        connection_advertise(w.endpoints[old], a, {})
+        for _ in 0..<50 { world_step(&w) }
+        if !old_first { endpoint_abort(w.endpoints[4], filler); for _ in 0..<50 { world_step(&w) } }
+        w.endpoints[old].desc.transport = {nil, proc(data: rawptr, batch: []Datagram) {}, proc(data: rawptr, batch: []Datagram) -> int { return 0 }}
+        b, _, _ := world_connect(t, &w, now, 0)
+        connection_advertise(w.endpoints[now], b, {})
+        for _ in 0..<50 { world_step(&w) }
+        world_connect(t, &w, 4, 0)
+        c, _, _ := world_connect(t, &w, 2, 0)
+        endpoint_connect(w.endpoints[2], {peer = w.keys[1].public, coordinator = c})
+        _, found := world_wait(&w, now, .Connected, 2)
+        testing.expect(t, found && peer_count(hub) >= 4)
+    }
+}
+
+@(private)
+peer_count :: proc(e: ^Endpoint) -> (count: int) { for slot in e.slots { if slot.peer != nil { count += 1 } }; return }
 
 @(test)
 addresses_of_both_families_keep_their_form :: proc(t: ^testing.T) {

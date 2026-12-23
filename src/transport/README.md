@@ -72,7 +72,9 @@ stream_send_message(&e, s, bytes); stream_read_message(&e, s, buffer)
   a new one would take a clock that both ends agree on, or a memory of all that ever came.
 - **Bytes are wiped** from streams, waiting messages and claims when their memory is given back. What a
   datagram brought stays in the receive buffers until others come, or `endpoint_destroy`.
-- Somebody who can hold back datagrams on the path can end a connection. Who can only add some cannot.
+- Somebody who can hold back datagrams on the path can end a connection. So can one who copies them from
+  the first of the handshake on, always arrives first and passes the answer on: the connection then ends,
+  and nothing else happens. Who only adds datagrams later ends nothing.
 
 ## Sources
 

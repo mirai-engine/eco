@@ -154,6 +154,7 @@ Peer :: struct {
     advertised, announced: Address_List, // of this end, and of the other
     addresses_due: bool,
     introduces: bool, // the application chose it as a coordinator
+    announces: bool,  // it chose this end as one
     introductions: [INTRODUCTIONS]Introduction, // that it asked for last
 }
 
@@ -672,6 +673,7 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
             if !x.read(x.data, peer_handle(p), counter, bytes) { return false }
         case .Addresses:
             take_addresses(&r, &p.announced) or_return
+            p.announces = true
         case .Introduce:
             key: Key
             copy(key[:], take_bytes(&r, KEY_BYTES))
