@@ -39,14 +39,8 @@ ranges_find :: proc(ranges: ^Ranges, from: u64) -> int {
     return low
 }
 
-// ranges_add and ranges_remove leave one more range at most. False: there is no memory for one.
 @(private)
-ranges_reserve :: proc(ranges: ^Ranges) -> bool {
-    return len(ranges) < cap(ranges) || reserve(ranges, max(8, 2*cap(ranges))) == nil
-}
-
-@(private)
-ranges_add :: proc(ranges: ^Ranges, from, to: u64) -> bool {
+ranges_add :: proc(ranges: ^Ranges, from, to: u64) {
     at := ranges_find(ranges, from)
     added := Range{from, to}
     end := at
@@ -54,25 +48,17 @@ ranges_add :: proc(ranges: ^Ranges, from, to: u64) -> bool {
         added = {min(added.from, ranges[end].from), max(added.to, ranges[end].to)}
         end += 1
     }
-    if end == at {
-        if !ranges_reserve(ranges) { return false }
-        inject_at(ranges, at, added)
-        return true
-    }
+    if end == at { inject_at(ranges, at, added); return }
     ranges[at] = added
     remove_range(ranges, at+1, end)
-    return true
 }
 
 @(private)
-ranges_remove :: proc(ranges: ^Ranges, from, to: u64) -> bool {
+ranges_remove :: proc(ranges: ^Ranges, from, to: u64) {
     at := ranges_find(ranges, from+1)
     if at < len(ranges) && ranges[at].from < from {
         old := ranges[at]
-        if old.to > to {
-            if !ranges_reserve(ranges) { return false }
-            inject_at(ranges, at+1, Range{to, old.to})
-        }
+        if old.to > to { inject_at(ranges, at+1, Range{to, old.to}) }
         ranges[at].to = from
         at += 1
     }
@@ -80,7 +66,6 @@ ranges_remove :: proc(ranges: ^Ranges, from, to: u64) -> bool {
     for end < len(ranges) && ranges[end].to <= to { end += 1 }
     if end < len(ranges) && ranges[end].from < to { ranges[end].from = to }
     remove_range(ranges, at, end)
-    return true
 }
 
 // The bytes from offset `from` to `to` of a stream, at their offset modulo the size, which grows to
@@ -92,23 +77,20 @@ Ring :: struct {
 }
 
 @(private)
-ring_write :: proc(r: ^Ring, offset: u64, bytes: []u8, allocator: runtime.Allocator) -> bool {
+ring_write :: proc(r: ^Ring, offset: u64, bytes: []u8, allocator: runtime.Allocator) {
     to := max(r.to, offset+u64(len(bytes)))
-    if !ring_reserve(r, to, allocator) { return false }
+    ring_reserve(r, to, allocator)
     ring_put(r, offset, bytes)
     r.to = to
-    return true
 }
 
-// Makes room for the bytes up to `to`. Without memory nothing changes.
+// Makes room for the bytes up to `to`.
 @(private)
-ring_reserve :: proc(r: ^Ring, to: u64, allocator: runtime.Allocator) -> bool {
+ring_reserve :: proc(r: ^Ring, to: u64, allocator: runtime.Allocator) {
     if int(to-r.from) > len(r.data) {
         size := max(len(r.data), RING_LEAST)
         for size < int(to-r.from) { size *= 2 }
-        grown := Ring{from = r.from, to = r.to}
-        err: runtime.Allocator_Error
-        if grown.data, err = make([]u8, size, allocator); err != nil { return false }
+        grown := Ring{data = make([]u8, size, allocator), from = r.from, to = r.to}
         at := r.from
         for part in ring_parts(r, r.from, int(r.to-r.from)) {
             ring_put(&grown, at, part)
@@ -117,7 +99,6 @@ ring_reserve :: proc(r: ^Ring, to: u64, allocator: runtime.Allocator) -> bool {
         wipe(r.data, allocator)
         r^ = grown
     }
-    return true
 }
 
 @(private)
@@ -176,15 +157,11 @@ stream_drop_data :: proc(e: ^Endpoint, s: ^Stream_State) {
 
 @(private)
 stream_make :: proc(e: ^Endpoint, p: ^Peer, id: u32) -> ^Stream_State {
-    // Its place in the ready list, where each stream is once.
-    if need := len(p.streams)+1; need > cap(p.ready) && reserve(&p.ready, max(need, 2*cap(p.ready), 4)) != nil { return nil }
     s := new(Stream_State, e.allocator)
-    if s == nil { return nil }
     s.id, s.limit, s.window, s.out_size = id, p.limits.window, e.desc.stream_bytes, e.desc.stream_bytes
     s.into_limit, s.into_end, s.window_time = u64(s.window), max(u64), e.now
     s.resend.allocator, s.acked.allocator, s.received.allocator = e.allocator, e.allocator, e.allocator
     p.streams[id] = s
-    if id not_in p.streams { free(s, e.allocator); return nil }
     return s
 }
 
@@ -196,7 +173,7 @@ stream_open :: proc(e: ^Endpoint, c: Connection) -> (Stream, Error) {
     if p == nil || p.state != .Connected { return {}, .Gone }
     if p.streams_opened >= p.limits.streams || p.ours >= e.desc.max_streams { return {}, .Full }
     id := p.streams_opened << 1 | stream_side(p, true)
-    if stream_make(e, p, id) == nil { return {}, .Out_Of_Memory }
+    stream_make(e, p, id)
     p.streams_opened += 1
     p.ours += 1
     return {c, id}, nil
@@ -246,7 +223,7 @@ stream_write :: proc(e: ^Endpoint, stream: Stream, bytes: []u8) -> (count: int, 
     count = min(len(bytes), stream_room(p, s, len(bytes)))
     s.wants_room ||= count < len(bytes)
     if count == 0 { return }
-    if !ring_write(&s.out, s.out.to, bytes[:count], e.allocator) { return 0, .Out_Of_Memory }
+    ring_write(&s.out, s.out.to, bytes[:count], e.allocator)
     stream_ready(p, s)
     return
 }
@@ -297,14 +274,10 @@ stream_send_message :: proc(e: ^Endpoint, stream: Stream, bytes: []u8) -> Error 
     // The other end reads it once it holds it whole.
     if len(bytes)+4 > min(e.desc.stream_bytes, int(p.limits.window)) { return .Too_Large }
     if len(bytes)+4 > stream_room(p, s, len(bytes)+4) { s.wants_room = true; return .Full }
-    // The size and the bytes go in one step or not at all.
-    end := s.out.to+4+u64(len(bytes))
-    if !ring_reserve(&s.out, end, e.allocator) { return .Out_Of_Memory }
     size: [4]u8
     endian.unchecked_put_u32le(size[:], u32(len(bytes)))
-    ring_put(&s.out, s.out.to, size[:])
-    ring_put(&s.out, s.out.to+4, bytes)
-    s.out.to = end
+    ring_write(&s.out, s.out.to, size[:], e.allocator)
+    ring_write(&s.out, s.out.to, bytes, e.allocator)
     stream_ready(p, s)
     return nil
 }
@@ -486,10 +459,10 @@ stream_resolve :: proc(e: ^Endpoint, p: ^Peer, r: Record, received: bool) {
             // Another datagram may have brought some of them.
             from := max(r.offset, s.out.from)
             for i := ranges_find(&s.acked, from); i < len(s.acked) && s.acked[i].from < to; i += 1 {
-                if s.acked[i].from > from && !ranges_add(&s.resend, from, s.acked[i].from) { p.starved = true }
+                if s.acked[i].from > from { ranges_add(&s.resend, from, s.acked[i].from) }
                 from = max(from, s.acked[i].to)
             }
-            if from < to && !ranges_add(&s.resend, from, to) { p.starved = true }
+            if from < to { ranges_add(&s.resend, from, to) }
             if r.end { s.end_sent = s.end_acked }
             // The end goes again with the bytes before it, or alone.
             break
@@ -497,7 +470,8 @@ stream_resolve :: proc(e: ^Endpoint, p: ^Peer, r: Record, received: bool) {
         s.end_acked ||= r.end
         if !p.closed { p.progress = e.now }
         if to > s.out.from {
-            if !ranges_add(&s.acked, max(r.offset, s.out.from), to) || !ranges_remove(&s.resend, r.offset, to) { p.starved = true }
+            ranges_add(&s.acked, max(r.offset, s.out.from), to)
+            ranges_remove(&s.resend, r.offset, to)
         }
         if len(s.acked) > 0 && s.acked[0].from == s.out.from {
             s.out.from = s.acked[0].to
@@ -541,7 +515,6 @@ stream_named :: proc(e: ^Endpoint, p: ^Peer, number: u64) -> (s: ^Stream_State, 
     if id >> 1 >= p.streams_allowed { return }
     for p.streams_heard <= id >> 1 {
         s = stream_make(e, p, p.streams_heard << 1 | id & 1)
-        if s == nil { p.starved = true; return }
         p.streams_heard += 1
         event_push(p, {kind = .Opened, stream = {peer_handle(p), s.id}})
     }
@@ -565,10 +538,9 @@ stream_chunk_read :: proc(e: ^Endpoint, p: ^Peer, r: ^Reader, end: bool) -> bool
     // What was read already is not taken again.
     if to > s.into.from && len(bytes) > 0 {
         from := max(offset, s.into.from)
+        ring_write(&s.into, from, bytes[from-offset:], e.allocator)
         gaps := len(s.received)
-        if !ring_reserve(&s.into, max(to, s.into.to), e.allocator) || !ranges_add(&s.received, from, to) { p.starved = true; return false }
-        ring_put(&s.into, from, bytes[from-offset:])
-        s.into.to = max(to, s.into.to)
+        ranges_add(&s.received, from, to)
         p.gaps += len(s.received)-gaps
         if cap(s.received) > 64 && len(s.received) < cap(s.received)/4 { shrink(&s.received) }
         if p.closed { p.progress = e.now }

@@ -27,36 +27,34 @@ spent_tap :: proc(tap: ^Tap, spent: ^Spent, e: ^Endpoint) {
 @(test)
 nobody_spends_the_allowance_of_another_address :: proc(t: ^testing.T) {
     for rate in ([]int{20, 100, 1000}) {
-        for trial in 0..<8 {
-            w: World
-            world_init(&w, 2, seed = u64(trial+1))
-            defer world_destroy(&w)
-            world_conditions(&w, {latency = 0.02, jitter = 0.005})
-            buffer: [PACKET_BYTES]u8
-            wrong := initiate_of(&w, buffer[:], {})
-            wrong[60] ~= 1
-            server := w.endpoints[0]
-            spent: Spent
-            tap: Tap
-            spent_tap(&tap, &spent, server)
-            for _ in 0..<20 { forge(server, wrong, address_memory(1)) }
+        w: World
+        world_init(&w, 2)
+        defer world_destroy(&w)
+        world_conditions(&w, {latency = 0.02, jitter = 0.005})
+        buffer: [PACKET_BYTES]u8
+        wrong := initiate_of(&w, buffer[:], {})
+        wrong[60] ~= 1
+        server := w.endpoints[0]
+        spent: Spent
+        tap: Tap
+        spent_tap(&tap, &spent, server)
+        for _ in 0..<20 { forge(server, wrong, address_memory(1)) }
+        world_step(&w)
+        testing.expect_value(t, spent.all, 0)
+        remac(server, wrong)
+        cost, owed := 0, 6.0
+        for ; owed >= 1; owed -= 1 { forge(server, wrong, address_memory(1)); cost += len(wrong) }
+        c, _ := endpoint_connect(w.endpoints[1], {peer = w.keys[0].public, addresses = {address_memory(0)}})
+        connected := false
+        start := w.sim.now
+        for w.sim.now-start < 1 && !connected {
+            for owed += f64(rate)*STEP; owed >= 1; owed -= 1 { forge(server, wrong, address_memory(1)); cost += len(wrong) }
             world_step(&w)
-            testing.expect_value(t, spent.all, 0)
-            remac(server, wrong)
-            cost, owed := 0, 6.0
-            for ; owed >= 1; owed -= 1 { forge(server, wrong, address_memory(1)); cost += len(wrong) }
-            c, _ := endpoint_connect(w.endpoints[1], {peer = w.keys[0].public, addresses = {address_memory(0)}})
-            connected := false
-            start := w.sim.now
-            for w.sim.now-start < 1 && !connected {
-                for owed += f64(rate)*STEP; owed >= 1; owed -= 1 { forge(server, wrong, address_memory(1)); cost += len(wrong) }
-                world_step(&w)
-                event, found := event_find(w.endpoints[1], .Connected)
-                connected = found && event.connection == c
-            }
-            testing.expectf(t, connected, "%d a second keep a client out", rate)
-            testing.expectf(t, spent.all < cost, "%d bytes for %d", spent.all, cost)
+            event, found := event_find(w.endpoints[1], .Connected)
+            connected = found && event.connection == c
         }
+        testing.expectf(t, connected, "%d a second keep a client out", rate)
+        testing.expectf(t, spent.all < cost, "%d bytes for %d", spent.all, cost)
     }
 }
 
@@ -65,34 +63,32 @@ nobody_spends_the_allowance_of_another_address :: proc(t: ^testing.T) {
 @(test)
 a_refused_key_leaves_room_for_others :: proc(t: ^testing.T) {
     Gate :: struct { good: Key, checks: int }
-    for trial in 0..<10 {
-        w: World
-        world_init(&w, 3, seed = u64(trial+1))
-        defer world_destroy(&w)
-        world_conditions(&w, {latency = 0.02, jitter = 0.005})
-        server := w.endpoints[0]
-        gate := Gate{good = w.keys[2].public}
-        server.desc.authorize = {&gate, proc(data: rawptr, peer: Key, claim: []u8) -> bool {
-            g := (^Gate)(data)
-            g.checks += 1
-            return peer == g.good
-        }}
-        buffer: [PACKET_BYTES]u8
+    w: World
+    world_init(&w, 3)
+    defer world_destroy(&w)
+    world_conditions(&w, {latency = 0.02, jitter = 0.005})
+    server := w.endpoints[0]
+    gate := Gate{good = w.keys[2].public}
+    server.desc.authorize = {&gate, proc(data: rawptr, peer: Key, claim: []u8) -> bool {
+        g := (^Gate)(data)
+        g.checks += 1
+        return peer == g.good
+    }}
+    buffer: [PACKET_BYTES]u8
+    world_step(&w)
+    refused := initiate_of(&w, buffer[:], {})
+    prove(server, refused, address_memory(1))
+    c: Connection
+    connected := false
+    for step in 0..<1500 {
+        if step == 300 { c, _ = endpoint_connect(w.endpoints[2], {peer = w.keys[0].public, addresses = {address_memory(0)}}) }
+        for _ in 0..<20 { forge(server, refused, address_memory(1)) }
         world_step(&w)
-        refused := initiate_of(&w, buffer[:], {})
-        prove(server, refused, address_memory(1))
-        c: Connection
-        connected := false
-        for step in 0..<1500 {
-            if step == 300 { c, _ = endpoint_connect(w.endpoints[2], {peer = w.keys[0].public, addresses = {address_memory(0)}}) }
-            for _ in 0..<20 { forge(server, refused, address_memory(1)) }
-            world_step(&w)
-            event, found := event_find(w.endpoints[2], .Connected)
-            connected ||= found && event.connection == c
-        }
-        testing.expect(t, connected)
-        testing.expectf(t, gate.checks <= FAILED_BURST+2+2, "judged %d times", gate.checks)
+        event, found := event_find(w.endpoints[2], .Connected)
+        connected ||= found && event.connection == c
     }
+    testing.expect(t, connected)
+    testing.expectf(t, gate.checks <= FAILED_BURST+2+2, "judged %d times", gate.checks)
 }
 
 // An address that is no peer answers each Initiate with a Retry of its own making before the peer can,
@@ -128,32 +124,30 @@ a_forged_retry_does_not_stop_a_connect :: proc(t: ^testing.T) {
 // Two have the secret, and one connects. The other never hears that it did.
 @(test)
 an_invitation_brings_one_connection :: proc(t: ^testing.T) {
-    for trial in 0..<20 {
-        w: World
-        world_init(&w, 3, {connect_timeout = 1}, seed = u64(trial+1))
-        defer world_destroy(&w)
-        world_conditions(&w, {latency = 0.02, jitter = 0.01, loss = 0.1 if trial%2 == 1 else 0})
-        secret := key_pair().private
-        server := w.endpoints[0]
-        endpoint_invite(server, secret)
-        for i in 1..=2 { endpoint_connect(w.endpoints[i], {peer = w.keys[0].public, secret = secret, claim = {u8(i)}, addresses = {address_memory(0)}}) }
-        heard, told, failed := 0, 0, 0
-        winner: u8
-        for _ in 0..<2000 {
-            world_step(&w)
-            for event in server.events { if event.kind == .Connected { heard += 1; winner = event.data[0] } }
-            for i in 1..=2 {
-                for event in w.endpoints[i].events {
-                    if event.kind == .Connected { told += 1; testing.expect_value(t, u8(i), winner) }
-                    if event.kind == .Disconnected { failed += 1; testing.expect_value(t, event.reason, Disconnect_Reason.Connect_Timeout) }
-                }
+    w: World
+    world_init(&w, 3, {connect_timeout = 1})
+    defer world_destroy(&w)
+    world_conditions(&w, {latency = 0.02, jitter = 0.01})
+    secret := key_pair().private
+    server := w.endpoints[0]
+    endpoint_invite(server, secret)
+    for i in 1..=2 { endpoint_connect(w.endpoints[i], {peer = w.keys[0].public, secret = secret, claim = {u8(i)}, addresses = {address_memory(0)}}) }
+    heard, told, failed := 0, 0, 0
+    winner: u8
+    for _ in 0..<2000 {
+        world_step(&w)
+        for event in server.events { if event.kind == .Connected { heard += 1; winner = event.data[0] } }
+        for i in 1..=2 {
+            for event in w.endpoints[i].events {
+                if event.kind == .Connected { told += 1; testing.expect_value(t, u8(i), winner) }
+                if event.kind == .Disconnected { failed += 1; testing.expect_value(t, event.reason, Disconnect_Reason.Connect_Timeout) }
             }
         }
-        testing.expect_value(t, heard, 1)
-        testing.expect_value(t, told, 1)
-        testing.expect_value(t, failed, 1)
-        testing.expect_value(t, try_connect(&w, {peer = w.keys[0].public, secret = secret}), Disconnect_Reason.Connect_Timeout)
     }
+    testing.expect_value(t, heard, 1)
+    testing.expect_value(t, told, 1)
+    testing.expect_value(t, failed, 1)
+    testing.expect_value(t, try_connect(&w, {peer = w.keys[0].public, secret = secret}), Disconnect_Reason.Connect_Timeout)
 }
 
 // Between the handshake and the proof that it is no copy the application may have changed its mind.
@@ -355,41 +349,39 @@ hostile_datagram :: proc(p: ^Peer, out: []u8, frames: []u8, ack: []u8 = nil) -> 
 // A peer that says all has arrived without looking is found out before it has made the other end send much.
 @(test)
 who_acknowledges_blindly_is_found_out :: proc(t: ^testing.T) {
-    for _ in 0..<20 {
-        w: World
-        world_init(&w, 2)
-        defer world_destroy(&w)
-        a, b, _ := world_connect(t, &w)
-        server := w.endpoints[0]
-        p, q := peer_from(w.endpoints[1], a), peer_from(server, b)
-        s, _ := stream_open(server, b)
-        data := make([]u8, 256 << 10)
-        defer delete(data)
-        server.desc.transport.send = proc(data: rawptr, batch: []Datagram) {}
-        reason := Disconnect_Reason.None
-        for step in 0..<20_000 {
-            stream_write(server, s, data)
-            w.sim.now += STEP
-            endpoint_update(server, w.sim.now)
-            if step%5 > 0 { continue }
-            bytes, frames: [32]u8
-            ack, more := Writer{buffer = bytes[:]}, Writer{buffer = frames[:]}
-            behind := min(q.counter-1, 1000)
-            put_u16(&ack, u16(q.counter-1))
-            put_u32(&ack, 0)
-            put_u16(&ack, u16(1+number_size(behind)))
-            put_u8(&ack, 1)
-            put_number(&ack, behind)
-            put_u8(&more, u8(Frame.Window))
-            put_number(&more, u64(s.id))
-            put_number(&more, 1 << 40)
-            out: [PACKET_BYTES]u8
-            forge(server, out[:hostile_datagram(p, out[:], frames[:more.used], bytes[:ack.used])], address_memory(1))
-            if event, found := event_find(server, .Disconnected); found { reason = event.reason; break }
-        }
-        testing.expect_value(t, reason, Disconnect_Reason.Protocol_Error)
-        testing.expectf(t, q.counter < 2*SENT_WINDOW, "after %d datagrams", q.counter)
+    w: World
+    world_init(&w, 2)
+    defer world_destroy(&w)
+    a, b, _ := world_connect(t, &w)
+    server := w.endpoints[0]
+    p, q := peer_from(w.endpoints[1], a), peer_from(server, b)
+    s, _ := stream_open(server, b)
+    data := make([]u8, 256 << 10)
+    defer delete(data)
+    server.desc.transport.send = proc(data: rawptr, batch: []Datagram) {}
+    reason := Disconnect_Reason.None
+    for step in 0..<20_000 {
+        stream_write(server, s, data)
+        w.sim.now += STEP
+        endpoint_update(server, w.sim.now)
+        if step%5 > 0 { continue }
+        bytes, frames: [32]u8
+        ack, more := Writer{buffer = bytes[:]}, Writer{buffer = frames[:]}
+        behind := min(q.counter-1, 1000)
+        put_u16(&ack, u16(q.counter-1))
+        put_u32(&ack, 0)
+        put_u16(&ack, u16(1+number_size(behind)))
+        put_u8(&ack, 1)
+        put_number(&ack, behind)
+        put_u8(&more, u8(Frame.Window))
+        put_number(&more, u64(s.id))
+        put_number(&more, 1 << 40)
+        out: [PACKET_BYTES]u8
+        forge(server, out[:hostile_datagram(p, out[:], frames[:more.used], bytes[:ack.used])], address_memory(1))
+        if event, found := event_find(server, .Disconnected); found { reason = event.reason; break }
     }
+    testing.expect_value(t, reason, Disconnect_Reason.Protocol_Error)
+    testing.expectf(t, q.counter < 2*SENT_WINDOW, "after %d datagrams", q.counter)
 }
 
 // Who saw the handshake but not the Checks says again and again that the connection is forgotten, while

@@ -125,8 +125,7 @@ who_has_not_proved_itself_costs_next_to_nothing :: proc(t: ^testing.T) {
     fmt.printfln("a copied handshake holds %d bytes", each)
     testing.expect(t, each < 12 << 10)
     for _ in 0..<600 { world_step(&w, 0.02); testing.expect_value(t, len(w.endpoints[0].events), 0) }
-    // What stays is the room for an event of each, which later ones use.
-    testing.expect_value(t, memory.current_memory_allocated, before+i64(cap(w.endpoints[0].events)*size_of(Event)))
+    testing.expect_value(t, memory.current_memory_allocated, before)
 }
 
 // One stream that grew and is then not read leaves room for another to grow, though it wanted more than

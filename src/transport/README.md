@@ -45,8 +45,10 @@ stream_send_message(&e, s, bytes); stream_read_message(&e, s, buffer)
   hold `stream_bytes` (32 KiB) each way. Those read as fast as the path brings them grow into the rest
   of `peer_bytes` (20 MiB), the most that one connection can make this end hold in all, and one key
   has `max_per_key` (8) of them. A caller that has not proved its key costs nothing, and a copied
-  handshake 7 KiB for 5 s. Without memory a connection ends with `Out_Of_Memory`, and what was
-  acknowledged before can still be read.
+  handshake 7 KiB for 5 s.
+- **Out of memory:** an allocation that fails ends the process, in the whole package. Only the thread of
+  `mapping_start` cannot promise it: it uses the allocator of the context, and says `false` or
+  `Unavailable`.
 - **Moving:** a connection follows its other end to a new address once that end answered there.
 - **Introduction:** a coordinator is an endpoint with `coordinator = true` that both peers connect to.
   `connection_advertise` gives it the LAN, mapped (`mapping_start`) and IPv6 addresses, or none, and

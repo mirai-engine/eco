@@ -30,7 +30,6 @@ import "core:encoding/endian"
 @(private) NOTHING :: max(u64)
 @(private) SKIP_FIRST :: 64 // datagrams within which the first counter is skipped, and then twice as many
 @(private) SKIP_MOST :: SENT_WINDOW // each time, up to these
-@(private) RECORDS_MOST :: 2*CHUNKS_MOST+8 // of a datagram
 @(private) MESSAGE_QUEUE :: 64 << 10
 
 MESSAGE_BYTES :: 1024 // the largest message outside a stream
@@ -95,7 +94,6 @@ Peer :: struct {
     bits: Arrivals,
     late: u32, // taken late without being acknowledged: the first of bits
     newest_time, last_receive: f64,
-    starved: bool, // there was no memory for what has to be kept, and the connection fails
     last_arrival: u64, // the datagram that arrived last, which the other end measures by
     last_arrival_time: f64,
     // Of what came late, the oldest that the datagrams from late_from on cover, and the same for
@@ -163,7 +161,6 @@ Peer :: struct {
 peer_free :: proc(p: ^Peer) {
     e := p.endpoint
     e.slots[p.index].peer = nil
-    e.peers -= 1
     for _, s in p.streams { stream_free(e, s) }
     delete(p.streams)
     delete(p.ready)
@@ -175,23 +172,13 @@ peer_free :: proc(p: ^Peer) {
     free(p, e.allocator)
 }
 
-// Every peer has room for its last event, so without memory it is still told how a connection ended.
 @(private)
-events_reserve :: proc(e: ^Endpoint, count: int) -> bool {
-    need := len(e.events)+e.peers+count
-    return need <= cap(e.events) || reserve(&e.events, max(need, 2*cap(e.events))) == nil
-}
-
-@(private)
-event_push :: proc(p: ^Peer, event: Event) -> bool {
+event_push :: proc(p: ^Peer, event: Event) {
     event := event
     event.connection = peer_handle(p)
-    if event.kind != .Disconnected && !events_reserve(p.endpoint, 1) { p.starved = true; return false }
     append(&p.endpoint.events, event)
-    return true
 }
 
-// frames_write has made room for it.
 @(private)
 record_push :: proc(p: ^Peer, record: Record) { queue.append(&p.records, record) }
 
@@ -250,8 +237,7 @@ peer_give_up :: proc(p: ^Peer) {
 abort_send :: proc(p: ^Peer, reason: Disconnect_Reason, code: u32) {
     for _ in 0..<2 {
         if p.counter-p.tail >= SENT_WINDOW-1 { break }
-        // One that was not taken whole does not count as arrived.
-        w := datagram_begin(p, reason != .Protocol_Error && reason != .Out_Of_Memory)
+        w := datagram_begin(p)
         abort_write(&w, reason, code)
         datagram_send(p, &w, true)
     }
@@ -328,7 +314,6 @@ quiet_due :: proc(p: ^Peer) -> f64 {
 @(private)
 peer_due :: proc(p: ^Peer) -> f64 {
     e := p.endpoint
-    if p.starved && p.state != .Ended { return 0 }
     due: f64
     switch p.state {
     case .Connecting, .Confirming: return handshake_due(p)
@@ -411,7 +396,7 @@ peer_send :: proc(p: ^Peer) {
             extension = frames_write(p, &w, full)
             if w.used > header { asks, p.quiet = true, QUIET }
         }
-        if p.starved || !asks && !ack { break } // the datagram had no room or nothing to say after all
+        if !asks && !ack { break } // the datagram had no room or nothing to say after all
         p.sent[p.counter%SENT_WINDOW].extension = extension
         p.ping = false
         datagram_send(p, &w, !asks)
@@ -530,7 +515,6 @@ echo_receive :: proc(p: ^Peer, proof: []u8) {
 @(private)
 frames_write :: proc(p: ^Peer, w: ^Writer, small: bool) -> (extension: bool) {
     e := p.endpoint
-    if queue.reserve(&p.records, RECORDS_MOST) != nil { p.starved = true; return }
     if p.deaf {
         if p.abort_due {
             p.abort_due = false
@@ -600,7 +584,7 @@ data_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     if from == p.address { p.here = max(p.here, counter) }
     newest := !p.heard || counter > p.newest
     if !body_receive(p, body, counter) {
-        if p.state != .Ended { peer_fail(p, .Out_Of_Memory if p.starved else .Protocol_Error) }
+        if p.state != .Ended { peer_fail(p, .Protocol_Error) }
         return
     }
     if newest && from != p.address { challenge_send(p, from, counter) }
@@ -676,7 +660,7 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
                 if counter+1 < p.sequenced[channel] { continue }
                 p.sequenced[channel] = counter+1
             }
-            if !event_push(p, {kind = .Message, channel = channel, data = bytes}) { return false }
+            event_push(p, {kind = .Message, channel = channel, data = bytes})
         case .Extension:
             bytes := take_bytes(&r, int(take_u16(&r)))
             x := e.desc.extension
@@ -704,7 +688,7 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
             peer_leave(p)
         case .Abort:
             reason, code = take_u8(&r), take_number(&r)
-            if r.failed || reason <= u8(Disconnect_Reason.Closed) || reason > u8(Disconnect_Reason.Out_Of_Memory) || code > u64(max(u32)) { return false }
+            if r.failed || reason <= u8(Disconnect_Reason.Closed) || reason > u8(Disconnect_Reason.Protocol_Error) || code > u64(max(u32)) { return false }
             aborted = true
         case: return false
         }
@@ -868,8 +852,8 @@ message_send :: proc(e: ^Endpoint, c: Connection, channel: int, bytes: []u8, kin
     need := len(p.messages)+4+len(bytes)
     if need > MESSAGE_QUEUE { return .Full }
     if need > cap(p.messages) {
-        grown, err := make([dynamic]u8, len(p.messages), max(need, 2*cap(p.messages), 256), e.allocator)
-        if err != nil { return .Out_Of_Memory }
+        // By hand, as what it leaves is wiped.
+        grown := make([dynamic]u8, len(p.messages), max(need, 2*cap(p.messages), 256), e.allocator)
         copy(grown[:], p.messages[:])
         messages_free(p)
         p.messages = grown

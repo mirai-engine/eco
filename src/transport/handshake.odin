@@ -233,12 +233,12 @@ response_receive :: proc(p: ^Peer, bytes: []u8, from: Address) {
     take_setup(&r, p)
     p.observed = take_address(&r)
     p.address = from
-    if !peer_begin(p) { peer_drop(p, .Out_Of_Memory); return }
+    peer_begin(p)
     if h.invited || !slice.contains(h.candidates[:h.candidate_count], from) {
         p.state, h.next = .Confirming, e.now
         return
     }
-    if !peer_connected(p, nil) { peer_drop(p, .Out_Of_Memory); return }
+    peer_connected(p, nil)
     p.ping = true // the other end waits for a datagram under the keys
 }
 
@@ -252,7 +252,7 @@ echo_confirms :: proc(p: ^Peer, body: []u8) -> bool {
         take_bytes(&r, int(take_u16(&r)))
     }
     if Frame(take_u8(&r)) != .Echo || !echo_proves(p, take_bytes(&r, PROOF_BYTES), p.address) { return false }
-    if !peer_connected(p, nil) { peer_drop(p, .Out_Of_Memory); return false }
+    peer_connected(p, nil)
     p.elsewhere = {}
     return true
 }
@@ -373,14 +373,15 @@ handshake_confirm :: proc(p: ^Peer) -> bool {
     e, h := p.endpoint, p.handshake
     claim := h.claim[:h.claim_size]
     a := e.desc.authorize
-    if h.invitation != 0 && h.invitation != e.invitation.id || !a.check(a.data, p.key, claim) || !key_has_room(e, p.key) ||
-       reserve(&e.claims, len(e.claims)+1) != nil { peer_free(p); return false }
-    kept, err := slice.clone(claim, e.allocator)
-    if err != nil { peer_free(p); return false }
+    if h.invitation != 0 && h.invitation != e.invitation.id || !a.check(a.data, p.key, claim) || !key_has_room(e, p.key) {
+        peer_free(p)
+        return false
+    }
+    if h.invitation != 0 { endpoint_invite(e, {}) }
+    kept := slice.clone(claim, e.allocator)
     append(&e.claims, kept)
-    invited := h.invitation != 0
-    if !peer_begin(p) || !peer_connected(p, kept) { peer_free(p); return false }
-    if invited { endpoint_invite(e, {}) }
+    peer_begin(p)
+    peer_connected(p, kept)
     return true
 }
 
@@ -400,23 +401,20 @@ key_has_room :: proc(e: ^Endpoint, key: Key) -> bool {
 
 // From here on it can send and receive.
 @(private)
-peer_begin :: proc(p: ^Peer) -> bool {
+peer_begin :: proc(p: ^Peer) {
     e := p.endpoint
     p.sent = new([SENT_WINDOW]Sent, e.allocator)
-    if p.sent == nil { return false }
     p.last_receive, p.last_send, p.last_asked, p.token_time = e.now, e.now, e.now, e.now
     p.streams_allowed = u32(e.desc.max_streams)
     p.skip = skip_next(0)
     congestion_init(p)
-    return true
 }
 
 @(private)
-peer_connected :: proc(p: ^Peer, claim: []u8) -> bool {
-    if !event_push(p, {kind = .Connected, peer = p.key, data = claim}) { return false }
+peer_connected :: proc(p: ^Peer, claim: []u8) {
+    event_push(p, {kind = .Connected, peer = p.key, data = claim})
     p.state, p.quiet = .Connected, QUIET
     handshake_free(p)
-    return true
 }
 
 // An end that restarted has forgotten its connections, and it says nothing about a datagram it cannot

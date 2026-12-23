@@ -3,7 +3,6 @@ package transport
 import "base:runtime"
 import "core:crypto"
 import "core:math"
-import "core:mem"
 import "core:slice"
 
 // Slot in the low half, generation in the high one. Zero is none.
@@ -16,7 +15,6 @@ Error :: enum u8 {
     Expired,   // the connection ended and nobody read what it had brought for Endpoint_Desc.timeout
     Full,      // no room now
     Too_Large,
-    Out_Of_Memory,
 }
 
 Disconnect_Reason :: enum u8 {
@@ -28,7 +26,6 @@ Disconnect_Reason :: enum u8 {
     Incomplete,      // while closing, what one end had accepted found no reader for too long
     Aborted,         // the other end gave up the connection with endpoint_abort or endpoint_destroy
     Protocol_Error,  // the other end sent what cannot be parsed
-    Out_Of_Memory,   // of one end: what came or went had no place
     // Of an attempt to connect:
     Connect_Timeout, // nobody answered, which is all that a wrong key or secret gets
     Unauthorized,    // the other end refused the key or claim of this one
@@ -90,7 +87,7 @@ Endpoint_Desc :: struct {
     timeout: f64,         // seconds without an answer, or closing without progress, that end a connection; 12
     connect_timeout: f64, // 5
     keepalive: f64,       // seconds of silence after which a connection without streams asks for an answer; 20
-    allocator: runtime.Allocator,
+    allocator: runtime.Allocator, // that of the context; when it has no memory the process ends
 }
 
 Endpoint_Stats :: struct {
@@ -127,14 +124,13 @@ Invitation :: struct {
 
 Endpoint :: struct {
     desc: Endpoint_Desc,
-    allocator: runtime.Allocator,
+    memory, allocator: runtime.Allocator, // that of desc, and the one that ends the process without it
     now: f64,
     updates: u64,
     protocol: u64,
     invitation: Invitation,
     guard: Guard,
     slots: []Slot,
-    peers: int,
     events: [dynamic]Event,
     claims: [dynamic][]u8, // of the events
     stats: Endpoint_Stats,
@@ -145,7 +141,7 @@ Endpoint :: struct {
     batch_count: int,
 }
 
-// False: a field of desc is out of range, or there is no memory. The endpoint must stay where it is.
+// False: a field of desc is out of range. The endpoint must stay where it is.
 endpoint_init :: proc(e: ^Endpoint, desc: Endpoint_Desc) -> bool {
     e^ = {desc = desc}
     d := &e.desc
@@ -162,18 +158,27 @@ endpoint_init :: proc(e: ^Endpoint, desc: Endpoint_Desc) -> bool {
        !math.is_power_of_two(d.stream_bytes) || peer_pool(d) < 0 ||
        !(d.timeout > 0) || !(d.connect_timeout > 0) || !(d.keepalive > 0) ||
        d.authorize.check != nil && d.identity == {} { return false }
-    e.allocator = d.allocator if d.allocator.procedure != nil else context.allocator
+    e.memory = d.allocator if d.allocator.procedure != nil else context.allocator
+    e.allocator = {ending_allocator, &e.memory}
     e.protocol = protocol_hash(d.protocol)
     crypto.rand_bytes(e.guard.secret[:])
     e.guard.mac = mac_key(d.identity.public)
     e.guard.tokens = HANDSHAKE_BURST
-    err: [3]mem.Allocator_Error
-    e.slots, err[0] = make([]Slot, d.max_connections, e.allocator)
-    e.incoming, err[1] = make([][PACKET_BYTES]u8, RECEIVE_LIMIT, e.allocator)
-    e.outgoing, err[2] = make([][PACKET_BYTES]u8, BATCH, e.allocator)
+    e.slots = make([]Slot, d.max_connections, e.allocator)
+    e.incoming = make([][PACKET_BYTES]u8, RECEIVE_LIMIT, e.allocator)
+    e.outgoing = make([][PACKET_BYTES]u8, BATCH, e.allocator)
     e.events.allocator, e.claims.allocator = e.allocator, e.allocator
-    if err != {} { endpoint_destroy(e); return false }
     return true
+}
+
+// The one rule for memory: an allocation that fails ends the process. What a peer can make this end hold
+// has limits, so it is the program or the machine that ran out, and nothing here goes on half done.
+@(private)
+ending_allocator :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+    memory := (^runtime.Allocator)(data)
+    bytes, err := memory.procedure(memory.data, mode, size, alignment, old, old_size, loc)
+    if err == .Out_Of_Memory { panic("transport: out of memory", loc) }
+    return bytes, err
 }
 
 // Gives up every connection at once: the other ends hear Aborted. To end in order, disconnect them and
@@ -247,7 +252,6 @@ endpoint_update :: proc(e: ^Endpoint, now: f64) -> []Event {
     e.stats.connections = 0
     for slot in e.slots {
         if slot.peer == nil || !peer_service(slot.peer) { continue }
-        if slot.peer.starved && (slot.peer.state == .Connected || slot.peer.state == .Closing) { peer_fail(slot.peer, .Out_Of_Memory) }
         if slot.peer.state == .Connected || slot.peer.state == .Closing { e.stats.connections += 1 }
         peer_send(slot.peer)
     }
@@ -328,18 +332,14 @@ peer_make :: proc(e: ^Endpoint) -> ^Peer {
         if !free { return nil }
         peer_free(e.slots[index].peer)
     }
-    if !events_reserve(e, 1) { return nil }
     slot := &e.slots[index]
     p := new(Peer, e.allocator)
-    if p == nil { return nil }
-    e.peers += 1
     slot.generation += 1
     slot.peer = p
     p.endpoint, p.index, p.generation = e, u32(index), slot.generation
     p.late_oldest, p.late_next = NOTHING, NOTHING
     p.records.data.allocator, p.messages.allocator, p.ready.allocator, p.streams.allocator = e.allocator, e.allocator, e.allocator, e.allocator
     p.handshake = new(Handshake, e.allocator)
-    if p.handshake == nil { peer_free(p); return nil }
     p.handshake.started = -1
     p.pool = peer_pool(&e.desc)
     return p

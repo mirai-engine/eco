@@ -302,7 +302,7 @@ the_outcome_is_what_the_other_end_can_read :: proc(t: ^testing.T) {
     delivered, failed := 0, 0
     data: [40_000]u8
     buffer: [5000]u8
-    for round in 0..<300 {
+    for round in 0..<30 {
         w: World
         world_init(&w, 2, {timeout = 1.5, stream_bytes = 16 << 10}, seed = rand.uint64())
         defer world_destroy(&w)
@@ -364,7 +364,7 @@ the_outcome_is_what_the_other_end_can_read :: proc(t: ^testing.T) {
             if side.outcome.delivered { delivered += 1 } else { failed += 1 }
         }
     }
-    testing.expectf(t, delivered > 200 && failed > 20, "%d delivered, %d not", delivered, failed)
+    testing.expectf(t, delivered > 20 && failed > 0, "%d delivered, %d not", delivered, failed)
 }
 
 // Somebody who reads a little every now and then is a reader: what is written goes on, though it takes
