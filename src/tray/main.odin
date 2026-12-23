@@ -340,7 +340,7 @@ init_config :: proc(a: ^App) -> bool {
 }
 
 main :: proc() {
-    a := App{home = eco.eco_home(), dirty = true, rights = 1}
+    a := App{home = eco.eco_home(), dirty = true, rights = 1, page = .Devices}
     if !os.is_absolute_path(a.home) { os.exit(eco.error_exit("Expected an absolute ECO_HOME")) }
     when ODIN_OS != .Windows {
         if eco.eco_check_private_dir(z(a.home)) != 1 {

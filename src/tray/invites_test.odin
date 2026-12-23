@@ -328,21 +328,24 @@ ui_cleanup_and_folder_assignment :: proc(t_: ^testing.T) {
     testing.expect(t_, eco.policy_cli({"access", "set", k_guest, "guest"}) == 0)
     testing.expect(t_, eco.policy_cli({"access", "grant", k_guest, "docs", "r"}) == 0)
 
-    // 1 & 2 & 3: This PC has no Allow connections toggle, no duplicate device list, and Advanced starts collapsed.
+    // Default landing view is Devices.
+    testing.expect(t_, b.app.page == .Devices, "Devices is default landing tab")
+
+    // Settings view (gear icon): no Allow connections toggle, no duplicate device list, Advanced starts collapsed.
     press(&b, .Page, int(Page.Server))
     step(&b)
     testing.expect(t_, !b.app.settings, "Advanced starts collapsed")
-    testing.expect(t_, !shown(b.app, .Select), "This PC must not duplicate device list")
+    testing.expect(t_, !shown(b.app, .Select), "Settings must not duplicate device list")
     testing.expect(t_, shown(b.app, .Settings), "Advanced header is shown")
     testing.expect(t_, !shown(b.app, .Mode) && !shown(b.app, .SaveRelay), "Advanced body hidden when collapsed")
-    shoot(&b, "this-pc-collapsed")
+    shoot(&b, "settings-collapsed")
 
     // Expand Advanced cleanly inline.
     press(&b, .Settings)
     step(&b)
     testing.expect(t_, b.app.settings, "Advanced expands")
     testing.expect(t_, shown(b.app, .Save) && shown(b.app, .Mode) && shown(b.app, .SaveRelay), "Advanced controls visible")
-    shoot(&b, "this-pc-expanded")
+    shoot(&b, "settings-expanded")
 
     // Collapse Advanced cleanly again.
     press(&b, .Settings)

@@ -16,6 +16,7 @@ Glyph :: enum {
     Devices,
     Spark,
     Sliders,
+    Gear,
     Power,
     Terminal,
     Plus,
@@ -181,6 +182,24 @@ draw_glyph :: proc(a: ^App, kind: Glyph, x, y, size: int, color: u32) {
         stroke_seg(a, ox, oy, sc, 2.0, 10.8, 14.0, 10.8, 1.45, color)
         fill_circle_f(a, ox, oy, sc, 5.5, 5.2, 2.2, color)
         fill_circle_f(a, ox, oy, sc, 10.5, 10.8, 2.2, color)
+    case .Gear:
+        RING :: 16
+        for i in 0..<RING {
+            a0 := f32(i) * (2.0*math.PI / f32(RING))
+            a1 := f32(i+1) * (2.0*math.PI / f32(RING))
+            stroke_seg(a, ox, oy, sc,
+                8.0 + math.cos(a0)*4.2, 8.0 + math.sin(a0)*4.2,
+                8.0 + math.cos(a1)*4.2, 8.0 + math.sin(a1)*4.2,
+                1.75, color)
+        }
+        for i in 0..<8 {
+            ang := f32(i) * (math.PI / 4.0)
+            ca, sa := math.cos(ang), math.sin(ang)
+            stroke_seg(a, ox, oy, sc,
+                8.0 + ca*4.5, 8.0 + sa*4.5,
+                8.0 + ca*6.6, 8.0 + sa*6.6,
+                2.05, color)
+        }
     case .Power:
         stroke_seg(a, ox, oy, sc, 8.0, 1.8, 8.0, 7.6, 1.65, color)
         STEPS :: 12

@@ -163,9 +163,9 @@ invite_page :: proc(a: ^App, y0: int) -> int {
     text(a, {36, y, 132, 42}, "For")
     field(a, {176, y, w-212, 42}, &o.name, "Optional name, to recognize this device")
     y += 60
-    if a.status.mode == "" { y += 8+paragraph(a, 36, y, w-72, "Server is offline. Check This PC > Advanced.", warn) }
+    if a.status.mode == "" { y += 8+paragraph(a, 36, y, w-72, "Server is offline. Check Settings > Advanced.", warn) }
     if a.relay.address == "" {
-        y += 8+paragraph(a, 36, y, w-72, "LAN only without a coordinator (set one in This PC > Advanced).", warn)
+        y += 8+paragraph(a, 36, y, w-72, "LAN only without a coordinator (set one in Settings > Advanced).", warn)
     }
     grant, ready := offer_grant(o)
     if limited_rights(a, offer_mask(grant)) != 0 {

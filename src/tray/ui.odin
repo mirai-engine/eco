@@ -550,7 +550,7 @@ advanced_card :: proc(a: ^App, y0: int) -> int {
 server_page :: proc(a: ^App, y0: int) -> int {
     y, w := y0, a.width
     external := a.status.mode != "" && a.server == nil
-    heading(a, y, "This PC")
+    heading(a, y, "Settings")
     y += 50
     if external {
         fill(a, {36, y, w-72, 46}, panel, true, 12)
@@ -1520,13 +1520,14 @@ draw_frame :: proc(a: ^App) {
     _ = s.RenderTexture(a.renderer, a.icon.logo, nil, &logo)
     fill(a, {0,72,a.width,1}, line)
 
-    nav_labels := [3]string{"This PC", "Folders", "Devices"}
-    nav_glyphs := [3]Glyph{.Monitor, .Folder, .Devices}
-    step := min(124, (a.width - 260) / 3)
-    for i in 0..<3 {
+    nav_labels := [2]string{"Devices", "Folders"}
+    nav_glyphs := [2]Glyph{.Devices, .Folder}
+    nav_pages  := [2]Page{.Devices, .Shares}
+    step := min(124, (a.width - 260) / 2)
+    for i in 0..<2 {
         r := Box{156 + i*step, 8, step, 56}
-        append(&a.hits, Hit{r, {kind=.Page, index=i}})
-        selected := int(a.page) == i
+        append(&a.hits, Hit{r, {kind=.Page, index=int(nav_pages[i])}})
+        selected := a.page == nav_pages[i]
         hover := inside(r, a.mx, a.my)
         fg: u32 = accent if selected else (ink if hover else muted)
         tw := text_width(a, nav_labels[i], 1)
@@ -1537,11 +1538,22 @@ draw_frame :: proc(a: ^App) {
         if selected { fill(a, {r.x+14, 70, r.w-28, 3}, accent) }
     }
 
+    // Settings gear icon button on the far right.
+    gear_r := Box{a.width - 66, 17, 38, 38}
+    append(&a.hits, Hit{gear_r, {kind=.Page, index=int(Page.Server)}})
+    gear_active := a.page == .Server
+    gear_hover := inside(gear_r, a.mx, a.my)
+    if gear_active || gear_hover {
+        fill(a, gear_r, accent_bg if gear_active else hover_bg, true, 10)
+    }
+    draw_glyph(a, .Gear, gear_r.x + 10, gear_r.y + 10, 18, accent if gear_active else (ink if gear_hover else muted))
+    if gear_active { fill(a, {gear_r.x + 5, 70, gear_r.w - 10, 3}, accent) }
+
     // Serving is always on while Eco runs; only surface abnormal state in the header.
     if a.status.mode == "" {
         label := "Starting…" if a.server != nil else "Offline"
         bw := text_width(a, label, 0) + 34
-        x := a.width - 28 - bw
+        x := gear_r.x - 12 - bw
         fill(a, {x, 21, bw, 30}, panel, true, 15)
         draw_dot(a, x+14, 36, 4, warn if a.server != nil else danger)
         text(a, {x+24, 21, bw-32, 30}, label, muted, 0)
