@@ -1,5 +1,6 @@
 package transport
 
+import "base:runtime"
 import "core:math/rand"
 import "core:testing"
 
@@ -221,6 +222,89 @@ messages_on_a_stream_keep_their_bounds_and_its_end :: proc(t: ^testing.T) {
         }
     }
     testing.expect(t, ended && got == len(sizes), "all of them, then the end")
+}
+
+// A message of any size follows one of any other on a stream that has carried nothing else: the reader
+// never waits for bytes that the writer has no credit for.
+@(test)
+a_message_never_waits_for_credit :: proc(t: ^testing.T) {
+    WINDOW :: 4096
+    w: World
+    world_init(&w, 2, {stream_bytes = WINDOW, max_streams = 4})
+    defer world_destroy(&w)
+    a, b, _ := world_connect(t, &w)
+    sizes: [dynamic]int
+    defer delete(sizes)
+    for around in ([]int{0, 96, WINDOW/4-4, WINDOW/2-4, WINDOW*3/4-4, WINDOW-4}) {
+        for size in around-3..=around+3 { if size >= 0 && size <= WINDOW-4 { append(&sizes, size) } }
+    }
+    data, buffer: [WINDOW]u8
+    for first in sizes {
+        for second in sizes {
+            s, err := stream_open(w.endpoints[1], a)
+            testing.expect_value(t, err, Error.None)
+            for size in ([2]int{first, second}) {
+                for &byte, i in data[:size] { byte = pattern(u32(size), i) }
+                testing.expect_value(t, stream_send_message(w.endpoints[1], s, data[:size]), Error.None)
+                read := false
+                for start := w.sim.now; !read && w.sim.now-start < 1; {
+                    world_step(&w)
+                    if len(peer_from(w.endpoints[0], b).streams) == 0 { continue }
+                    message, ok, _, _ := stream_read_message(w.endpoints[0], {b, s.id}, buffer[:])
+                    read = ok
+                    if ok { testing.expect(t, string(message) == string(data[:size])) }
+                }
+                if !read { testing.fail_now(t, "it waits for ever") }
+                for _ in 0..<40 { world_step(&w) } // all is acknowledged, and nothing else is due
+            }
+            stream_finish(w.endpoints[1], s)
+            stream_finish(w.endpoints[0], {b, s.id})
+            for _ in 0..<3 { world_step(&w) }
+            _, _, _, _ = stream_read_message(w.endpoints[0], {b, s.id}, buffer[:])
+            _, _, _, _ = stream_read_message(w.endpoints[1], s, buffer[:])
+            for _ in 0..<40 { world_step(&w) }
+        }
+    }
+}
+
+// Without memory for the whole message nothing of it is written, and the stream goes on as before.
+@(test)
+a_message_without_memory_leaves_the_stream_whole :: proc(t: ^testing.T) {
+    Failing :: struct { inner: runtime.Allocator, fails: bool }
+    failing := Failing{inner = context.allocator}
+    allocator := runtime.Allocator{data = &failing, procedure = proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc: runtime.Source_Code_Location) -> ([]u8, runtime.Allocator_Error) {
+        f := (^Failing)(data)
+        if f.fails && (mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize || mode == .Resize_Non_Zeroed) { return nil, .Out_Of_Memory }
+        return f.inner.procedure(f.inner.data, mode, size, alignment, old, old_size, loc)
+    }}
+    w: World
+    world_init(&w, 2, {allocator = allocator})
+    defer world_destroy(&w)
+    a, _, _ := world_connect(t, &w)
+    s, _ := stream_open(w.endpoints[1], a)
+    data, buffer: [20_000]u8
+    // The ring of the first has room for a header and not for the second message.
+    testing.expect_value(t, stream_send_message(w.endpoints[1], s, data[:4080]), Error.None)
+    failing.fails = true
+    testing.expect_value(t, stream_send_message(w.endpoints[1], s, data[:5000]), Error.Out_Of_Memory)
+    failing.fails = false
+    for &byte, i in data { byte = pattern(3, i) }
+    testing.expect_value(t, stream_send_message(w.endpoints[1], s, data[:6000]), Error.None)
+    sizes: [dynamic]int
+    defer delete(sizes)
+    for _ in 0..<200 {
+        world_step(&w)
+        for event in w.endpoints[0].events {
+            if event.kind != .Stream { continue }
+            for {
+                message, ok, _, _ := stream_read_message(w.endpoints[0], event.stream, buffer[:])
+                if !ok { break }
+                append(&sizes, len(message))
+                if len(message) == 6000 { testing.expect(t, string(message) == string(data[:6000])) }
+            }
+        }
+    }
+    testing.expect(t, len(sizes) == 2 && sizes[0] == 4080 && sizes[1] == 6000)
 }
 
 // Frames an authentic peer sends against the rules end its connection and nothing else.

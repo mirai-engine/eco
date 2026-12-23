@@ -50,6 +50,15 @@ Ring :: struct {
 @(private)
 ring_write :: proc(r: ^Ring, offset: u64, bytes: []u8, allocator: runtime.Allocator) -> bool {
     to := max(r.to, offset+u64(len(bytes)))
+    if !ring_reserve(r, to, allocator) { return false }
+    ring_put(r, offset, bytes)
+    r.to = to
+    return true
+}
+
+// Makes room for the bytes up to `to`. Without memory nothing changes.
+@(private)
+ring_reserve :: proc(r: ^Ring, to: u64, allocator: runtime.Allocator) -> bool {
     if int(to-r.from) > len(r.data) {
         size := max(len(r.data), RING_LEAST)
         for size < int(to-r.from) { size *= 2 }
@@ -64,8 +73,6 @@ ring_write :: proc(r: ^Ring, offset: u64, bytes: []u8, allocator: runtime.Alloca
         delete(r.data, allocator)
         r^ = grown
     }
-    ring_put(r, offset, bytes)
-    r.to = to
     return true
 }
 
@@ -125,7 +132,7 @@ stream_drop_data :: proc(e: ^Endpoint, s: ^Stream_State) {
 stream_make :: proc(e: ^Endpoint, p: ^Peer, id: u32) -> ^Stream_State {
     s := new(Stream_State, e.allocator)
     s.id, s.limit = id, p.limits.window
-    s.into_limit, s.into_end = u64(e.desc.stream_bytes), max(u64)
+    s.into_limit, s.into_end, s.window_time = u64(e.desc.stream_bytes), max(u64), e.now
     s.resend.allocator, s.acked.allocator, s.received.allocator = e.allocator, e.allocator, e.allocator
     p.streams[id] = s
     return s
@@ -219,11 +226,16 @@ stream_send_message :: proc(e: ^Endpoint, stream: Stream, bytes: []u8) -> Error 
     // The other end reads it once it holds it whole.
     if len(bytes)+4 > min(e.desc.stream_bytes, int(p.limits.window)) { return .Too_Large }
     if len(bytes)+4 > e.desc.stream_bytes-int(s.out.to-s.out.from) { s.wants_room = true; return .Full }
+    // The size and the bytes go in one step or not at all.
+    end := s.out.to+4+u64(len(bytes))
+    if !ring_reserve(&s.out, end, e.allocator) { return .Out_Of_Memory }
     size: [4]u8
     endian.unchecked_put_u32le(size[:], u32(len(bytes)))
-    _, _ = stream_write(e, stream, size[:])
-    _, err := stream_write(e, stream, bytes)
-    return err
+    ring_put(&s.out, s.out.to, size[:])
+    ring_put(&s.out, s.out.to+4, bytes)
+    s.out.to = end
+    stream_ready(p, s)
+    return nil
 }
 
 // The next message once it is whole. Too_Large: it does not fit in buffer and was not taken. end:
@@ -242,7 +254,11 @@ stream_read_message :: proc(e: ^Endpoint, stream: Stream, buffer: []u8) -> (mess
     copy(header[copy(header[:], parts[0]):], parts[1])
     size := int(endian.unchecked_get_u32le(header[:]))
     if size > len(buffer) || size+4 > e.desc.stream_bytes { return nil, false, false, .Too_Large }
-    if ready < size+4 { return }
+    if ready < size+4 {
+        // The rest comes only with the credit for it.
+        if s.into.from+4+u64(size) > s.into_limit { s.window_due = true; stream_ready(p, s) }
+        return
+    }
     parts = ring_parts(&s.into, s.into.from+4, size)
     copy(buffer[copy(buffer, parts[0]):], parts[1])
     stream_consume(e, p, s, 4+size)
