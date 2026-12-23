@@ -734,19 +734,3 @@ int eco_net_recv_datagram(int fd, void *buffer, int count) {
     int error = WSAGetLastError();
     return error == WSAEWOULDBLOCK ? -2 : error == WSAEMSGSIZE ? -3 : -1;
 }
-
-int eco_bulk_socket(int fd) {
-    EcoDescriptor *entry = eco_descriptor(fd);
-    if (!entry || entry->type != EC_SOCKET) return -1;
-    if (entry->wait) { UnregisterWaitEx(entry->wait, INVALID_HANDLE_VALUE); entry->wait = NULL; }
-    if (entry->event) {
-        if (WSAEventSelect(entry->socket, NULL, 0) == SOCKET_ERROR) return -1;
-        WSACloseEvent(entry->event);
-        entry->event = NULL;
-    }
-    int yes = 1, time = 15000;
-    return eco_fd_setup(fd, 0) < 0 ||
-           setsockopt(entry->socket, IPPROTO_TCP, TCP_NODELAY, (char *)&yes, sizeof(yes)) ||
-           setsockopt(entry->socket, SOL_SOCKET, SO_RCVTIMEO, (char *)&time, sizeof(time)) ||
-           setsockopt(entry->socket, SOL_SOCKET, SO_SNDTIMEO, (char *)&time, sizeof(time)) ? -1 : 0;
-}

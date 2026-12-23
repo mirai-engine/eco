@@ -90,7 +90,7 @@ typedef struct EcoChild {
     EcoSandbox sandbox;
     HANDLE process, job, wait;
     HPCON terminal;
-    int terminal_fd, socket_fd;
+    int terminal_fd;
 } EcoChild;
 static EcoChild children[CHILDREN];
 
@@ -148,7 +148,6 @@ static void release_console(HPCON terminal) {
 static void release_child(EcoChild *child) {
     if (child->wait) UnregisterWaitEx(child->wait, INVALID_HANDLE_VALUE);
     if (child->job) CloseHandle(child->job);
-    if (child->socket_fd >= 0) eco_close(child->socket_fd);
     EcoDescriptor *terminal = eco_descriptor(child->terminal_fd);
     if (terminal && terminal->terminal == child->terminal) terminal->terminal = NULL;
     release_console(child->terminal);
@@ -157,13 +156,13 @@ static void release_child(EcoChild *child) {
     *child = (EcoChild){0};
 }
 
-static int track(HANDLE process, HANDLE job, HPCON terminal, int terminal_fd, int socket_fd) {
+static int track(HANDLE process, HANDLE job, HPCON terminal, int terminal_fd) {
     HANDLE port = eco_completion_port();
     for (int i = 1; port && i < CHILDREN; ++i) {
         if (children[i].process) continue;
         EcoChild *child = &children[i];
         *child = (EcoChild){.process = process, .job = job, .terminal = terminal,
-                            .terminal_fd = terminal_fd, .socket_fd = socket_fd};
+                            .terminal_fd = terminal_fd};
         if (RegisterWaitForSingleObject(&child->wait, process, eco_wait_callback, port,
                                         INFINITE, WT_EXECUTEONLYONCE)) return i;
         *child = (EcoChild){0};
@@ -179,8 +178,7 @@ int eco_child_poll(int id, uint32_t *status) {
     if (wait == WAIT_TIMEOUT) return 0;
     if (wait != WAIT_OBJECT_0) return -1;
     DWORD code = 0;
-    BOOL ok = child->socket_fd >= 0 ? GetExitCodeThread(child->process, &code) :
-                                      GetExitCodeProcess(child->process, &code);
+    BOOL ok = GetExitCodeProcess(child->process, &code);
     *status = ok ? code : 125;
     release_child(child);
     return ok ? id : -1;
@@ -189,11 +187,7 @@ int eco_child_poll(int id, uint32_t *status) {
 void eco_child_kill(int id) {
     if (id <= 0 || id >= CHILDREN || !children[id].process) return;
     EcoChild *child = &children[id];
-    if (child->socket_fd >= 0) {
-        EcoDescriptor *socket = eco_descriptor(child->socket_fd);
-        if (socket) shutdown(socket->socket, SD_BOTH);
-        CancelSynchronousIo(child->process);
-    } else if (child->job) TerminateJobObject(child->job, 130);
+    if (child->job) TerminateJobObject(child->job, 130);
     else TerminateProcess(child->process, 130);
     WaitForSingleObject(child->process, INFINITE);
     release_child(child);
@@ -305,7 +299,7 @@ int eco_spawn(char *const args[], int fds[2], int workdir, int *to_child, int sc
     if (scope >= 0 && !open_sandbox(&sandbox, scope, allow_gpu, writable)) goto cleanup;
     HANDLE process = create_process(args, directory, handles, NULL, CREATE_NO_WINDOW, &job, scope >= 0 ? &sandbox : NULL);
     if (!process) goto cleanup;
-    id = track(process, job, NULL, -1, -1);
+    id = track(process, job, NULL, -1);
     if (id < 0) { CloseHandle(job); CloseHandle(process); goto cleanup; }
     fds[0] = host[1];
     fds[1] = host[2];
@@ -338,7 +332,7 @@ int eco_spawn_pty(char *const args[], int *master, int workdir, unsigned short r
     if (scope >= 0 && !open_sandbox(&sandbox, scope, allow_gpu, writable)) goto cleanup;
     HANDLE process = create_process(args, directory, handles, console, 0, &job, scope >= 0 ? &sandbox : NULL);
     if (!process) goto cleanup;
-    id = track(process, job, console, output, -1);
+    id = track(process, job, console, output);
     if (id < 0) { CloseHandle(job); CloseHandle(process); goto cleanup; }
 
     EcoDescriptor *read_side = eco_descriptor(output), *write_side = eco_descriptor(input);
@@ -441,7 +435,7 @@ static HANDLE detached(char *const args[], int scope) {
 int eco_start_daemon(char *const args[]) {
     HANDLE process = detached(args, -1);
     if (!process) return -1;
-    int id = track(process, NULL, NULL, -1, -1);
+    int id = track(process, NULL, NULL, -1);
     if (id < 0) CloseHandle(process);
     return id;
 }
@@ -460,47 +454,6 @@ int eco_worker_scope(void) {
     if (!GetFileInformationByHandle(root, &info) || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
         !SetHandleInformation(root, HANDLE_FLAG_INHERIT, 0)) return -1;
     return eco_file_handle(root);
-}
-
-int eco_dup_file(int fd) {
-    EcoDescriptor *entry = eco_descriptor(fd);
-    HANDLE copy;
-    if (!entry || entry->type != EC_FILE ||
-        !DuplicateHandle(GetCurrentProcess(), entry->input, GetCurrentProcess(), &copy, 0,
-                        FALSE, DUPLICATE_SAME_ACCESS)) return -1;
-    return eco_file_handle(copy);
-}
-
-typedef void (*EcoWork)(void *);
-typedef struct EcoThread {
-    EcoWork run;
-    void *data;
-} EcoThread;
-
-static DWORD WINAPI thread_main(void *data) {
-    EcoThread work = *(EcoThread *)data;
-    free(data);
-    work.run(work.data);
-    return 0;
-}
-
-int eco_bulk_thread(EcoWork work, void *data, int socket_fd) {
-    EcoThread *start = malloc(sizeof(*start));
-    if (!start) return -1;
-    *start = (EcoThread){work, data};
-    HANDLE thread = CreateThread(NULL, 0, thread_main, start, CREATE_SUSPENDED, NULL);
-    if (!thread) { free(start); return -1; }
-    int id = track(thread, NULL, NULL, -1, socket_fd);
-    if (id < 0 || ResumeThread(thread) == (DWORD)-1) {
-        TerminateThread(thread, 125); // The worker is still suspended and has acquired no resources.
-        if (id >= 0) {
-            children[id].socket_fd = -1; // Ownership remains with the caller.
-            release_child(&children[id]);
-        } else CloseHandle(thread);
-        free(start);
-        return -1;
-    }
-    return id;
 }
 
 static BOOL git_bash(wchar_t path[MAX_PATH], const wchar_t *base, const wchar_t *tail) {

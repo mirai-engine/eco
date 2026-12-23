@@ -382,7 +382,7 @@ perform_upload :: proc(fd: c.int, input: ^os.File) -> bool {
         if err != nil && err != .EOF { return false }
         if n == 0 { break }
         blake3.update(&hasher, buffer[:n])
-        if !send_local(fd, .Upload, buffer[:n]) { return false }
+        if eco_stopping() != 0 || !send_local(fd, .Upload, buffer[:n]) { return false }
     }
     digest := blake3.final(&hasher)
     return send_local(fd, .Commit, digest[:])

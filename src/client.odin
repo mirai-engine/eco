@@ -33,7 +33,7 @@ Local_Call :: struct {
     waiting: int,
     input, output: [FRAME_MAX]byte,
     used, out_len, out_pos: int,
-    complete, disconnecting, batch, repeated, video: bool,
+    complete, batch, repeated, video: bool,
     frame_left: int, // of the video frame that is passing
     route_started, opened: time.Tick,
 }
@@ -127,7 +127,7 @@ dial_introduced :: proc(b: ^Bridge) {
     e := &b.net.endpoint
     b.hub, _ = tp.endpoint_connect(e, {peer = b.relay.key, addresses = {b.relay.address}})
     b.introduced, _ = tp.endpoint_connect(e, {peer = b.peer, claim = b.claim, coordinator = b.hub})
-    if b.relay.mapped { mapping_begin(&b.mapping, &b.net) }
+    if b.relay.mapped { mapping_begin(&b.mapping, &b.net.udp) }
 }
 
 end_dial :: proc(b: ^Bridge) {
@@ -161,9 +161,12 @@ tick_dial :: proc(b: ^Bridge, now: time.Tick) {
     e := &b.net.endpoint
     if b.link.id != 0 {
         // An open stream brings something every two seconds. After that the peer, or the way to it, has moved,
-        // and an introduction makes both sides open their NAT again. The connection then goes on by itself.
+        // and an introduction says where it is.
         stats, _ := tp.connection_stats(e, b.link.id)
-        if stats.packets_received != b.received || !bridge_busy(b) { b.received, b.heard = stats.packets_received, now }
+        if stats.packets_received != b.received || !bridge_busy(b) {
+            b.received, b.heard = stats.packets_received, now
+            b.net.silent = {}
+        }
         if b.relay.address.kind != .None && b.dialed == {} && time.tick_diff(b.heard, now) >= 3*time.Second {
             b.dialed = now
             dial_introduced(b)
@@ -198,6 +201,10 @@ bridge_event :: proc(b: ^Bridge, event: tp.Event) {
             if event.connection == b.direct { b.direct = 0 } else { b.introduced = 0 }
             b.link = {net = &b.net, id = event.connection}
             b.received, b.heard = 0, time.tick_now()
+        } else {
+            old, _ := tp.connection_stats(e, b.link.id)
+            new, _ := tp.connection_stats(e, event.connection)
+            b.net.silent, b.net.answered = old.address, new.address
         }
         end_dial(b)
     case .Disconnected:
@@ -221,10 +228,9 @@ lose_link :: proc(b: ^Bridge, reason: tp.Disconnect_Reason) {
     for call in b.calls {
         if call == nil || call.stream == nil { continue }
         op := Op(call.input[2])
-        again := !call.repeated && !call.complete && !call.disconnecting && call.waiting > 0 && (op == .Ping || op == .Stat)
+        again := !call.repeated && !call.complete && call.waiting > 0 && (op == .Ping || op == .Stat)
         detach_local_stream(call)
         if again { call.repeated = true }
-        else if call.disconnecting { call.complete = true }
         else if !call.complete {
             call.waiting = 0
             if call.out_pos > 0 && call.out_pos < call.out_len { close_fd(&call.fd) }
@@ -232,6 +238,7 @@ lose_link :: proc(b: ^Bridge, reason: tp.Disconnect_Reason) {
         }
     }
     b.last = tp.address_from_endpoint(link_remote(&b.link))
+    b.net.silent = {}
     b.link = {}
 }
 
@@ -260,15 +267,6 @@ read_frame :: proc(fd: c.int, buffer: []byte, used: ^int, limit := MESSAGE_MAX) 
     return nil, true
 }
 
-disconnect_local :: proc(call: ^Local_Call) {
-    close_fd(&call.fd)
-    if call.stream != nil && !call.complete && !call.disconnecting {
-        reply(call.stream, .Cancel)
-        call.disconnecting = true
-        call.opened = time.tick_now()
-    }
-}
-
 // The first message of a call names the operation and opens its stream.
 open_local :: proc(bridge: ^Bridge, call: ^Local_Call) {
     if bridge.link.id == 0 { dial(bridge); return }
@@ -291,7 +289,6 @@ open_local :: proc(bridge: ^Bridge, call: ^Local_Call) {
 relay_reply :: proc(call: ^Local_Call, message: []byte) {
     op := Op(message[0])
     call.complete = op == .Done || op == .Failure
-    if call.disconnecting { return }
     call.waiting = 0
     if call.route_started != {} && op == .Done {
         text := fmt.tprintf("udp\t%s\t%d us\n", net.endpoint_to_string(link_remote(call.stream.link), context.temp_allocator),
@@ -316,31 +313,32 @@ relay_reply :: proc(call: ^Local_Call, message: []byte) {
     }
 }
 
+// False when the call is over, also because its caller left. Its stream is then reset, which drops what still
+// waits to go either way and ends what runs for it on the other computer.
 forward_local :: proc(bridge: ^Bridge, call: ^Local_Call) -> bool {
-    if call.out_pos < call.out_len && call.fd >= 0 {
+    if call.fd < 0 { return false }
+    if call.out_pos < call.out_len {
         body := call.output[call.out_pos:call.out_len]
         n := eco_write(call.fd, raw_data(body), c.int(len(body)))
         if n > 0 { call.out_pos += int(n) }
-        if n == 0 || n == -1 { disconnect_local(call) }
+        if n == 0 || n == -1 { return false }
     }
-    if call.complete && (call.out_pos == call.out_len || call.fd < 0) {
-        if !call.batch || call.fd < 0 { return false }
+    if call.complete && call.out_pos == call.out_len {
+        if !call.batch { return false }
         detach_local_stream(call)
         call.complete, call.repeated = false, false
         call.opened = time.tick_now()
     }
-    if call.disconnecting && time.tick_since(call.opened) >= 2*time.Second { return false }
     if call.stream == nil && call.waiting > 0 {
-        if call.fd < 0 { return false }
         open_local(bridge, call)
         return true
     }
     if call.stream == nil && !call.batch && time.tick_since(call.opened) >= 10*time.Second { return false }
-    if call.fd >= 0 && !call.complete && call.waiting == 0 && (call.stream == nil || stream_ready(call.stream)) {
+    if !call.complete && call.waiting == 0 && (call.stream == nil || stream_ready(call.stream)) {
         // Header and body may arrive separately, even for localhost writes.
         for _ in 0..<CALL_QUEUE {
             message, ok := read_call_input(call)
-            if !ok { disconnect_local(call); break }
+            if !ok { return false }
             if message == nil { break }
             if call.stream != nil {
                 if !send_message(call.stream, message[0], message[1:]) || !stream_ready(call.stream) { break }
@@ -367,7 +365,7 @@ forward_local :: proc(bridge: ^Bridge, call: ^Local_Call) -> bool {
             return true
         }
     }
-    if call.stream == nil { return call.fd >= 0 }
+    if call.stream == nil { return true }
     _ = stream_ready(call.stream)
     for call.out_pos == call.out_len && !call.complete {
         packet: [MESSAGE_MAX]byte = ---
@@ -378,7 +376,7 @@ forward_local :: proc(bridge: ^Bridge, call: ^Local_Call) -> bool {
     if call.stream.ended && !call.complete && bridge.link.id != 0 && call.out_pos == call.out_len {
         local_failure(call, "the other computer ended this request; its outcome may be unknown")
     }
-    return !(call.disconnecting && call.complete)
+    return true
 }
 
 client_daemon :: proc(path: string, endpoint: net.Endpoint, own: tp.Key_Pair, peer: tp.Key, claim: []byte) -> int {
@@ -444,8 +442,6 @@ client_daemon :: proc(path: string, endpoint: net.Endpoint, own: tp.Key_Pair, pe
                 continue
             }
             if call.stream != nil || call.waiting > 0 || !call.batch || call.out_pos < call.out_len { active = true }
-            if call.disconnecting { deadline = min(deadline, 50) }
-            if call.fd < 0 { continue }
             mask: c.int
             if !call.complete && call.waiting == 0 && (call.stream == nil || stream_ready(call.stream)) { mask |= POLL_READ }
             if call.out_pos < call.out_len { mask |= POLL_WRITE }

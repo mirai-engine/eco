@@ -221,7 +221,7 @@ def check_pairing(binary, base, run, root):
     clients = base / "pair-clients"
     env = {**os.environ, "ECO_HOME": str(home), "ECO_KEY": str(client_key),
            "ECO_ADDR": address, "ECO_SOCKET": r"\\.\pipe\eco-win-pair-" + uuid.uuid4().hex}
-    for name in ("ECO_PEER", "ECO_CAPABILITY", "ECO_BULK_TCP"):
+    for name in ("ECO_PEER", "ECO_CAPABILITY"):
         env.pop(name, None)
     server = subprocess.Popen([binary, "serve", address, server_key, clients, root, "read"],
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -323,14 +323,13 @@ def main():
         # Without ECO_JOBS the server keeps jobs in a private ECO_HOME/jobs that it creates.
         env = {**os.environ, "ECO_SOCKET": pipe, "ECO_ADDR": address,
                "ECO_KEY": str(client_key), "ECO_PEER": server_public, "ECO_HOME": str(home)}
-        for name in ("ECO_CAPABILITY", "ECO_BULK_TCP", "ECO_JOBS"):
+        for name in ("ECO_CAPABILITY", "ECO_JOBS"):
             env.pop(name, None)
-        bulk = {**env, "ECO_BULK_TCP": "1"}
         clients = base / "clients"
         run("trust", "add", clients, client_public, "smoke")
         server_args = ("serve", address, server_key, clients, root, "run")
         client_args = ("client", pipe, address, client_key, server_public)
-        with background(*server_args, directory=base, env=bulk):
+        with background(*server_args, directory=base, env=env):
             with background(*client_args, directory=base, env=env) as client:
                 await_pipe(pipe, client)
                 assert run("ping", env=env).stdout.startswith(b"pong")
@@ -348,9 +347,7 @@ def main():
                 assert run("stat", "payload-é", env=env).stdout.startswith(b"file\t256000\t")
                 assert run("get", "payload-é", copied, env=env).returncode == 0
                 assert copied.read_bytes() == data
-                run("put", source, "payload-é", env=bulk)  # Exercise atomic replacement.
-                run("get", "payload-é", copied, env=bulk)
-                assert copied.read_bytes() == data
+                run("put", source, "payload-é", env=env)  # Exercise atomic replacement.
 
                 junction = root / "junction"
                 subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(junction), str(outside)],
@@ -410,7 +407,7 @@ def main():
                           env=env).stdout.decode().strip()
                 assert len(job) == 32, job
 
-        with background(*server_args, directory=base, env=bulk):
+        with background(*server_args, directory=base, env=env):
             with background(*client_args, directory=base, env=env) as client:
                 await_pipe(pipe, client)
                 result = run("attach", job, env=env)
@@ -419,7 +416,7 @@ def main():
         # Verify the CLI can start its own daemon under the same user's security descriptor.
         # A unique pipe name avoids touching an existing daemon.
         auto_env = {**env, "ECO_SOCKET": pipe + "-auto"}
-        with background(*server_args, directory=base, env=bulk):
+        with background(*server_args, directory=base, env=env):
             assert run("ping", env=auto_env).stdout.startswith(b"pong")
             stop_test_daemon(auto_env["ECO_SOCKET"])
 

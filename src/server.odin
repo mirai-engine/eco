@@ -32,9 +32,7 @@ SHELL_MISSING :: "Git Bash is required on Windows: install Git for Windows " +
                  "(https://git-scm.com/download/win) and keep git.exe on PATH"
 
 Server :: struct {
-    // Keep LAN replies off the outbound mapping. On macOS a local exchange can make later sends to the public
-    // relay on the same socket fail with EHOSTUNREACH.
-    local: Net,
+    network: Net,
     internet: Registration, // with a coordinator
     relayed: bool,
     listen: net.Endpoint,
@@ -424,7 +422,7 @@ write_fd :: proc(fd: c.int, data: []byte) -> bool {
     left := data
     for len(left) > 0 {
         n := eco_write(fd, raw_data(left), c.int(len(left)))
-        if n <= 0 { return false }
+        if n <= 0 || n < c.int(len(left)) && eco_stopping() != 0 { return false }
         left = left[n:]
     }
     return true
@@ -705,10 +703,11 @@ find_stream :: proc(link: ^Link, id: tp.Stream) -> ^^Stream {
     return nil
 }
 
-update_net :: proc(server: ^Server, n: ^Net) {
+update_net :: proc(server: ^Server) {
+    n := &server.network
     for event in tp.endpoint_update(&n.endpoint, seconds()) {
-        if n == &server.internet.net && event.connection == server.internet.id {
-            registration_event(server, &server.internet, event)
+        if event.connection == server.internet.id {
+            registration_event(server, event)
             continue
         }
         #partial switch event.kind {
@@ -765,22 +764,21 @@ serve :: proc(endpoint: net.Endpoint, own: tp.Key_Pair, clients: string,
     if !ecdh.private_key_set_bytes(&server.own, .X25519, server.identity.private[:]) { return error_exit("invalid identity") }
     defer ecdh.private_key_clear(&server.own)
     server.relayed = relay.address.kind != .None
-    desc := tp.Endpoint_Desc{identity = own, authorize = {server, admits}, max_connections = LINKS_MAX, max_per_key = LINKS_MAX}
-    server.local.pairing, server.internet.net.pairing = server, server
-    if !net_open(&server.local, endpoint, desc) {
+    desc := tp.Endpoint_Desc{identity = own, authorize = {server, admits}, max_connections = LINKS_MAX+1, max_per_key = LINKS_MAX} // and the coordinator
+    server.network.pairing = server
+    if !net_open(&server.network, endpoint, desc) {
         exit := error_exit("cannot listen on UDP. The port may be in use")
         probe, probe_err := net.make_bound_udp_socket(endpoint.address, endpoint.port)
         if probe_err == nil { net.close(probe) }
         return EXIT_ADDRESS_IN_USE if probe_err == net.Bind_Error.Address_In_Use else exit
     }
-    defer net_close(&server.local)
+    defer net_close(&server.network)
     if server.relayed {
         server.internet.config = relay
-        outside := net.Endpoint{address = endpoint.address}
-        if !net_open(&server.internet.net, outside, desc) { return error_exit("cannot bind relay socket") }
-        if relay.mapped { mapping_begin(&server.internet.mapping, &server.internet.net) }
+        server.network.outside_fd = socket_open(&server.network.outside, {address = endpoint.address})
+        if server.network.outside_fd < 0 { return error_exit("cannot bind relay socket") }
+        if relay.mapped { mapping_begin(&server.internet.mapping, &server.network.outside) }
     }
-    defer net_close(&server.internet.net)
     defer mapping_end(&server.internet.mapping)
     server.policy_file = policy_path()
     server.listen = endpoint
@@ -816,22 +814,19 @@ serve :: proc(endpoint: net.Endpoint, own: tp.Key_Pair, clients: string,
         _ , _ = runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
         if server.invite.code != {} && !invite_live(&server.invite) { server.invite = {} }
         for eco_read(children, raw_data(buffer[:]), c.int(len(buffer))) > 0 {}
-        update_net(server, &server.local)
-        if server.relayed {
-            update_net(server, &server.internet.net)
-            tick_registration(&server.internet, &server.invite)
-        }
+        update_net(server)
+        if server.relayed { tick_registration(server) }
         timeout: c.int = 1000
         if server.pairing.active {
             tick_pair(server)
             timeout = 100
         }
         fds, events: [66]c.int
-        fds[0], events[0] = server.local.fd, POLL_READ
+        fds[0], events[0] = server.network.fd, POLL_READ
         fds[1], events[1] = children, POLL_READ
         count := 2
         if server.relayed {
-            fds[count], events[count] = server.internet.net.fd, POLL_READ
+            fds[count], events[count] = server.network.outside_fd, POLL_READ
             count += 1
         }
         if server.controlled {
@@ -840,13 +835,13 @@ serve :: proc(endpoint: net.Endpoint, own: tp.Key_Pair, clients: string,
         }
         for &link in server.links {
             if link == nil { continue }
-            timeout = min(timeout, 200)
             if link.closing || link.grant_expiry != 0 && unix_now() >= link.grant_expiry || !binding_valid(&link.binding) {
                 close_link(&link)
                 continue
             }
             for &stream in link.streams {
                 if stream == nil { continue }
+                timeout = min(timeout, 200) // to end it soon when a right is withdrawn
                 progressed := process_stream(server, &stream)
                 if stream == nil { continue }
                 if stream.application != nil { timeout = min(timeout, 10) }
@@ -891,9 +886,7 @@ serve :: proc(endpoint: net.Endpoint, own: tp.Key_Pair, clients: string,
                 timeout = min(timeout, c.int(max(1, (remaining+time.Millisecond-1)/time.Millisecond)))
             }
         }
-        timeout = net_wait(&server.local, timeout)
-        if server.relayed { timeout = net_wait(&server.internet.net, timeout) }
-        _ = eco_poll(raw_data(fds[:]), raw_data(events[:]), c.int(count), timeout)
+        _ = eco_poll(raw_data(fds[:]), raw_data(events[:]), c.int(count), net_wait(&server.network, timeout))
     }
     return 0
 }

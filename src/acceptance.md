@@ -34,15 +34,14 @@ packets more than 5 ms late. The rows with no conditions show what the machine i
 | A command never runs twice. Damaged and replayed packets do no harm | `acceptance`, `extended` |
 | Pairing codes, share and session approval | `shares_test` |
 | Direct connection through two NATs, or a clear error | `acceptance`. `relay_test` covers trust and blocking |
-| Port mapping, LAN discovery | `portmap_test`, `lan_test` (Linux namespaces) |
+| A call goes on when its path is cut and the coordinator knows another | `relay_test` |
+| Port mapping, LAN discovery | the transport library's tests, `lan_test` (Linux namespaces) |
 | Screen images keep coming despite loss | `acceptance` (JPEG), `desktop_stream_test` (video, Linux) |
 | Paths with a small MTU, such as VPNs | `acceptance` |
 | Little memory, CPU and traffic when idle | `acceptance` |
-| Separate TCP bulk transport | `extended` |
 
-`acceptance.py` also runs the existing tests that do not depend on the packet format.
-Two parts of `extended_test.py`, `desktop_test.py` and `desktop_stream_test.py` read packet kinds
-and need changes when the format does.
+`acceptance.py` also runs the existing tests. Parts of `extended_test.py` and `desktop_test.py` look at
+the kind of a packet and need changes when the format does.
 
 ## Limits of the emulation
 

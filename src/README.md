@@ -1,12 +1,11 @@
 # ECO over Noise/UDP
 
-ECO's Odin implementation uses a fixed `Noise_IK_25519_ChaChaPoly_BLAKE2s` suite and preconfigured
-X25519 public keys. The local CLI talks to a small daemon over an owner-only Unix socket. The daemon
-shares an authenticated UDP session across independent command, terminal, file and tunnel streams.
-When the session rotates, streams on the previous session continue to receive keepalives.
-The wire protocol uses binary records marked `ECO3`, and file transfers use BLAKE3. A
-protocol change that breaks the wire format bumps the marker; peers of different versions do not
-interoperate.
+ECO runs on the [transport library](transport/README.md) in this repository: UDP with a
+`Noise_IK_25519_ChaChaPoly_SHA256` handshake against preconfigured X25519 public keys. The local CLI
+talks to a small daemon over an owner-only Unix socket. The daemon shares one authenticated connection
+across independent command, terminal, file and tunnel streams, one for each call. File transfers use
+BLAKE3. The protocol is named `eco 4`; a change that breaks the format changes the name, and computers
+with different ones do not connect and say so.
 
 ## Build and pair
 
@@ -14,7 +13,7 @@ The verified builds are macOS arm64 and Ubuntu 24.04 Linux arm64. Build with Odi
 `core:crypto/noise` and `core:crypto/aegis` (tested with `dev-2026-10`; Windows builds need
 `dev-2026-11` or newer, whose `wmain` entry point delivers arguments as UTF-8), a C toolchain and
 Git. The
-script fetches pinned KCP and odin-blake3 sources. On Linux, `pkg-config` and liburing development
+script fetches pinned odin-blake3 sources. On Linux, `pkg-config` and liburing development
 headers enable the optional io_uring backend. All cryptography is Odin's; nothing links OpenSSL.
 
 macOS uses poll for small descriptor sets and kqueue as they grow. Linux uses the same small-set
@@ -235,20 +234,20 @@ connection setup is excluded. `whoami` continues to report the configured addres
 
 For a named private IPv4 target, Eco tries the saved endpoint first. If it stays silent, Eco
 sends the encrypted Noise handshake to the limited broadcast address on the same UDP port
-after about 400 ms and again after 1.4 seconds. Only a response authenticated with the pinned
+after about 400 ms while there is no answer. Only a response authenticated with the pinned
 server key can establish the session. The client daemon remembers the working endpoint in
 memory. The alias, saved pin and permissions stay unchanged. LAN observers can see the presence,
-timing, session ID and size of these datagrams.
+timing and size of these datagrams.
 
-An established connection with unanswered requests can send encrypted LAN keepalives and
-validate a new path by challenge and response. After a server restart, a timed-out ping or
-stat can open one fresh session if no streams are active. Eco never starts a command again
+An established connection that gets no answer sends its datagrams to the broadcast address too, and
+follows the other computer to the address that proves itself there. After a server restart, a
+ping or stat that was waiting is asked once more on a new connection. Eco never starts a command again
 to recover a connection. Use detached jobs for work that must survive a lost session.
 
 This requires a broadcast-capable LAN and a server listening on the unchanged port on all
 IPv4 interfaces. Network isolation, firewalls and interface selection can prevent discovery.
-Set `ECO_LAN=0` to disable it. Pairing by IP, explicit numeric targets without aliases, IPv6,
-`ping-early` and the optional bulk TCP path use the configured address directly.
+Set `ECO_LAN=0` to disable it. Pairing by IP, explicit numeric targets without aliases, IPv6 and
+`ping-early` use the configured address directly.
 
 ### Across networks
 
@@ -555,8 +554,7 @@ two-byte little-endian length followed by an opcode byte and its body. Send opco
 an empty body to start a reusable session and wait for opcode 39. Send ping (1, empty body)
 or stat (2, relative path bytes) serially. A stat response carries metadata (35, type byte
 and two little-endian uint64 values for size and mtime in nanoseconds). Both operations end
-with 37 and a zero 32-bit status, or 38 and an error message. The client and server use an
-authenticated request/reply record, with retries for loss, for these read-only operations.
+with 37 and a zero 32-bit status, or 38 and an error message.
 
 ## Operations
 
@@ -602,19 +600,9 @@ directory descriptors and reject symlink traversal. Uploads are verified before 
 Downloads verify their whole BLAKE3 digest before replacing the local destination. `watch` samples
 metadata every 250 ms and detects changes visible at the sampling boundary.
 
-Set `ECO_BULK_TCP=1` on both machines to send `put` and `get` over a separate TCP listener
-on the same numeric port. The bulk client uses `ECO_ADDR`, `ECO_KEY`, `ECO_PEER`
-and, when required, `ECO_CAPABILITY`. The Noise IK handshake uses a distinct prologue, and
-a transport-encrypted confirmation carries fresh keying material. HKDF-SHA256 binds it to the
-Noise transcript, and separate AEGIS-256 keys authenticate the two record directions, with the
-record counter as the nonce. Odin's AEGIS uses the CPU's AES instructions where present and a
-constant-time portable implementation elsewhere. The server starts a transfer worker only after it
-verifies that confirmation.
-
 The remote target of a forward is a numeric IP and port as seen by the server. TCP forwarding
-bridges two TCP connections over a KCP stream and preserves half-close. UDP forwarding preserves
-datagram boundaries over a KCP stream, with a 1,135-byte application datagram limit and a bounded
-queue per sender.
+bridges two TCP connections over a stream and preserves half-close. UDP forwarding preserves
+datagram boundaries over a stream, with a bounded queue per sender.
 
 `start --id HEX` accepts a 32-character idempotency key. A detached worker owns the process and
 spools stdout, stderr and the exit status to disk. `attach` works across server and client daemon
@@ -876,7 +864,7 @@ The `view` window opens without an input channel. The `control` window starts wi
 In that window **F12** releases or grabs keyboard and mouse. Losing focus
 releases input. **F8** sends the local text clipboard to the remote clipboard (128 KiB maximum).
 Then use the remote paste shortcut. Close the window to disconnect. One stream can run per host.
-Input events use a dedicated reliable KCP stream and one helper connection. Keys and mouse buttons
+Input events use a stream of their own and one helper connection. Keys and mouse buttons
 held by that connection are released when it closes.
 
 `view`, `control` and `stream` with a video option (`--fps`, `--codec` or `--bitrate`) default to H.264,
@@ -911,19 +899,16 @@ Between them each message is a 32-bit little-endian length and a body; requests 
 protocol version (2) and an action, replies with a status byte. A helper and an eco of different
 versions fail with `desktop request version mismatch; update eco and eco-desktop`. A capture
 reply holds 28 bytes of metadata (layout, monitor, format, sizes, bounds) and the image, at most
-16 MiB; captures, `info` and `clipboard get` travel as bulk ECO streams, and long `type` and
+16 MiB; captures, `info` and `clipboard get` travel as streams, and long `type` and
 `clipboard set` bodies use the command-argument path. `src/desktop_ipc.h` lists the limits, and
 `src/desktop_wire` holds the codecs, the coordinate math and the command line.
 
-Video travels outside KCP as authenticated ECO3 `Desktop_Frame` datagrams. The 18-byte
-little-endian header carries stream and frame IDs (u32 each), chunk index and count (u16 each),
-codec (1 MJPEG, 2 H.264, 3 HEVC), flags (bit 0 marks a keyframe) and monotonic capture time
-in milliseconds (u32). Each chunk carries up to 1142 bytes, keeping the UDP payload at or below
-1200 bytes including ECO and Noise overhead. An access unit can be up to 4 MiB. Legacy JPEG
-requests keep their 256 KiB limit. The bridge accepts out-of-order chunks in one frame, ignores
-duplicates and discards incomplete frames when a newer one starts. On loss it suppresses dependent
-frames and requests an IDR over authenticated UDP on the owning link. The first frame is forced
-to be a keyframe. H.264 and HEVC stdout is raw Annex B with repeated parameter sets at keyframes.
+Video is one stream. Each frame is an `Info` message with its size in 32 bits, and then its bytes in
+`Stdout` messages. The client answers each whole frame with `Touch`, and the server takes no new picture
+while more frames are on their way than a round trip holds, so a slow path lowers the frame rate instead
+of adding delay. A lost datagram is sent again and no frame is skipped. An access unit can be up to
+4 MiB. Legacy JPEG requests keep their 256 KiB limit. H.264 and HEVC stdout is raw Annex B with
+repeated parameter sets at keyframes.
 
 `Desktop_Control` opens with version 2 and action 14. Each subsequent `Input` message carries one
 validated pointer, wheel, key-down, key-up, release or clipboard action. Large clipboard messages
@@ -951,7 +936,7 @@ are reachable wherever the daemon account can connect.
 
 For file-only collaboration, use a `write` listener with a required issuer and an `rw` grant for
 the project subdirectory. This permits native file operations there without granting commands,
-jobs or forwarding. Both transports check the grant after syncing the temporary upload and before
+jobs or forwarding. The server checks the grant after syncing the temporary upload and before
 replacing its destination. An expired upload leaves the destination untouched.
 
 On Linux with Landlock ABI 3 or newer, an `x` grant can target a subdirectory. Run, PTY and
@@ -965,24 +950,18 @@ respect the grant expiry. The job namespace binds to the client identity and gra
 
 ## Transport behavior
 
-- Each datagram starts with a 24-byte header containing the protocol marker, record kind, 64-bit
-  session ID and 64-bit nonce. The header is authenticated as additional data after Noise split.
-- The first Noise message can request a ping. An observer can replay that message. Commands, writes,
-  jobs and tunnels require authenticated post-handshake traffic.
-- Transport records have a 512-packet replay window and fit within a 1,200-byte UDP payload. A
-  challenge-response verifies a new return path before changing the session endpoint.
-- If a download falls silent for 500 ms while its reader is ready, the client sends a stream
-  liveness message. This lets the server verify a changed client port even when the original
-  request was already acknowledged. Other streams retain the ten-second liveness interval.
-- Each active stream uses KCP for selective retransmission and flow control. Congestion windows
-  are per stream. A shared byte budget paces large UDP file records across streams. Set
-  `ECO_BULK_MBPS` on each sending daemon to match the available rate in megabits per second.
-  The default budget is 10,000 Mbps. Control and acknowledgment records can pass queued file data.
-- Clients open a fresh session for new calls before the 15-minute limit on opening streams.
-  Existing streams finish on their original session, subject to inactivity and signed grant
-  expiration. Clients keep an idle session warm while the local daemon runs. On a lost session,
-  an in-flight call can have an unknown result. Use detached jobs and their explicit IDs when
-  restart recovery matters.
+- The [transport library](transport/README.md) describes the handshake, congestion control, moving to
+  another address and what the limits are. A UDP payload has at most 1,200 bytes.
+- A copied first message brings no connection and runs nothing: only who holds the client's private
+  key gets one. Commands, writes, jobs and tunnels need that connection.
+- A connection serves every call and has no age limit. It ends with the client daemon, with a
+  withdrawn or expired right, or after 12 seconds without an answer. A call in flight can then have
+  an unknown result. Use detached jobs and their explicit IDs when restart recovery matters.
+- One sending rate for each connection follows the path, and its streams share it. There is nothing
+  to configure.
+- When the other computer is silent for three seconds during a call and a coordinator is configured,
+  it is asked to introduce the two again, and the call goes on at the address that answers.
+- Canceling a call resets its stream: what still waited to go is dropped and the remote process ends.
 
 The current implementation uses bounded copies in the framing and retransmission paths.
 The Windows backend targets x64 Windows 10 version 1809 or newer, including Windows 11.
@@ -1038,7 +1017,7 @@ eco forward 127.0.0.1:7940 127.0.0.1:7940
 ```
 
 The Windows smoke suite runs on a native host. It exercises identity, IOCP IPC, binary I/O,
-ConPTY resize, reparse-point rejection, files over UDP and TCP, `--sh` scripts through Git Bash
+ConPTY resize, reparse-point rejection, files, `--sh` scripts through Git Bash
 with hostile parameters, forwarding, reattaching to a
 detached job, and pairing through the approval dialog with denial, approval and revocation.
 
@@ -1054,7 +1033,6 @@ python3 -B src/pty_job_test.py
 python3 -B src/shell_test.py
 python3 -B src/tools_test.py
 python3 -B src/relay_test.py
-python3 -B src/portmap_test.py
 python3 -B src/lan_test.py            # Linux, unshare with user namespaces and iproute2
 python3 -B src/terminal_bench.py      # POSIX, optional Neovim or Vim samples
 python3 -B src/desktop_test.py
@@ -1076,15 +1054,15 @@ UDP payload counts include acknowledgments and exclude IP and UDP headers.
 The shares test covers pairing, control framing, concurrent selections, expiry and Linux DRM access.
 The loopback tests cover binary files, verified atomic replacement, concurrent streams, terminal
 resize, stdin, both types of forwarding, signed scopes, replay and corruption handling, source-port
-migration, scoped builds on Linux, encrypted bulk transfers and job recovery after restarting
+migration, scoped builds on Linux and job recovery after restarting
 both daemons. `src/pty_job_test.py` covers terminal jobs: interactive input, resize, detaching,
 reattaching after restarting both daemons, and plain-text snapshots of running and finished jobs.
 `src/desktop_test.py` drives every desktop command through eco to a fake helper and checks the
 exact helper requests, metadata, hostile helper replies and video under loss;
 `src/desktop_x11_test.py` runs the real Linux helper under Xvfb with two RandR monitors and checks
 capture pixels, pointer mapping, clicks, drags, scrolling, keys, typing, clipboard and the layout
-serial against an X11 probe window. The streaming test drops a video datagram, checks authenticated
-IDR feedback, parses NAL types, counts decoded frames and verifies persistent input and clipboard.
+serial against an X11 probe window. The streaming test drops a video datagram, checks that every
+frame still arrives, parses NAL types, counts decoded frames and verifies persistent input and clipboard.
 With the viewer built it checks pixels and input on a second Xvfb server. The comparison interleaves ECO and a local OpenSSH instance with
 temporary credentials. It reports CLI launch separately from warm requests and validates each
 download independently.

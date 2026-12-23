@@ -173,7 +173,7 @@ lan_invite :: proc(s: ^Server, packet: []byte, h: Record, from: net.Endpoint) {
     copy(packet[HEADER_SIZE:], own[:])
     response := invite_probe(v.code, h.id, invite_identity(own, h.id))
     copy(packet[HEADER_SIZE+32:], response[:])
-    _, _ = net.send_udp(s.local.udp.socket, packet, from)
+    _, _ = net.send_udp(s.network.udp.socket, packet, from)
 }
 
 find_lan_invite :: proc(udp: net.UDP_Socket, fd: c.int, lan: net.Endpoint,
@@ -222,7 +222,8 @@ valid_wan_code :: proc(code: Invite_Code) -> bool {
 
 // Advertisements live only on the authenticated connection of a listener. A short lease also removes them
 // after a crash or a lost withdrawal.
-publish_invite :: proc(r: ^Registration, v: ^Invitation) {
+publish_invite :: proc(s: ^Server) {
+    r, v := &s.internet, &s.invite
     code: Invite_Code
     if invite_live(v) && v.code[0] == 'W' { code = v.code }
     if r.published == code && (code == {} || time.tick_since(r.announced) < time.Second) { return }
@@ -230,7 +231,7 @@ publish_invite :: proc(r: ^Registration, v: ^Invitation) {
     message: [9]byte
     message[0] = byte(Hub_Message.Publish)
     copy(message[1:], code[:])
-    _ = tp.message_send(&r.net.endpoint, r.id, 0, message[:])
+    _ = tp.message_send(&s.network.endpoint, r.id, 0, message[:])
 }
 
 hub_message :: proc(hub: ^Relay_Hub, peer: ^Hub_Peer, message: []byte) {
@@ -282,11 +283,11 @@ read_match :: proc(message: []byte) -> (code: Invite_Code, sid: u64, peer: [32]b
     return code, sid, peer, ep, ep.port != 0 && peer != {} && valid_wan_code(code)
 }
 
-receive_invite_match :: proc(s: ^Server, r: ^Registration, message: []byte) {
+receive_invite_match :: proc(s: ^Server, message: []byte) {
     code, sid, peer, ep, ok := read_match(message)
     if ok && s.invite.code == code && match_invite(&s.invite, sid, peer, ep, true) {
         // Opens the NAT for the pairing that comes next.
-        _, _ = net.send_udp(r.net.udp.socket, []byte{'E', 'C', 'O'}, ep)
+        _, _ = net.send_udp(s.network.outside.socket, []byte{'E', 'C', 'O'}, ep)
     }
 }
 

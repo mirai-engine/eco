@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Desktop protocol v2 through eco with a fake helper: exact helper requests, capture metadata,
-queries, hostile helper replies, and video playback under deterministic UDP loss and reordering."""
+queries, hostile helper replies, and video playback under UDP loss and reordering."""
 from contextlib import ExitStack
 import json
 import os
@@ -20,9 +20,6 @@ from extended_test import endpoint, port_for, wait_ready
 from smoke import BINARY, background, cli, read_exact
 
 SOURCE = Path(__file__).resolve().parent
-FRAME_KIND = 13
-CHUNK_BYTES = 1200 - 24 - 16 - 12
-CHUNKS_PER_FRAME = 4
 CAPTURE_MAX = 16 * 1024 * 1024
 STREAM_MAX = 256 * 1024
 PNG = b"\x89PNG\r\n\x1a\n"
@@ -32,7 +29,7 @@ CAPTURE, INFO, MOVE, DOWN, UP, CLICK, DRAG, SCROLL, TYPE, KEY, CLIP_GET, CLIP_SE
 
 def fixture(number):
     # JPEG markers surround a deterministic payload for byte-exact transport assertions.
-    return b"\xff\xd8" + bytes([number % 128]) * (3 * CHUNK_BYTES + 23) + b"\xff\xd9"
+    return b"\xff\xd8" + bytes([number % 128]) * 20000 + b"\xff\xd9"
 
 
 def png_fixture(size):
@@ -125,10 +122,10 @@ class DesktopHelper(StreamRequestHandler):
 
 
 def relay(sock, server_port, stop, observed_sizes):
+    """Of the large packets from the server, one in seven is lost and one in five goes after the next."""
     target = ("127.0.0.1", server_port)
-    client = None
+    client = late = None
     count = 0
-    delayed = []
     sock.settimeout(0.05)
     while not stop.is_set():
         try:
@@ -139,24 +136,17 @@ def relay(sock, server_port, stop, observed_sizes):
             client = source
             sock.sendto(body, target)
             continue
-        if client is None:
+        observed_sizes.put(len(body))
+        count += len(body) > 1000
+        if len(body) > 1000 and count % 7 == 0:
             continue
-        if body[4:5] == bytes([FRAME_KIND]):
-            observed_sizes.put(len(body))
-            count += 1
-            if count in (2, CHUNKS_PER_FRAME + 1):
-                delayed.append(body)
-                continue
-            if count == CHUNKS_PER_FRAME + 2:
-                # The second chunk of frame 2 arrives first. The late chunk of frame 1
-                # would complete frame 1 if the receiver still held its data.
-                sock.sendto(body, client)
-                sock.sendto(delayed[0], client)
-                sock.sendto(delayed[1], client)
-                sock.sendto(body, client)
-                delayed.clear()
-                continue
+        if len(body) > 1000 and count % 5 == 0 and late is None:
+            late = body
+            continue
         sock.sendto(body, client)
+        if late:
+            sock.sendto(late, client)
+            late = None
 
 
 def read_images(pipe, count):
@@ -316,17 +306,14 @@ def main():
         command = [BINARY, "desktop", "stream", "6"]
         with subprocess.Popen(command, env=env, stdout=subprocess.PIPE) as video:
             try:
-                # The lossy relay holds back a chunk of frame 1, so it never completes and the
-                # receiver drops it once frame 2 starts.
-                first, second = read_images(video.stdout, 2)
-                assert (first, second) == (fixture(2), fixture(3)), (first[2], second[2])
+                assert read_images(video.stdout, 3) == [fixture(1), fixture(2), fixture(3)]
                 assert sent() == struct.pack("<BBHBBBBI", 2, CAPTURE, 1280, 1, 70, 0, 1, STREAM_MAX)
                 cli("desktop", "key", "Return", env=env)
                 rejected = cli("desktop", "stream", env=env, check=False)
                 assert rejected.returncode == 125 and b"already streaming" in rejected.stderr
                 cli("ping", env=env)
                 assert all(0 < length <= 1200 for length in list(sizes.queue))
-                assert 1200 in list(sizes.queue)
+                assert max(sizes.queue) > 1000
             finally:
                 video.terminate()
                 video.wait(timeout=5)

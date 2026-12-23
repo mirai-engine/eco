@@ -21,7 +21,19 @@ Net :: struct {
     udp: tp.Udp,
     endpoint: tp.Endpoint, // stays where it is
     fd: c.int,
-    pairing: ^Server, // whose pairing packets come to the same port
+    // A listener with a coordinator has a second socket for the internet, and a connection may move from one
+    // to the other. What goes to an address that the first heard from last leaves there, and the rest here.
+    // Keep LAN replies off the outbound mapping. On macOS a local exchange can make later sends to the public
+    // relay on the same socket fail with EHOSTUNREACH.
+    outside: tp.Udp,
+    outside_fd: c.int,
+    outside_first: bool,
+    inside: [64]tp.Address,
+    inside_next: int,
+    pairing: ^Server, // whose pairing packets come to the same ports
+    // While a connection stands still, what goes to `silent` also goes to where the other end answered an
+    // introduction. It proves itself there, and the connection follows.
+    silent, answered: tp.Address,
     // The port of a computer on this network, which may have another address by now.
     lan_port: u16,
     asked, sent, probed: time.Tick,
@@ -53,21 +65,27 @@ Stream :: struct {
 
 seconds :: proc() -> f64 { return f64(time.tick_now()._nsec)/1e9 }
 
+socket_open :: proc(udp: ^tp.Udp, bind: net.Endpoint) -> c.int {
+    if !tp.udp_open(udp, tp.address_from_endpoint(bind)) { return -1 }
+    fd := eco_socket_fd(uintptr(udp.socket))
+    if fd < 0 || eco_fd_setup(fd, 1) < 0 || eco_fd_setup(eco_socket_fd(uintptr(udp.waker)), 1) < 0 {
+        tp.udp_close(udp)
+        return -1
+    }
+    return fd
+}
+
 // The rest of desc says who may connect and how many.
 net_open :: proc(n: ^Net, bind: net.Endpoint, desc: tp.Endpoint_Desc) -> bool {
-    if !tp.udp_open(&n.udp, tp.address_from_endpoint(bind)) { return false }
-    n.fd = eco_socket_fd(uintptr(n.udp.socket))
+    n.fd = socket_open(&n.udp, bind)
+    if n.fd < 0 { return false }
     d := desc
     d.transport = {n, net_send, net_receive}
     d.protocol = PROTOCOL
     d.max_streams, d.stream_bytes = STREAM_MAX, STREAM_BYTES
     d.peer_bytes = (4*STREAM_MAX+2)*STREAM_BYTES
     d.connect_timeout = CONNECT_SECONDS
-    if n.fd < 0 || eco_fd_setup(n.fd, 1) < 0 || eco_fd_setup(eco_socket_fd(uintptr(n.udp.waker)), 1) < 0 ||
-       !tp.endpoint_init(&n.endpoint, d) {
-        tp.udp_close(&n.udp)
-        return false
-    }
+    if !tp.endpoint_init(&n.endpoint, d) { tp.udp_close(&n.udp); return false }
     return true
 }
 
@@ -75,6 +93,20 @@ net_close :: proc(n: ^Net) {
     if !n.udp.open { return }
     tp.endpoint_destroy(&n.endpoint)
     tp.udp_close(&n.udp)
+    tp.udp_close(&n.outside)
+}
+
+net_inside :: proc(n: ^Net, address: tp.Address) -> int {
+    for known, i in n.inside { if known == address { return i } }
+    return -1
+}
+
+net_heard :: proc(n: ^Net, address: tp.Address, inside: bool) {
+    at := net_inside(n, address)
+    if inside && at < 0 {
+        n.inside[n.inside_next] = address
+        n.inside_next = (n.inside_next+1) % len(n.inside)
+    } else if !inside && at >= 0 { n.inside[at] = {} }
 }
 
 // How long a loop may sleep, in milliseconds.
@@ -87,10 +119,25 @@ net_wait :: proc(n: ^Net, most: c.int) -> c.int {
 // follows it to where it answers from.
 net_send :: proc(data: rawptr, batch: []tp.Datagram) {
     n := cast(^Net)data
+    if n.outside.open {
+        for start := 0; start < len(batch); {
+            inside := net_inside(n, batch[start].address) >= 0
+            end := start+1
+            for end < len(batch) && (batch[end].address == batch[start].address || (net_inside(n, batch[end].address) >= 0) == inside) { end += 1 }
+            udp := &n.udp if inside else &n.outside
+            tp.udp_transport(udp).send(udp, batch[start:end])
+            start = end
+        }
+        return
+    }
     tp.udp_transport(&n.udp).send(&n.udp, batch)
-    if n.lan_port == 0 { return }
+    if n.lan_port == 0 && n.silent.kind == .None { return }
     for datagram in batch {
-        if datagram.address.port != n.lan_port { continue }
+        if datagram.address == n.silent {
+            copied := [1]tp.Datagram{{n.answered, datagram.bytes}}
+            tp.udp_transport(&n.udp).send(&n.udp, copied[:])
+        }
+        if n.lan_port == 0 || datagram.address.port != n.lan_port { continue }
         now := time.tick_now()
         if n.asked == {} || time.tick_diff(n.sent, now) > 2*time.Second { n.asked = now }
         n.sent = now
@@ -103,13 +150,25 @@ net_send :: proc(data: rawptr, batch: []tp.Datagram) {
 
 net_receive :: proc(data: rawptr, batch: []tp.Datagram) -> int {
     n := cast(^Net)data
-    count := tp.udp_transport(&n.udp).receive(&n.udp, batch)
+    if !n.outside.open { return socket_receive(n, &n.udp, batch) }
+    // Each in turn takes what it has first, so that neither keeps the other waiting.
+    n.outside_first = !n.outside_first
+    first, second := &n.udp, &n.outside
+    if n.outside_first { first, second = second, first }
+    count := socket_receive(n, first, batch)
+    return count+socket_receive(n, second, batch[count:])
+}
+
+socket_receive :: proc(n: ^Net, udp: ^tp.Udp, batch: []tp.Datagram) -> int {
+    if len(batch) == 0 { return 0 }
+    count := tp.udp_transport(udp).receive(udp, batch)
     kept := 0
-    for datagram in batch[:count] {
+    for datagram, i in batch[:count] {
+        if n.outside.open && (i == 0 || datagram.address != batch[i-1].address) { net_heard(n, datagram.address, udp == &n.udp) }
         if n.lan_port != 0 && datagram.address.port == n.lan_port { n.asked = {} }
         if n.pairing != nil && len(datagram.bytes) >= 4 && string(datagram.bytes[:4]) == PAIR_MARKER {
             from, _ := tp.address_to_endpoint(datagram.address)
-            receive_pairing(n.pairing, n.udp.socket, datagram.bytes, from)
+            receive_pairing(n.pairing, udp.socket, datagram.bytes, from)
             continue
         }
         batch[kept] = datagram

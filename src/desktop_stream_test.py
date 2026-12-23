@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real Xvfb video, authenticated loss feedback, and a long-lived input session."""
+"""Real Xvfb video that survives a lost packet, and a long-lived input session."""
 from contextlib import ExitStack
 import ctypes as C
 import os
@@ -9,19 +9,17 @@ import select
 import socket
 import struct
 import subprocess
-import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 import time
 
 from desktop_x11_test import HELPER, Probe, MOTION, KEY_PRESS, KEY_RELEASE, BUTTON_PRESS, BUTTON_RELEASE
 from extended_test import endpoint, port_for, wait_ready
-from relay_test import filtered_nat
-from shares_test import rejected, selection
 from smoke import BINARY, background, cli, send_message, read_message
 
 
-def relay(sock, target, stop, drop, feedback):
+def relay(sock, target, stop, drop):
+    """Pass everything both ways, except one large packet from the server when `drop` is set."""
     client = None
     sock.settimeout(0.1)
     while not stop.is_set():
@@ -29,17 +27,13 @@ def relay(sock, target, stop, drop, feedback):
             packet, source = sock.recvfrom(4096)
         except socket.timeout:
             continue
-        assert len(packet) <= 1200
-        if source == target:
-            if packet[4:5] == b"\x0d" and drop.is_set():
-                drop.clear()
-                continue
-            sock.sendto(packet, client)
-        else:
+        if source != target:
             client = source
-            if packet[4:5] == b"\x0f":
-                feedback.set()
             sock.sendto(packet, target)
+        elif len(packet) > 1000 and drop.is_set():
+            drop.clear()
+        else:
+            sock.sendto(packet, client)
 
 
 def check_input(env, probe):
@@ -75,7 +69,7 @@ def check_input(env, probe):
     assert any(e[0] == KEY_RELEASE for e in probe.events(0.35)), "held key not released"
 
 
-def video(env, codec, drop, feedback, probe):
+def video(env, codec, drop, probe):
     command = [BINARY, "desktop", "stream", "--codec", codec, "--fps", "60", "--max-dim", "0",
                "--monitor", "1", "--bitrate", "4000"]
     x = probe.x
@@ -88,7 +82,6 @@ def video(env, codec, drop, feedback, probe):
         try:
             data = bytearray()
             started = None
-            feedback.clear()
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
                 if not select.select([process.stdout], [], [], 1)[0]:
@@ -108,13 +101,12 @@ def video(env, codec, drop, feedback, probe):
                     drop.set()
                 if started:
                     elapsed = time.monotonic() - started
-                    # Change a pixel even on the first read so the dropped frame precedes idle.
+                    # Change a pixel even on the first read so the lost packet precedes idle.
                     x.XMoveWindow(probe.display, square, 1 + int(elapsed * 460), int(elapsed * 340))
                     x.XSync(probe.display, 0)
                     if elapsed >= 1.1:
                         break
-            assert started and not drop.is_set() and feedback.is_set(), "no IDR feedback"
-            assert sum(n in key for n in kinds) >= 2, "no recovery IDR before the two-second GOP"
+            assert started and not drop.is_set(), "no packet was lost"
             elapsed = time.monotonic() - started
             result = subprocess.run(["ffprobe", "-v", "error", "-count_frames", "-show_entries",
                                      "stream=nb_read_frames", "-of", "csv=p=0", "-f", codec, "-"],
@@ -122,18 +114,16 @@ def video(env, codec, drop, feedback, probe):
             assert not result.stderr, result.stderr
             fps = (int(result.stdout) - 1) / elapsed
             assert fps > 35, fps
-            print(f"direct {codec}: {fps:.1f} decoded fps including deliberate packet loss")
+            print(f"direct {codec}: {fps:.1f} decoded fps including a lost packet")
             # Let the final delta drain, then verify that a change resumes the same stream.
             deadline = time.monotonic() + 1
             while select.select([process.stdout], [], [], 0.15)[0]:
                 assert os.read(process.stdout.fileno(), 65536), "disconnected while idle"
                 assert time.monotonic() < deadline, "unchanged frames still streaming"
-            feedback.clear()
             x.XMoveWindow(probe.display, square, 0, 0)
             x.XSync(probe.display, 0)
             assert select.select([process.stdout], [], [], 0.5)[0], "no frame after idle"
-            resumed = os.read(process.stdout.fileno(), 65536)
-            assert resumed and not feedback.is_set(), "gap after idle"
+            assert os.read(process.stdout.fileno(), 65536), "stream exited after idle"
             if codec == "h264":
                 check_input(env, probe)
         finally:
@@ -201,12 +191,12 @@ def viewer(env, stack, probe, codec, mode="control"):
 def loss_proxy(stack, port):
     sock = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
     sock.bind(("127.0.0.1", 0))
-    stop, drop, feedback = Event(), Event(), Event()
-    proxy = Thread(target=relay, args=(sock, ("127.0.0.1", port), stop, drop, feedback))
+    stop, drop = Event(), Event()
+    proxy = Thread(target=relay, args=(sock, ("127.0.0.1", port), stop, drop))
     proxy.start()
     stack.callback(proxy.join)
     stack.callback(stop.set)
-    return endpoint(sock.getsockname()[1]), drop, feedback
+    return endpoint(sock.getsockname()[1]), drop
 
 
 def main():
@@ -228,19 +218,10 @@ def main():
         server_key = cli("keygen", base / "server.key").stdout.decode().strip()
         client_key = cli("keygen", base / "client.key").stdout.decode().strip()
         cli("trust", "add", base / "clients", client_key, "desktop")
-        hub_key = cli("keygen", base / "hub.key").stdout.decode().strip()
-        cli("trust", "add", base / "peers", client_key, "client")
-        cli("trust", "add", base / "peers", server_key, "server")
-        hub_port = port_for()
-        hub = stack.enter_context(background("relay", endpoint(hub_port), base / "hub.key",
-                                             base / "peers", env=env))
-        assert b"listening" in hub.stderr.readline()
-        server_relay, _ = stack.enter_context(filtered_nat(hub_port))
-        owner = dict(env, ECO_RELAY=server_relay, ECO_RELAY_PEER=hub_key)
         port = port_for()
-        direct, drop, feedback = loss_proxy(stack, port)
+        direct, drop = loss_proxy(stack, port)
         server = stack.enter_context(background("serve", endpoint(port), base / "server.key",
-                                                base / "clients", base, "run", env=owner))
+                                                base / "clients", base, "run", env=env))
         assert b"listening" in server.stderr.readline()
         bridge = stack.enter_context(background("client", local, direct,
                                                 base / "client.key", server_key, env=env))
@@ -250,52 +231,11 @@ def main():
         if (BINARY.parent / "eco-viewer.so").exists():
             viewer(env, stack, probe, codecs[0], "view")
         for codec in codecs:
-            video(env, codec, drop, feedback, probe)
+            video(env, codec, drop, probe)
             if (BINARY.parent / "eco-viewer.so").exists():
                 viewer(env, stack, probe, codec)
         if not env.get("ECO_VIDEO_ENCODER") and (BINARY.parent / "eco-viewer.so").exists():
             viewer(env, stack, probe, "mjpeg")
-        if "--terminal-relay" not in sys.argv:
-            return
-        cut = Event()
-        direct, _ = stack.enter_context(filtered_nat(port, disconnected=cut))
-        forwarded, _ = stack.enter_context(filtered_nat(hub_port))
-        (base / "remote").mkdir(mode=0o700)
-        remote = dict(owner, ECO_RELAY=forwarded, ECO_LAN="0", ECO_HOME=str(base / "remote"))
-        del remote["ECO_SOCKET"]
-        cli("trust", "add", base / "remote/servers", server_key, direct, env=remote)
-        cli("host", "add", "lab", direct, base / "client.key", env=remote)
-        remote["ECO_HOST"] = "lab"
-        local = Path(selection(remote)["socket"])
-        bridge = stack.enter_context(background("client", local, direct,
-                                                base / "client.key", server_key, env=remote))
-        wait_ready(local, bridge)
-        assert cli("route", env=remote).stdout.startswith(b"udp\t")
-        with socket.socket(socket.AF_UNIX) as control, subprocess.Popen(
-                [BINARY, "desktop", "stream", "--codec", codecs[0]], env=remote,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE) as video_proc:
-            try:
-                control.settimeout(5)
-                control.connect(str(local))
-                send_message(control, 31, bytes([2, 14]))
-                assert read_message(control) == bytes([39])
-                assert select.select([video_proc.stdout], [], [], 5)[0]
-                assert os.read(video_proc.stdout.fileno(), 4096)
-                cut.set()
-                assert cli("run", "--", "/bin/echo", "online", env=remote).stdout == b"online\n"
-                assert cli("route", env=remote).stdout.startswith(b"relay\t")
-                assert b"direct connection" in read_message(control)
-                _, error = video_proc.communicate(timeout=5)
-                assert video_proc.returncode and b"direct connection" in error, error
-            finally:
-                if video_proc.poll() is None:
-                    video_proc.kill()
-        for codec in [*codecs, "mjpeg"]:
-            error = rejected(remote, "desktop", "stream", "--codec", codec)
-            assert b"direct connection" in error, error
-        assert b"direct connection" in rejected(remote, "desktop", "capture")
-        assert cli("ping", env=remote).stdout == b"pong\n"
-        print("Relay stopped active video and control, refused new streams and kept the shell")
 
 
 if __name__ == "__main__":

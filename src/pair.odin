@@ -295,7 +295,7 @@ send_pair_status :: proc(udp: net.UDP_Socket, p: ^Pairing) {
 receive_pairing :: proc(server: ^Server, udp: net.UDP_Socket, packet: []byte, from: net.Endpoint) {
     header, ok := parse_header(packet)
     if !ok { return }
-    local := udp == server.local.udp.socket
+    local := udp == server.network.udp.socket
     #partial switch header.kind {
     case .Find_Code: if local { lan_invite(server, packet, header, from) }
     case .Pair:

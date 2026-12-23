@@ -234,7 +234,7 @@ def main():
         base = Path(tmp).resolve()
         clean = {k: v for k, v in os.environ.items() if not k.startswith("ECO_")}
         control = str(base / "ctl")
-        owner = dict(clean, ECO_HOME=str(base / "owner"), ECO_CONTROL_SOCKET=control, ECO_BULK_TCP="1")
+        owner = dict(clean, ECO_HOME=str(base / "owner"), ECO_CONTROL_SOCKET=control)
         server_key = output(owner, "keygen", base / "server").strip()
         clients = base / "clients"
         root, alpha, beta = [base / name for name in ("root", "alpha", "beta")]
@@ -432,7 +432,7 @@ def main():
         assert output(guest, *a, "attach", job) == "alpha"
         rejected(guest, *b, "attach", job)
         assert b"desktop" in rejected(guest, *a, "desktop", "info")
-        cli(*a, "put", beta / "which", "copy", env=dict(guest, ECO_BULK_TCP="1"))
+        cli(*a, "put", beta / "which", "copy", env=guest)
         assert (alpha / "copy").read_text() == "beta"
         if sys.platform == "linux":
             sandbox(guest, True)

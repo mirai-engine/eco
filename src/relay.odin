@@ -119,8 +119,8 @@ Mapping :: struct {
     told: tp.Address,
 }
 
-mapping_begin :: proc(m: ^Mapping, n: ^Net) {
-    if !m.started { m.started = tp.mapping_start(&m.port, n.udp.address.port) }
+mapping_begin :: proc(m: ^Mapping, udp: ^tp.Udp) {
+    if !m.started { m.started = tp.mapping_start(&m.port, udp.address.port) }
 }
 
 mapping_end :: proc(m: ^Mapping) { if m.started { tp.mapping_close(&m.port) }; m^ = {} }
@@ -140,7 +140,6 @@ mapping_advertise :: proc(m: ^Mapping, e: ^tp.Endpoint, hub: tp.Connection, list
 
 // The connection of a listener to the coordinator, on the socket that faces the internet.
 Registration :: struct {
-    net: Net,
     config: Relay_Config,
     id: tp.Connection,
     connected: bool,
@@ -150,27 +149,28 @@ Registration :: struct {
     announced: time.Tick,
 }
 
-tick_registration :: proc(r: ^Registration, invite: ^Invitation) {
-    e := &r.net.endpoint
+tick_registration :: proc(s: ^Server) {
+    r, e := &s.internet, &s.network.endpoint
     if r.id == 0 && (r.tried == {} || time.tick_since(r.tried) >= time.Second) {
         r.tried = time.tick_now()
         r.id, _ = tp.endpoint_connect(e, {peer = r.config.key, addresses = {r.config.address}})
     }
     if !r.connected { return }
     if mapping_external(&r.mapping) != r.mapping.told { mapping_advertise(&r.mapping, e, r.id, true) }
-    publish_invite(r, invite)
+    publish_invite(s)
 }
 
-registration_event :: proc(s: ^Server, r: ^Registration, event: tp.Event) {
+registration_event :: proc(s: ^Server, event: tp.Event) {
+    r, e := &s.internet, &s.network.endpoint
     #partial switch event.kind {
     case .Connected:
         r.connected = true
-        mapping_advertise(&r.mapping, &r.net.endpoint, r.id, true)
+        mapping_advertise(&r.mapping, e, r.id, true)
     case .Disconnected:
         r.id, r.connected, r.published, r.tried = 0, false, {}, time.tick_now()
-    case .Message: receive_invite_match(s, r, event.data)
+    case .Message: receive_invite_match(s, event.data)
     // It introduces, and has no rights here.
-    case .Opened: _ = tp.stream_reset(&r.net.endpoint, event.stream)
+    case .Opened: _ = tp.stream_reset(e, event.stream)
     }
 }
 

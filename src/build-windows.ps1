@@ -36,10 +36,9 @@ try {
         return
     }
     Get-Dependency blake3 'https://github.com/mirai-engine/odin-blake3.git' 'd937acf940a85fa26b2ec207df51b9bda04f6c20'
-    Get-Dependency kcp 'https://github.com/skywind3000/kcp.git' 'b1a7a2101dcbb96017681a500d6b82bbe5a88766'
     $Objects = @()
     foreach ($Source in @('src/platform_windows_io.c', 'src/platform_windows_fs.c',
-                          'src/platform_windows_process.c', '.eco-deps/kcp/ikcp.c')) {
+                          'src/platform_windows_process.c')) {
         $Stem = [IO.Path]::GetFileNameWithoutExtension($Source)
         $Object = ".eco-deps/windows_amd64/$Stem.obj"
         Invoke-Checked cl.exe @('/nologo', '/O2', '/MT', '/std:c11', '/D_CRT_SECURE_NO_WARNINGS',
@@ -61,8 +60,7 @@ try {
                                     '/c', "src/$Name.c", "/Fo$Object")
             $Objects += $Object
         }
-        $PlatformObjects = $Objects | Where-Object { $_ -notlike '*ikcp*' }
-        Invoke-Checked lib.exe (@('/nologo', '/out:.eco-deps/eco_desktop.lib', $Image) + $PlatformObjects)
+        Invoke-Checked lib.exe (@('/nologo', '/out:.eco-deps/eco_desktop.lib', $Image) + $Objects)
         $DesktopLinker = '-extra-linker-flags:user32.lib gdi32.lib shcore.lib ws2_32.lib advapi32.lib ' +
                          'bcrypt.lib iphlpapi.lib userenv.lib ole32.lib d3d11.lib dxgi.lib dxguid.lib ' +
                          'avcodec.lib avutil.lib swscale.lib'

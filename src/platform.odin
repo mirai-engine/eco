@@ -86,10 +86,6 @@ random_bytes :: proc(dst: []byte) {
     crypto.rand_bytes(dst)
 }
 
-tick_ms :: proc() -> u32 {
-    return u32(time.tick_now()._nsec / 1_000_000)
-}
-
 family :: proc(ep: net.Endpoint) -> net.Address_Family {
     if _, ipv6 := ep.address.(net.IP6_Address); ipv6 {
         return .IP6

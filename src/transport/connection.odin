@@ -627,6 +627,7 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
     asks, skipped, aborted := len(r.rest) > 0, false, false
     messages, chunks, introductions := 0, 0, 0
     if len(r.rest) > 1 { p.quiet = QUIET }
+    else if asks { p.quiet = min(p.quiet*QUIET_GROWTH, e.desc.keepalive) } // one end asks for both
     reason: u8
     code: u64
     for len(r.rest) > 0 {

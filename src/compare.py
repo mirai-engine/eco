@@ -145,8 +145,7 @@ def main():
         target = endpoint(port_for())
         env = {**os.environ, "ECO_SOCKET": str(local), "ECO_ADDR": target,
                "ECO_KEY": str(base/"eco-client"), "ECO_PEER": server_key}
-        tcp_env = {**env, "ECO_BULK_TCP": "1"}
-        server = stack.enter_context(background("serve", target, base/"eco-server", base/"eco-clients", base, "run", env=tcp_env))
+        server = stack.enter_context(background("serve", target, base/"eco-server", base/"eco-clients", base, "run", env=env))
         assert b"listening" in server.stderr.readline()
         client = stack.enter_context(background("client", local, target, base/"eco-client", server_key, env=env))
         wait_ready(local, client)
@@ -200,8 +199,7 @@ def main():
 
         download = base/"download"
         transfers = {
-            "Odin UDP verified get": lambda: cli("get", "fixture", download, env=env, timeout=40),
-            "Odin TCP verified get": lambda: cli("get", "fixture", download, env=tcp_env, timeout=40),
+            "Odin verified get": lambda: cli("get", "fixture", download, env=env, timeout=40),
             "OpenSSH SFTP / ControlMaster": lambda: cli_call(
                 ["scp", *scp_options, "-P", str(port), f"127.0.0.1:{source}", download]
             ),

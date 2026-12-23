@@ -6,7 +6,7 @@ owns an `Endpoint`, which both accepts and opens connections on one socket. Noth
 ## API
 
 ```odin
-endpoint_init(&e, {transport = udp_transport(&udp), protocol = "eco 1", identity = key,
+endpoint_init(&e, {transport = udp_transport(&udp), protocol = "eco 4", identity = key,
                    authorize = {data, check}})    // no authorize: it only opens connections
 events := endpoint_update(&e, now)                // receives, sends; valid until the next update
 wait := endpoint_due(&e)                          // seconds until update is needed: poll udp.socket
@@ -88,7 +88,3 @@ stream_send_message(&e, s, bytes); stream_read_message(&e, s, buffer)
 Left in Mirai: objects, clocks, scope, matches, tickets, invitation codes, the frame queues between
 its threads and relay nodes. Dropped from `net/`: channels configured in advance, connecting without
 a known key, data in the first datagram and the bit stream.
-
-## Deleted when Eco is ported
-
-`wire`, `pacing`, `portmap` and `bulk*`, KCP, and the session halves of `client`, `server` and `relay`.

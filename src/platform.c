@@ -798,48 +798,6 @@ int eco_sync_dir(const char *path) {
     return result;
 }
 
-#include <sys/time.h>
-#if defined(__linux__)
-#include <sys/syscall.h>
-#endif
-
-int eco_bulk_socket(int fd) {
-    int flags = fcntl(fd, F_GETFL);
-    if (flags < 0 || fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0) return -1;
-    struct timeval timeout = {.tv_sec = 15};
-    int no_delay = 1;
-    return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof(no_delay)) < 0 ||
-           setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
-           setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0 ? -1 : 0;
-}
-
-// Return 0 in a worker with exactly socket 3 and its permitted directory 4.
-int eco_bulk_worker(int socket, int scope) {
-    pid_t worker = fork();
-    if (worker != 0) {
-        if (worker > 0) (void)setpgid(worker, worker);
-        return (int)worker;
-    }
-    if (setpgid(0, 0) < 0) _exit(125);
-    int data = fcntl(socket, F_DUPFD_CLOEXEC, 5);
-    int root = fcntl(scope, F_DUPFD_CLOEXEC, 5);
-    if (data < 0 || root < 0 || dup2(data, 3) < 0 || dup2(root, 4) < 0) _exit(125);
-#if defined(__linux__)
-    if (syscall(SYS_close_range, 5u, ~0u, 0u) == 0) return 0;
-#endif
-    DIR *open_fds = opendir("/dev/fd");
-    if (!open_fds) _exit(125);
-    int directory = dirfd(open_fds);
-    struct dirent *item;
-    while ((item = readdir(open_fds)) != NULL) {
-        char *end;
-        long fd = strtol(item->d_name, &end, 10);
-        if (!*end && fd >= 5 && fd != directory) close((int)fd);
-    }
-    closedir(open_fds);
-    return 0;
-}
-
 int eco_posix_shell(char *buffer, int capacity) {
     static const char shell[] = "/bin/sh";
     if (capacity < (int)sizeof shell) return -1;

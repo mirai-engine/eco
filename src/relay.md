@@ -2,7 +2,7 @@
 
 Eco can connect directly with no coordinator. For paired computers on separate IPv4 networks,
 the `eco relay` command runs a coordinator that introduces peers for UDP hole punching.
-In standard builds all sessions require a direct path. If no path works, Eco reports a
+All sessions require a direct path. If no path works, Eco reports a
 connection failure. The coordinator never carries terminal, file or desktop traffic.
 
 ## Setup
@@ -75,7 +75,8 @@ on clean shutdown. After a crash, the router can retain the mapping until the le
 
 The coordinator passes on the observed address and, when the reported external IPv4 address
 matches it, an alternate mapped port. The peers try both and verify the pinned identity.
-A missing mapping leaves hole punching available. Double NAT, restrictive firewalls and UDP
+A missing mapping leaves hole punching available. If the path of a call goes silent, they are
+introduced again and the call goes on over the new one. Double NAT, restrictive firewalls and UDP
 blocking can prevent a direct connection. IPv6 targets use direct connections independently.
 
 ## macOS local network access
@@ -92,7 +93,7 @@ idle for two minutes and check the route again.
 ## Trust and limits
 
 The coordinator uses separate Noise IK control sessions. It sees public identities, addresses,
-session IDs and the timing of introductions. Both endpoints still enforce pairing and grants.
+and the timing of introductions. Both endpoints still enforce pairing and grants.
 Use `eco trust revoke peers "$MAC_PUB"` on the coordinator to remove admission. Manage device
 trust and folder permissions on the host separately. Address-based pairing is disabled on the WAN
 socket. An internet invitation publishes a temporary code to the coordinator over the
@@ -103,8 +104,5 @@ The coordinator cannot approve it. The owner still compares the digits and confi
 
 ## Local verification
 
-After building on Linux, run `./src/build.sh test`, `python3 -B src/relay_test.py` and
-`python3 -B src/portmap_test.py`. The port mapping test uses a private network namespace
-and simulated gateways. It requires unprivileged user and network namespaces and iproute2.
-It exercises direct sessions through mapped ports, renewal and release without touching
-the physical router.
+After building, run `./src/build.sh test`, which tests port mapping against a simulated gateway, and
+`python3 -B src/relay_test.py`. Neither touches the physical router.
