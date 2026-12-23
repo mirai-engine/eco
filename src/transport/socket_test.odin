@@ -136,12 +136,11 @@ a_conditioner_makes_a_socket_a_distant_one :: proc(t: ^testing.T) {
     far.send(far.data, one[:])
     udp_send(&b, a.address, []u8{2})
     arrived: [2]f64
-    for arrived[0] == 0 || arrived[1] == 0 {
-        now := time.duration_seconds(time.tick_since(start))
-        if now > 2 { break }
+    since :: proc(start: time.Tick) -> f64 { return time.duration_seconds(time.tick_since(start)) }
+    for (arrived[0] == 0 || arrived[1] == 0) && since(start) < 2 {
         one[0].bytes = buffer[:]
-        if far.receive(far.data, one[:]) == 1 { arrived[0] = now }
-        if _, _, ok := udp_receive(&b, buffer[:]); ok { arrived[1] = now }
+        if far.receive(far.data, one[:]) == 1 { arrived[0] = since(start) }
+        if _, _, ok := udp_receive(&b, buffer[:]); ok { arrived[1] = since(start) }
     }
     testing.expectf(t, min(arrived[0], arrived[1]) >= 0.029 && max(arrived[0], arrived[1]) < 0.5, "%v", arrived)
     one = {{b.address, []u8{3}}}

@@ -285,13 +285,15 @@ peer_from :: proc(e: ^Endpoint, c: Connection) -> ^Peer {
     return p if p != nil && peer_handle(p) == c && p.state != .Confirming else nil
 }
 
-// A peer with a handshake in a free slot. One that waits to be confirmed gives way when none is
-// free: copies of old Initiates must not keep the slots.
+// A peer with a handshake in a free slot. When none is free, one gives way that has ended with nothing
+// left to read, or else the oldest that waits to be confirmed: copies of old Initiates must not keep
+// the slots.
 @(private)
 peer_make :: proc(e: ^Endpoint) -> ^Peer {
     index, free := slice.linear_search_proc(e.slots, proc(s: Slot) -> bool { return s.peer == nil })
     if !free {
         for slot, i in e.slots {
+            if slot.peer.state == .Ended && !peer_unread(slot.peer) { index, free = i, true; break }
             if slot.peer.state != .Confirming { continue }
             if !free || slot.peer.handshake.started < e.slots[index].peer.handshake.started { index, free = i, true }
         }

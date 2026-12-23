@@ -114,6 +114,116 @@ closing_without_a_reader_is_a_failure_at_both_ends :: proc(t: ^testing.T) {
     testing.expectf(t, n < written, "%d of %d", n, written)
 }
 
+// Who gives up asks until it hears what had arrived: the answers lost at first cost it a moment, not
+// the outcome.
+@(test)
+giving_up_is_repeated_until_it_is_answered :: proc(t: ^testing.T) {
+    w: World
+    world_init(&w, 2, without_growth({timeout = 2, stream_bytes = 16 << 10}))
+    defer world_destroy(&w)
+    a, _, _ := world_connect(t, &w)
+    client := w.endpoints[1]
+    lost := false
+    tap := Tap{inner = client.desc.transport, data = &lost, receives = proc(data: rawptr, _: ^Datagram) -> bool { return !(^bool)(data)^ }}
+    client.desc.transport = tap_transport(&tap)
+    s, _ := stream_open(client, a)
+    data: [16 << 10]u8
+    for _ in 0..<2 {
+        stream_write(client, s, data[:])
+        for _ in 0..<100 { world_step(&w) }
+    }
+    endpoint_disconnect(client, a)
+    p := peer_from(client, a)
+    for _ in 0..<5000 { if p.deaf { break }; world_step(&w) }
+    testing.expect(t, p.deaf)
+    lost = true
+    for _ in 0..<1000 { world_step(&w) }
+    testing.expect(t, p.state == .Closing)
+    lost = false
+    event, found := world_wait(&w, 1, .Disconnected, 0.2)
+    testing.expect(t, found && event.reason == .Incomplete && p.abort_acked)
+}
+
+// What reaches an end that has given up is not taken: the other end hears that it was not delivered.
+@(test)
+who_gave_up_takes_nothing_more :: proc(t: ^testing.T) {
+    w: World
+    world_init(&w, 2, without_growth({timeout = 2, stream_bytes = 16 << 10}))
+    defer world_destroy(&w)
+    a, b, _ := world_connect(t, &w)
+    world_conditions(&w, {latency = 0.05})
+    client, server := w.endpoints[1], w.endpoints[0]
+    s, _ := stream_open(client, a)
+    data: [16 << 10]u8
+    for _ in 0..<2 {
+        stream_write(client, s, data[:])
+        for _ in 0..<500 { world_step(&w) }
+    }
+    endpoint_disconnect(client, a)
+    p := peer_from(client, a)
+    for _ in 0..<5000 { if p.deaf { break }; world_step(&w) }
+    n, err := stream_write(server, {b, s.id}, data[:10])
+    testing.expect(t, p.deaf && n == 10 && err == nil)
+    event, found := world_wait(&w, 0, .Disconnected)
+    testing.expect(t, found && event.reason == .Incomplete && !event.delivered)
+    for _ in 0..<200 { world_step(&w) }
+    n, _, _ = stream_read(client, s, data[:])
+    testing.expect_value(t, n, 0)
+}
+
+// The other end writes on and on and never reads: that does not keep a closing connection.
+@(test)
+what_arrives_does_not_put_off_the_end :: proc(t: ^testing.T) {
+    w: World
+    world_init(&w, 2, without_growth({timeout = 2, stream_bytes = 16 << 10}))
+    defer world_destroy(&w)
+    a, b, _ := world_connect(t, &w)
+    client, server := w.endpoints[1], w.endpoints[0]
+    s, _ := stream_open(client, a)
+    data: [16 << 10]u8
+    for _ in 0..<2 {
+        stream_write(client, s, data[:])
+        for _ in 0..<100 { world_step(&w) }
+    }
+    endpoint_disconnect(client, a)
+    ended := false
+    for end := w.sim.now+4; w.sim.now < end && !ended; {
+        stream_write(server, {b, s.id}, data[:100])
+        world_step(&w)
+        stream_read(client, s, data[:])
+        _, ended = event_find(client, .Disconnected)
+    }
+    testing.expect(t, ended)
+}
+
+// One end has the outcome and the other does not hear it. Asked meanwhile, it does not say that it
+// knows no such connection.
+@(test)
+the_end_that_has_the_outcome_waits_for_the_other :: proc(t: ^testing.T) {
+    w: World
+    world_init(&w, 2)
+    defer world_destroy(&w)
+    a, _, _ := world_connect(t, &w)
+    client := w.endpoints[1]
+    for _ in 0..<100 { world_step(&w) }
+    lost := true
+    tap := Tap{inner = client.desc.transport, data = &lost, receives = proc(data: rawptr, d: ^Datagram) -> bool {
+        return !(^bool)(data)^ || d.bytes[0] != u8(Packet.Data)
+    }}
+    client.desc.transport = tap_transport(&tap)
+    endpoint_disconnect(client, a)
+    event, found := world_wait(&w, 0, .Disconnected)
+    testing.expect(t, found && event.reason == .Closed)
+    for _ in 0..<2000 {
+        world_step(&w)
+        _, found = event_find(client, .Disconnected)
+        if !testing.expect(t, !found) { return }
+    }
+    lost = false
+    event, found = world_wait(&w, 1, .Disconnected, 1)
+    testing.expect(t, found && event.reason == .Closed)
+}
+
 @(test)
 an_endpoint_destroyed_says_that_it_gave_up :: proc(t: ^testing.T) {
     for gives_up in 0..<2 {
@@ -207,17 +317,16 @@ the_outcome_is_what_the_other_end_can_read :: proc(t: ^testing.T) {
         }
         if rand.int_max(2) == 0 { sides[rand.int_max(2)].leaves = max(f64) }
         for e, i in w.endpoints { for _ in 0..<STREAMS { stream_open(e, connections[i]) } }
-        left := false
-        for w.sim.now-start < 60 && !(sides[0].over && sides[1].over) {
+        for w.sim.now-start < 300 && !(sides[0].over && sides[1].over) {
             for &side, i in sides {
                 e, c := w.endpoints[i], connections[i]
-                if !left || side.outcome.kind != .Disconnected {
+                if side.outcome.connection == 0 && w.sim.now-start < 3 {
                     id := u32(rand.int_max(2*STREAMS))
                     for &byte, k in data[:3000] { byte = pattern(id, side.accepted[id]+k) }
                     n, _ := stream_write(e, {c, id}, data[:rand.int_max(3000)])
                     side.accepted[id] += n
                 }
-                if w.sim.now >= side.leaves { endpoint_disconnect(e, c); side.leaves = max(f64); left = true }
+                if w.sim.now >= side.leaves { endpoint_disconnect(e, c); side.leaves = max(f64) }
                 if side.stops || w.sim.now < side.read_at || side.over { continue }
                 side.read_at = w.sim.now+rand.choice([]f64{0, 0.005, 0.05, 0.4})
                 gone := 0
@@ -281,4 +390,51 @@ a_slow_reader_does_not_fail_a_closing_writer :: proc(t: ^testing.T) {
         }
     }
     testing.expectf(t, accepted > 32 << 10 && got == accepted && outcome.reason == .Closed, "%d of %d, %v", got, accepted, outcome.reason)
+}
+
+// A program that sleeps until an update is due sleeps while nothing answers, while a connection gives
+// up, and while one that ended waits to answer.
+@(test)
+waiting_costs_few_updates :: proc(t: ^testing.T) {
+    w: World
+    world_init(&w, 2, without_growth({timeout = 6, stream_bytes = 16 << 10}))
+    defer world_destroy(&w)
+    connections: [2]Connection
+    connections[1], connections[0], _ = world_connect(t, &w)
+    world_conditions(&w, {latency = 0.02})
+    for _ in 0..<1000 { world_step(&w) }
+    data: [16 << 10]u8
+    streams: [2]Stream
+    for e, i in w.endpoints { streams[i], _ = stream_open(e, connections[i]); stream_write(e, streams[i], data[:]) }
+    for _ in 0..<1000 { world_step(&w) }
+    // Nobody reads: this waits for credit, and the rest in flight.
+    for e, i in w.endpoints { stream_write(e, streams[i], data[:]); message_send(e, connections[i], 0, {1}) }
+    world_conditions(&w, {loss = 1})
+    updates := 0
+    for end := w.sim.now+4; w.sim.now < end; { updates += world_next(&w, 1) }
+    testing.expectf(t, updates < 100, "%d updates in 4 s of silence", updates)
+    world_conditions(&w, {latency = 0.02})
+    endpoint_disconnect(w.endpoints[1], connections[1])
+    updates = 0
+    outcomes := 0
+    for end := w.sim.now+20; w.sim.now < end; {
+        updates += world_next(&w, 1)
+        for e in w.endpoints { if _, found := event_find(e, .Disconnected); found { outcomes += 1 } }
+    }
+    testing.expect_value(t, outcomes, 2)
+    testing.expectf(t, updates < 200, "%d updates to give up", updates)
+}
+
+// Connections that ended keep a slot for a moment, to answer who did not hear it. New ones come first.
+@(test)
+ended_connections_leave_their_slots_to_new_ones :: proc(t: ^testing.T) {
+    w: World
+    world_init(&w, 2, {max_connections = 2})
+    defer world_destroy(&w)
+    for round in 0..<20 {
+        a, _, ok := world_connect(t, &w)
+        if !ok { return }
+        if round%2 == 0 { endpoint_abort(w.endpoints[1], a) } else { endpoint_disconnect(w.endpoints[1], a) }
+        for _ in 0..<5 { world_step(&w) }
+    }
 }

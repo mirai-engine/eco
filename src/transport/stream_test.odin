@@ -362,3 +362,64 @@ ranges_join_what_touches :: proc(t: ^testing.T) {
         for ; at < len(model); at += 1 { if model[at] { testing.fail_now(t, "nothing is lost") } }
     }
 }
+
+// Bytes that were taken as lost and only late have arrived once their acknowledgement comes, whatever
+// happens to those sent in their place, and do not go again.
+@(test)
+a_late_acknowledgement_counts :: proc(t: ^testing.T) {
+    w: World
+    world_init(&w, 2)
+    defer world_destroy(&w)
+    a, _, _ := world_connect(t, &w)
+    for _ in 0..<100 { world_step(&w) }
+    client := w.endpoints[1]
+    Held :: struct { address: Address, bytes: [PACKET_BYTES]u8, size: int }
+    held: Held
+    // The first large datagram waits here, and those after it are lost.
+    tap := Tap{inner = client.desc.transport, data = &held, sends = proc(data: rawptr, d: ^Datagram) -> bool {
+        held := (^Held)(data)
+        if len(d.bytes) < 800 { return true }
+        if held.size == 0 { held.address, held.size = d.address, copy(held.bytes[:], d.bytes) }
+        return false
+    }}
+    client.desc.transport = tap_transport(&tap)
+    s, _ := stream_open(client, a)
+    data: [900]u8
+    stream_write(client, s, data[:])
+    p := peer_from(client, a)
+    for _ in 0..<500 { world_step(&w) }
+    testing.expect(t, held.size > 0 && p.stats.bytes_resent > 0 && !peer_drained(p))
+    tap.inner.send(tap.inner.data, []Datagram{{address = held.address, bytes = held.bytes[:held.size]}})
+    for _ in 0..<5 { world_step(&w) }
+    testing.expect(t, peer_drained(p))
+    resent := p.stats.bytes_resent
+    for _ in 0..<1000 { world_step(&w) }
+    testing.expect_value(t, p.stats.bytes_resent, resent)
+    // The same with bytes before them that are still missing.
+    stream_write(client, s, data[:])
+    state := p.streams[s.id]
+    second := Record{kind = .Chunk, stream = s.id, offset = 1200, size = 600}
+    stream_resolve(client, p, second, true)
+    stream_resolve(client, p, second, false)
+    testing.expect(t, len(state.resend) == 0 && len(state.acked) == 1)
+}
+
+@(test)
+ranges_add_and_remove :: proc(t: ^testing.T) {
+    ranges: Ranges
+    defer delete(ranges)
+    model: [64]bool
+    for _ in 0..<20_000 {
+        from := rand.int_max(64)
+        to := from+1+rand.int_max(64-from)
+        adds := rand.int_max(2) == 0
+        if adds { ranges_add(&ranges, u64(from), u64(to)) } else { ranges_remove(&ranges, u64(from), u64(to)) }
+        for &there in model[from:to] { there = adds }
+        for there, i in model {
+            inside := 0
+            for r in ranges { if u64(i) >= r.from && u64(i) < r.to { inside += 1 } }
+            if !testing.expect_value(t, inside, int(there)) { return }
+        }
+        for r, i in ranges { if !testing.expect(t, r.from < r.to && (i == 0 || ranges[i-1].to < r.from)) { return } }
+    }
+}

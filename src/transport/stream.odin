@@ -6,7 +6,8 @@ import "core:slice"
 
 // A reliable stream of bytes each way. Its bytes are numbered from 0: a chunk says where its bytes
 // go, so chunks arrive in any order and a lost one is cut again to fit the next datagram. Every
-// byte sent is in one place: in flight in one datagram, waiting in resend, or acknowledged.
+// byte sent is in flight, waiting in resend, or acknowledged. One that was taken as lost and only late
+// may be acknowledged while it is in flight again, but never waits in resend then.
 //
 // The end that opened the connection opens streams 0, 2, 4... and the other 1, 3, 5...
 Stream :: struct {
@@ -38,6 +39,17 @@ ranges_add :: proc(ranges: ^Ranges, from, to: u64) {
     if end == at { inject_at(ranges, at, added); return }
     ranges[at] = added
     remove_range(ranges, at+1, end)
+}
+
+@(private)
+ranges_remove :: proc(ranges: ^Ranges, from, to: u64) {
+    for i := len(ranges)-1; i >= 0 && ranges[i].to > from; i -= 1 {
+        old := ranges[i]
+        if old.from >= to { continue }
+        ordered_remove(ranges, i)
+        if old.to > to { inject_at(ranges, i, Range{to, old.to}) }
+        if old.from < from { inject_at(ranges, i, Range{old.from, from}) }
+    }
 }
 
 // The bytes from offset `from` to `to` of a stream, at their offset modulo the size, which grows to
@@ -437,14 +449,22 @@ stream_resolve :: proc(e: ^Endpoint, p: ^Peer, r: Record, received: bool) {
         if s.reset { return }
         to := r.offset+u64(r.size)
         if !received {
-            if r.size > 0 { ranges_add(&s.resend, r.offset, to) }
-            if r.end { s.end_sent = false }
+            if r.size > 0 {
+                ranges_add(&s.resend, r.offset, to)
+                // Another datagram may have brought them.
+                ranges_remove(&s.resend, 0, s.out.from)
+                for acked in s.acked { ranges_remove(&s.resend, acked.from, acked.to) }
+            }
+            if r.end { s.end_sent = s.end_acked }
             // The end goes again with the bytes before it, or alone.
             break
         }
         s.end_acked ||= r.end
         if !p.closed { p.progress = e.now }
-        if r.size > 0 { ranges_add(&s.acked, r.offset, to) }
+        if to > s.out.from {
+            ranges_add(&s.acked, max(r.offset, s.out.from), to)
+            ranges_remove(&s.resend, r.offset, to)
+        }
         if len(s.acked) > 0 && s.acked[0].from == s.out.from {
             s.out.from = s.acked[0].to
             ordered_remove(&s.acked, 0)

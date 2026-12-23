@@ -256,7 +256,6 @@ the_keys_change_without_a_gap :: proc(t: ^testing.T) {
         jump := round*REKEY_INTERVAL-50-p.counter
         p.counter += jump
         p.tail, p.largest_acked = p.counter, p.counter
-        p.records_from += 0
         q.newest, q.last_arrival = p.counter-1, p.counter-1
         q.ack_known = p.counter
         q.bits = max(u64)

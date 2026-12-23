@@ -360,7 +360,7 @@ check_receive :: proc(e: ^Endpoint, packet: Packet, bytes: []u8, from: Address) 
     mac := mac_of(&key, bytes[:9])
     if crypto.compare_constant_time(mac[:], bytes[9:]) != 1 { e.stats.invalid += 1; return }
     if packet == .Check {
-        if e.desc.authorize.check != nil && (named == nil || named.state == .Ended) { check_send(e, from, .Unknown, salt, key) }
+        if e.desc.authorize.check != nil && (named == nil || named.state == .Ended && !named.lingers) { check_send(e, from, .Unknown, salt, key) }
         return
     }
     #partial switch named.state {

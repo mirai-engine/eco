@@ -420,7 +420,7 @@ a_link_is_shared_with_cubic :: proc(t: ^testing.T) {
             ours, theirs := f64(got), f64(cubic.delivered-before)
             share := ours/(ours+theirs)
             fmt.printfln("%.0f Mbit/s with CUBIC %s: %.0f%% is ours, the link %.0f%% used", link*8/1e6, "first" if cubic_first else "second", share*100, (ours+theirs)/link/20*100)
-            testing.expectf(t, share > 0.25 && share < 0.8, "%.0f%% is ours", share*100)
+            testing.expectf(t, share > 0.4 && share < 0.8, "%.0f%% is ours", share*100)
             testing.expect(t, ours+theirs > 0.8*link*20)
         }
     }

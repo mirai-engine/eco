@@ -28,7 +28,8 @@ stream_send_message(&e, s, bytes); stream_read_message(&e, s, buffer)
   still goes and can be read. `Closed` means that every byte of both arrived. Any other reason is a
   failure, and `delivered` says whether this end's bytes did: `Timeout` (12 s without an answer),
   `Forgotten` (it restarted, noticed in about a second), `Incomplete` (nobody read for 12 s),
-  `Aborted`. What arrived can be read afterwards, until nobody reads for 12 s: then `Expired`.
+  `Aborted`. When the path died, not delivered means not known: the last bytes may have arrived and
+  their acknowledgement not. What arrived can be read until nobody reads for 12 s: then `Expired`.
 - **Connecting:** an attempt ends in `Connect_Timeout`, `Unauthorized`, `Protocol`, `Full`, `Absent`
   or `No_Path`. A listener is silent to who lacks its public key, so a caller's text for
   `Connect_Timeout` should name both causes: it is not running or not reachable, or its key changed.

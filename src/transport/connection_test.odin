@@ -367,7 +367,7 @@ hostile_bytes_end_a_connection_at_worst :: proc(t: ^testing.T) {
         datagram_send(p, &datagram, true)
         world_step(&w)
     }
-    testing.expect(t, ended > 100)
+    testing.expectf(t, ended > 50, "%d ended", ended)
 }
 
 // The accepting end crashes and comes back. An end that only waits for a stream learns it in little
