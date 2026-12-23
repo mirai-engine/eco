@@ -129,7 +129,8 @@ Peer :: struct {
     code, code_there: u32,
     close_due, close_acked: bool,
     progress: f64, // when a byte of this end was last acknowledged, and once it closed, when one arrived
-    lingers: bool, // ended, and the Close still goes until it is acknowledged
+    lingers: bool, // ended, and the Close or the Abort still goes until it is acknowledged
+    failure: Disconnect_Reason, // of the Abort
     ended, read_time: f64,
 
     advertised, announced: Address_List, // of this end, and of the other
@@ -197,13 +198,15 @@ peer_drop :: proc(p: ^Peer, reason: Disconnect_Reason, code: u32 = 0) {
     p.state, p.lingers, p.ended, p.read_time = .Ended, reason == .Closed, p.endpoint.now, p.endpoint.now
 }
 
-// Ends the connection and tells the other end, twice as nothing repeats it.
+// Ends the connection and tells the other end, until it hears it: with that come the last
+// acknowledgements, by which it knows what it delivered.
 @(private)
 peer_fail :: proc(p: ^Peer, reason: Disconnect_Reason) {
-    abort_send(p, reason, 0)
     peer_drop(p, reason)
+    p.lingers, p.failure, p.close_due, p.close_acked = true, reason, true, false
 }
 
+// The same from an end that will not be there to repeat it.
 @(private)
 abort_send :: proc(p: ^Peer, reason: Disconnect_Reason, code: u32) {
     for _ in 0..<2 {
@@ -236,7 +239,7 @@ peer_service :: proc(p: ^Peer) -> bool {
     case .Closing:
         peer_close_when_drained(p)
         if p.closed && p.closed_there { peer_drop(p, .Closed, p.code_there); return true }
-        if now-p.progress >= e.desc.timeout { peer_fail(p, .Incomplete); return false }
+        if now-p.progress >= e.desc.timeout { peer_fail(p, .Incomplete); return true }
     case .Ended:
         p.lingers &&= !p.close_acked && now-p.ended < CLOSE_SECONDS
         if !p.lingers {
@@ -252,7 +255,7 @@ peer_service :: proc(p: ^Peer) -> bool {
     if peer_waits(p) && now-p.asked_since >= e.desc.timeout { failure = .Timeout }
     if failure != .None {
         if p.state == .Ended { p.lingers = false } else { peer_fail(p, failure) }
-        return false
+        return true
     }
     settle(p)
     return true
@@ -437,10 +440,11 @@ frames_write :: proc(p: ^Peer, w: ^Writer, small: bool) -> (extension: bool) {
         }
     }
     streams_write(p, w, small)
-    if p.close_due && room(w) >= 6 {
+    if p.close_due && room(w) >= 7 {
         p.close_due = false
-        put_u8(w, u8(Frame.Close))
-        put_number(w, u64(p.code))
+        put_u8(w, u8(Frame.Close if p.failure == .None else Frame.Abort))
+        if p.failure != .None { put_u8(w, u8(p.failure)) }
+        put_number(w, u64(p.code if p.failure == .None else 0))
         record_push(p, {kind = .Close})
     }
     return
@@ -572,7 +576,14 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
         }
         p.ack_now = true
     }
-    if aborted && p.state != .Ended { peer_drop(p, Disconnect_Reason(reason), u32(code)) }
+    if aborted {
+        if p.counter-p.tail < SENT_WINDOW-1 {
+            w := datagram_begin(p)
+            datagram_send(p, &w, true)
+        }
+        p.lingers = false
+        if p.state != .Ended { peer_drop(p, Disconnect_Reason(reason), u32(code)) }
+    }
     return true
 }
 

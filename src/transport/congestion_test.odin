@@ -1,6 +1,7 @@
 package transport
 
 import "core:fmt"
+import "core:math"
 import "core:testing"
 
 @(private)
@@ -334,4 +335,93 @@ a_small_write_goes_before_the_bulk_streams :: proc(t: ^testing.T) {
     fmt.printfln("a keystroke beside 12 bulk streams at 2 Mbit/s: +%.1f ms mean, +%.0f worst", delays_mean(delays)*1e3, delays.worst*1e3)
     testing.expect(t, delays.count > 90)
     testing.expectf(t, delays_mean(delays) < 0.035, "%.1f ms", delays_mean(delays)*1e3)
+}
+
+// A CUBIC sender (RFC 9438) with nothing but its window: datagrams of a number each, which address 2
+// echoes to address 3, over the link of endpoint 1.
+@(private)
+Cubic :: struct {
+    next, acked, recover: int,
+    seen: [1 << 14]bool, // of the last numbers
+    in_flight, window, most, k: f64,
+    epoch: f64,
+    slow_start: bool,
+    delivered: int,
+}
+
+@(private)
+cubic_step :: proc(c: ^Cubic, sim: ^Sim_Network) {
+    now := sim.now
+    buffer: [PACKET_BYTES]u8
+    one := [1]Datagram{{bytes = buffer[:]}}
+    for sim_receive(&sim.endpoints[2], one[:]) == 1 {
+        c.delivered += PACKET_BYTES
+        echo := [1]Datagram{{address_memory(3), buffer[:8]}}
+        sim_send(&sim.endpoints[2], echo[:])
+        one[0].bytes = buffer[:]
+    }
+    for sim_receive(&sim.endpoints[3], one[:]) == 1 {
+        number := int((^i64)(&buffer)^)
+        one[0].bytes = buffer[:]
+        c.seen[number%len(c.seen)] = true
+        c.in_flight -= 1
+        if c.slow_start { c.window += 1 }
+        // In this simulator nothing overtakes: what an echo passed over is lost.
+        for ; c.acked < number; c.acked += 1 {
+            if c.seen[c.acked%len(c.seen)] { continue }
+            c.in_flight -= 1
+            if c.acked < c.recover { continue } // one cut for a round trip
+            c.recover, c.slow_start = c.next, false
+            c.most, c.window, c.epoch = c.window, c.window*0.7, now
+            c.k = math.pow(c.most*0.3/0.4, 1.0/3)
+        }
+    }
+    if !c.slow_start && c.epoch > 0 { c.window = max(c.window, 0.4*math.pow(now-c.epoch-c.k, 3)+c.most) }
+    for c.in_flight < c.window {
+        (^i64)(&buffer)^ = i64(c.next)
+        c.seen[c.next%len(c.seen)] = false
+        c.next += 1
+        c.in_flight += 1
+        datagram := [1]Datagram{{address_memory(2), buffer[:]}}
+        sim_send(&sim.endpoints[1], datagram[:])
+    }
+}
+
+// Beside CUBIC, which keeps the queue of the link full, whichever comes first: a minute later both have
+// a fair part of it.
+@(test)
+a_link_is_shared_with_cubic :: proc(t: ^testing.T) {
+    for link in ([]f64{2.5e6, 12.5e6}) {
+        for cubic_first in ([2]bool{true, false}) {
+            w: World
+            world_init(&w, 2, spare = 2)
+            defer world_destroy(&w)
+            world_conditions(&w, {latency = 0.02})
+            w.sim.endpoints[1].line.conditions = {latency = 0.02, bandwidth = link, queue = 0.04}
+            a, _, _ := world_connect(t, &w)
+            s, _ := stream_open(w.endpoints[1], a)
+            data := make([]u8, 256 << 10)
+            defer delete(data)
+            cubic := new_clone(Cubic{window = 10, slow_start = true})
+            defer free(cubic)
+            got, before := 0, 0
+            start := w.sim.now
+            for w.sim.now-start < 70 {
+                now := w.sim.now-start
+                if cubic_first || now > 8 { cubic_step(cubic, &w.sim) }
+                if !cubic_first || now > 8 { for { if n, _ := stream_write(w.endpoints[1], s, data); n < len(data) { break } } }
+                if now < 50 { got, before = 0, cubic.delivered }
+                world_step(&w)
+                for event in w.endpoints[0].events {
+                    if event.kind != .Stream { continue }
+                    for { n, _ := stream_read(w.endpoints[0], event.stream, data) or_break; if n == 0 { break }; got += n }
+                }
+            }
+            ours, theirs := f64(got), f64(cubic.delivered-before)
+            share := ours/(ours+theirs)
+            fmt.printfln("%.0f Mbit/s with CUBIC %s: %.0f%% is ours, the link %.0f%% used", link*8/1e6, "first" if cubic_first else "second", share*100, (ours+theirs)/link/20*100)
+            testing.expectf(t, share > 0.25 && share < 0.8, "%.0f%% is ours", share*100)
+            testing.expect(t, ours+theirs > 0.8*link*20)
+        }
+    }
 }
