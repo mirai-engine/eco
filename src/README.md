@@ -1,7 +1,8 @@
 # ECO over Noise/UDP
 
 ECO runs on the [transport library](transport/README.md) in this repository: UDP with a
-`Noise_IK_25519_ChaChaPoly_SHA256` handshake against preconfigured X25519 public keys. The local CLI
+`Noise_IK_25519_ChaChaPoly_SHA256` handshake against preconfigured X25519 public keys, and then mixes an
+ML-KEM-768 secret into the session keys. The local CLI
 talks to a small daemon over an owner-only Unix socket. The daemon shares one authenticated connection
 across independent command, terminal, file and tunnel streams, one for each call. File transfers use
 BLAKE3. The protocol is named `eco 4`; a change that breaks the format changes the name, and computers

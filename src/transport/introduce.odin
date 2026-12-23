@@ -51,7 +51,7 @@ connection_advertise :: proc(e: ^Endpoint, c: Connection, addresses: []Address) 
 // An opener that waits asks again with each Initiate, so nothing here is sent twice for a loss.
 @(private)
 introduction_ask :: proc(p: ^Peer) {
-    c := peer_from(p.endpoint, p.handshake.coordinator)
+    c := peer_from(p.endpoint, p.coordinator)
     if c != nil && c.state == .Connected { key_send(c, .Introduce, p.key) }
 }
 
@@ -133,7 +133,7 @@ introduced :: proc(p: ^Peer, r: ^Reader) -> bool {
     if r.failed { return false }
     for slot in e.slots {
         q := slot.peer
-        if q == nil || q.state != .Connecting || q.key != key || q.handshake.coordinator != peer_handle(p) { continue }
+        if q == nil || q.state != .Connecting || q.key != key || q.coordinator != peer_handle(p) { continue }
         h := q.handshake
         if seen.kind == .None {
             if !h.introduced { h.denied = .Absent }

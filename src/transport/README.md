@@ -36,11 +36,19 @@ stream_send_message(&e, s, bytes); stream_read_message(&e, s, buffer)
   the invitation is used or over.
 - **Handshakes:** Noise IK against a pinned key. `check(peer, claim)` judges a key the handshake
   proved, and its verdict comes back sealed in the one answer: `Connected` always means accepted. The
-  accepting end asks it again and hears `Connected`, and takes data, once the client proved it is no
-  copy. It must only decide. A claim is up to 512 bytes. An empty one may be an introduction (below).
+  accepting end asks it again once the client proved it is no copy. It must only decide. A claim is up
+  to 512 bytes. An empty one may be an introduction (below).
+- **Post-quantum keys:** under the keys of Noise the two exchange a secret with ML-KEM-768 and mix it
+  into the keys of both directions before anything of the application goes. It takes one round trip
+  when connecting and nothing later: the opener hears `Connected` after two, or three when it was asked
+  for a cookie. Nothing goes earlier, as what comes before the proof could be a copy. It keeps what
+  is recorded today from who breaks X25519 later. Who the ends are still rests on X25519.
+- **Ed25519 identities:** an application that knows its users by such keys puts `identity_sign(seed,
+  endpoint_key, protocol)` in front of its claim, once made and used for every connect.
+  `identity_verify(claim, peer, protocol)` gives `check` the key that vouches for `peer`, and the rest.
 - **Invitations:** with `endpoint_invite(&e, secret, seconds)` on one end and `secret` in the connect,
-  Noise NKpsk0. It brings one connection, and the one that connects hears it a round trip later than
-  with a key, when nobody else can take it any more.
+  Noise NKpsk0. It brings one connection, and the one that connects hears it when nobody else can take
+  it any more.
 - **Flow control and memory:** a reader that stops holds back its stream only. Each stream can always
   hold `stream_bytes` (32 KiB) each way. Those read as fast as the path brings them grow into the rest
   of `peer_bytes` (20 MiB), the most that one connection can make this end hold in all, and one key
@@ -65,7 +73,7 @@ stream_send_message(&e, s, bytes); stream_read_message(&e, s, buffer)
 - **Check `event.peer` before serving a stream.** Every connection may open streams, also one that this
   end opened itself, such as the one to a coordinator.
 - **Claims are not secret for ever.** Who records a handshake and later gets the accepting end's private
-  key reads its claim. Everything after the handshake stays closed to them. Put nothing in a claim
+  key, or breaks X25519, reads its claim. Everything after the handshake stays closed to them. Put nothing in a claim
   that is still worth something then.
 - **An invitation needs a random secret of 32 bytes,** never six digits: anybody with the public key may
   try, 200 times a second in all. Wrong tries do not end an invitation, or they could end each one.
@@ -84,7 +92,7 @@ stream_send_message(&e, s, bytes); stream_read_message(&e, s, buffer)
 | --- | --- |
 | Mirai `net/` | Datagram format, acknowledgements, loss detection, roaming, cookies, rekeying, sockets, port mapping, simulator, conditioner |
 | Eco | Streams, coordinator, capability-sized claims, idle sessions |
-| `core:` | Noise (`crypto/noise`), AEGIS-128L, HKDF, containers |
+| `core:` | Noise (`crypto/noise`), ML-KEM-768, Ed25519, AEGIS-128L, HKDF, containers |
 | Published | BBR congestion control, in place of `net/`'s additive growth |
 
 Left in Mirai: objects, clocks, scope, matches, tickets, invitation codes, the frame queues between

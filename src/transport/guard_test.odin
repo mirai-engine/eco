@@ -47,6 +47,10 @@ nobody_spends_the_allowance_of_another_address :: proc(t: ^testing.T) {
         c, _ := endpoint_connect(w.endpoints[1], {peer = w.keys[0].public, addresses = {address_memory(0)}})
         connected := false
         start := w.sim.now
+        // The client pays for its own.
+        paid: Spent
+        pays: Tap
+        spent_tap(&pays, &paid, w.endpoints[1])
         for w.sim.now-start < 1 && !connected {
             for owed += f64(rate)*STEP; owed >= 1; owed -= 1 { forge(server, wrong, address_memory(1)); cost += len(wrong) }
             world_step(&w)
@@ -54,7 +58,7 @@ nobody_spends_the_allowance_of_another_address :: proc(t: ^testing.T) {
             connected = found && event.connection == c
         }
         testing.expectf(t, connected, "%d a second keep a client out", rate)
-        testing.expectf(t, spent.all < cost, "%d bytes for %d", spent.all, cost)
+        testing.expectf(t, spent.all < cost+paid.all, "%d bytes for %d", spent.all, cost+paid.all)
     }
 }
 
@@ -144,8 +148,8 @@ a_forged_retry_does_not_stop_a_connect :: proc(t: ^testing.T) {
         }}
         liar^ = tap_transport(&tap)
         endpoint_connect(w.endpoints[1], {peer = w.keys[0].public, addresses = {address_memory(2), address_memory(0)}})
-        _, found := world_wait(&w, 1, .Connected, 0.1)
-        testing.expect(t, found, "it takes a round trip, or two with a cookie")
+        _, found := world_wait(&w, 1, .Connected, 0.15)
+        testing.expect(t, found, "it takes two round trips, or three with a cookie")
     }
 }
 
@@ -161,18 +165,19 @@ an_invitation_brings_one_connection :: proc(t: ^testing.T) {
     endpoint_invite(server, secret)
     for i in 1..=2 { endpoint_connect(w.endpoints[i], {peer = w.keys[0].public, secret = secret, claim = {u8(i)}, addresses = {address_memory(0)}}) }
     heard, told, failed := 0, 0, 0
-    winner: u8
+    winner, first: u8
     for _ in 0..<2000 {
         world_step(&w)
         for event in server.events { if event.kind == .Connected { heard += 1; winner = event.data[0] } }
         for i in 1..=2 {
             for event in w.endpoints[i].events {
-                if event.kind == .Connected { told += 1; testing.expect_value(t, u8(i), winner) }
+                if event.kind == .Connected { told += 1; first = u8(i) }
                 if event.kind == .Disconnected { failed += 1; testing.expect_value(t, event.reason, Disconnect_Reason.Connect_Timeout) }
             }
         }
     }
     testing.expect_value(t, heard, 1)
+    testing.expect_value(t, first, winner)
     testing.expect_value(t, told, 1)
     testing.expect_value(t, failed, 1)
     testing.expect_value(t, try_connect(&w, {peer = w.keys[0].public, secret = secret}), Disconnect_Reason.Connect_Timeout)
@@ -208,9 +213,8 @@ what_was_withdrawn_does_not_connect :: proc(t: ^testing.T) {
                 if event.kind == .Disconnected { ended = event.reason }
             }
         }
-        // A key was accepted for this moment, and its owner finds out as after a restart.
-        testing.expect_value(t, told, c == .Key)
-        testing.expect_value(t, ended, Disconnect_Reason.Forgotten if c == .Key else .Connect_Timeout)
+        testing.expect(t, !told, "nor does the other end believe so")
+        testing.expect_value(t, ended, Disconnect_Reason.Connect_Timeout)
         testing.expect(t, server.slots[0].peer == nil)
     }
     // It counts from the next update, however long after the last one.

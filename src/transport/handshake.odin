@@ -1,6 +1,7 @@
 package transport
 
 import "core:crypto"
+import "core:crypto/mlkem"
 import "core:crypto/noise"
 import "core:encoding/endian"
 import "core:slice"
@@ -9,12 +10,16 @@ import "core:slice"
 // HANDSHAKE_INTERVAL, and the first Response that opens is the connection. The accepting end
 // answers nothing to an Initiate it cannot open. When it needs to know that an address is real it
 // answers a Retry with a cookie for it, which goes back in a copy of the same Initiate. Its connection
-// waits, Confirming, for the first datagram under its keys, and repeats the Response to every copy of
-// the Initiate from that address until then.
+// waits, Confirming, and repeats the Response to every copy of the Initiate from that address until the
+// opener has it.
 //
-// The opener waits too, Confirming, when it has only been told of an invitation, which another may
-// take first, or when the Response came from an address it never asked. It sends a Challenge, and is
-// connected once the Echo shows that the other end took it and is where the Response came from.
+// The opener then waits too, Confirming, and sends its ML-KEM key each HANDSHAKE_INTERVAL. Only who has the
+// keys of Noise can, so the accepting end now knows that it is no copy, decides for good, and answers. With
+// the answer the opener is connected, and the accepting end with the first datagram under the mixed keys.
+// To an address that it never asked and a Response came from the opener first sends a cookie, which has to
+// come back: the key takes many times the bytes of a Response.
+//
+// The keys of Noise seal only these. Each part has a nonce of its own, and every copy of it is the same.
 
 @(private) HANDSHAKE_INTERVAL :: 0.2
 @(private) CANDIDATES :: 16
@@ -28,20 +33,25 @@ Handshake :: struct {
     secret: Key,
     invited: bool,
     noise: noise.Handshake_State,
-    coordinator: Connection,
+    seed: [mlkem.DECAPSULATION_KEY_SEED_SIZE]u8,
+    unasked: bool, // the Response came from an address that has yet to be proven
     candidates: [CANDIDATES]Address,
     candidate_count: int,
     given: int, // of the candidates, those the application named; a coordinator named the rest
     denied: Disconnect_Reason, // why one refused, should nobody accept
     introduced: bool, // the coordinator said where the peer is
     retried: bit_set[0..<CANDIDATES], // in this interval
-    // The Initiate, or the Response at the accepting end; ephemeral is of the Initiate.
+    secure: Secure, // the keys of Noise
+    // The Initiate and then the ML-KEM key; at the accepting end the Response, that key as it comes, and the
+    // answer to it. ephemeral is of the Initiate.
     message: [PACKET_BYTES]u8,
     size: int,
     ephemeral: Key,
     // Accepting end
     invitation: u32, // the one it came with, zero for a key
     proven: bool, // the allowance that this one took from
+    halves: bit_set[0..<2; u8], // of the key, that came
+    agreed: bool, // the answer went: only the first datagram is missing
 }
 
 Connect_Desc :: struct {
@@ -72,11 +82,11 @@ endpoint_connect :: proc(e: ^Endpoint, desc: Connect_Desc) -> (Connection, Error
     // The slot is part of it, so that an answer finds the attempt without a search.
     crypto.rand_bytes(([^]u8)(&p.salt)[:8])
     p.salt = p.salt &~ 0xffff | u64(p.index)
-    h.secret, h.invited, h.coordinator = desc.secret, desc.secret != {}, desc.coordinator
+    h.secret, h.invited, p.coordinator = desc.secret, desc.secret != {}, desc.coordinator
     h.claim_size = copy(h.claim[:], desc.claim)
     for address in desc.addresses { candidate_add(h, address) }
     h.given = h.candidate_count
-    if h.candidate_count == 0 && h.coordinator == 0 || !initiate_write(p) {
+    if h.candidate_count == 0 && p.coordinator == 0 || !initiate_write(p) {
         peer_free(p)
         return 0, .Invalid
     }
@@ -164,7 +174,7 @@ handshake_service :: proc(p: ^Peer) -> bool {
     }
     if p.opened && e.now >= h.next {
         h.next = e.now+HANDSHAKE_INTERVAL
-        if p.state == .Confirming { challenge_send(p, p.address, 0); return true }
+        if p.state == .Confirming { kem_send(p); return true }
         h.retried = {}
         introduction_ask(p)
         initiate_send(p)
@@ -225,7 +235,7 @@ response_receive :: proc(p: ^Peer, bytes: []u8, from: Address) {
     defer noise.handshake_reset(&state)
     payload: [1+SETUP_BYTES+ADDRESS_BYTES]u8
     _, status := noise.handshake_read_message(&state, bytes[9:], payload[:])
-    if status != .Handshake_Complete || !noise_keys(&state, &p.secure, true) { e.stats.invalid += 1; return }
+    if status != .Handshake_Complete || !noise_keys(&state, &h.secure, true) { e.stats.invalid += 1; return }
     r := Reader{rest = payload[:]}
     if verdict := take_u8(&r); verdict != 0 {
         peer_drop(p, .Full if Disconnect_Reason(verdict) == .Full else .Unauthorized)
@@ -234,28 +244,100 @@ response_receive :: proc(p: ^Peer, bytes: []u8, from: Address) {
     take_setup(&r, p)
     p.observed = take_address(&r)
     p.address = from
-    peer_begin(p)
-    if h.invited || !slice.contains(h.candidates[:h.candidate_count], from) {
-        p.state, h.next = .Confirming, e.now
-        return
-    }
-    peer_connected(p, nil)
-    p.ping = true // the other end waits for a datagram under the keys
+    h.unasked = !slice.contains(h.candidates[:h.candidate_count], from)
+    crypto.rand_bytes(h.seed[:])
+    kem_public(h.seed[:], h.message[:KEM_PUBLIC])
+    p.state, h.next = .Confirming, e.now
 }
 
-// The first frame of a datagram for an opener that waits. Anything else waits with it: the other end
-// sends it again.
+// Writes one part under the keys of Noise and returns its size.
 @(private)
-echo_confirms :: proc(p: ^Peer, body: []u8) -> bool {
-    r := Reader{rest = body}
-    if take_u8(&r) != 0 {
-        take_bytes(&r, 6)
-        take_bytes(&r, int(take_u16(&r)))
+kem_seal :: proc(p: ^Peer, out: []u8, part: u8, body: []u8) -> int {
+    w := Writer{buffer = out}
+    put_u8(&w, u8(Packet.Kem))
+    put_u16(&w, p.remote)
+    put_u8(&w, part)
+    put_bytes(&w, body)
+    secure_seal(&p.handshake.secure, u64(part), out[:KEM_HEADER], out[KEM_HEADER:w.used], out[w.used:][:TAG_BYTES])
+    return w.used+TAG_BYTES
+}
+
+@(private)
+kem_cookie :: proc(p: ^Peer) -> [8]u8 { return transmute([8]u8)u64le(address_hash(&p.endpoint.guard, p.address, ~p.salt)) }
+
+@(private)
+kem_send :: proc(p: ^Peer) {
+    e, h := p.endpoint, p.handshake
+    if h.unasked {
+        cookie := kem_cookie(p)
+        transport_send(e, p.address, kem_seal(p, outgoing(e), KEM_PROBE, cookie[:]))
+        return
     }
-    if Frame(take_u8(&r)) != .Echo || !echo_proves(p, take_bytes(&r, PROOF_BYTES), p.address) { return false }
-    peer_connected(p, nil)
-    p.elsewhere = {}
+    for part in 0..<2 { transport_send(e, p.address, kem_seal(p, outgoing(e), u8(part), h.message[part*KEM_HALF:][:KEM_HALF])) }
+}
+
+@(private)
+kem_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
+    index := int(bytes[1]) | int(bytes[2]) << 8 if len(bytes) > KEM_HEADER+TAG_BYTES else len(e.slots)
+    p := e.slots[index].peer if index < len(e.slots) else nil
+    if p == nil || p.state != .Confirming { e.stats.invalid += 1; return }
+    h, part, end := p.handshake, bytes[3], len(bytes)-TAG_BYTES
+    body := bytes[KEM_HEADER:end]
+    if part > KEM_PROBE || !secure_open(&h.secure, u64(part), bytes[:KEM_HEADER], body, bytes[end:]) { e.stats.invalid += 1; return }
+    if p.opened {
+        cookie := kem_cookie(p)
+        if part == KEM_PROBE && h.unasked && string(body) == string(cookie[:]) { h.unasked, h.next = false, e.now }
+        if part == 0 && !h.unasked && len(body) == KEM_CIPHERTEXT+MAC_BYTES { kem_finish(p, body) }
+        return
+    }
+    if part == KEM_PROBE {
+        if len(body) == size_of(u64) { transport_send(e, from, kem_seal(p, outgoing(e), KEM_PROBE, body)) }
+        return
+    }
+    if len(body) != KEM_HALF { e.stats.invalid += 1; return }
+    if !h.agreed {
+        h.size = 0 // the opener has the Response
+        copy(h.message[int(part)*KEM_HALF:], body)
+        h.halves += {int(part)}
+        if card(h.halves) < 2 || !kem_answer(p) { return }
+    } else if part == 0 { return } // both halves come again, and one answer goes
+    send_copy(e, from, h.message[:h.size])
+}
+
+// The whole key is there. False: the peer is gone.
+@(private)
+kem_answer :: proc(p: ^Peer) -> bool {
+    h := p.handshake
+    secret: [mlkem.SHARED_SECRET_SIZE]u8
+    defer crypto.zero_explicit(&secret, len(secret))
+    answer: [KEM_CIPHERTEXT+MAC_BYTES]u8
+    public, ciphertext := h.message[:KEM_PUBLIC], answer[:KEM_CIPHERTEXT]
+    if !mlkem.encaps(mlkem.Parameters.ML_KEM_768, public, secret[:], ciphertext) { peer_free(p); return false }
+    handshake_confirm(p) or_return
+    p.secure = h.secure
+    proof := secure_mix(&p.secure, secret[:], public, ciphertext, false)
+    copy(answer[KEM_CIPHERTEXT:], proof[:])
+    h.size = kem_seal(p, h.message[:], 0, answer[:])
+    h.agreed = true
     return true
+}
+
+// ML-KEM makes a secret of any ciphertext, so one that is not what the other end meant shows in the proof.
+// It changes nothing, and the attempt goes on.
+@(private)
+kem_finish :: proc(p: ^Peer, answer: []u8) {
+    h := p.handshake
+    secret: [mlkem.SHARED_SECRET_SIZE]u8
+    mixed := h.secure
+    defer { crypto.zero_explicit(&secret, len(secret)); crypto.zero_explicit(&mixed, size_of(Secure)) }
+    ciphertext := answer[:KEM_CIPHERTEXT]
+    if !kem_open(h.seed[:], ciphertext, secret[:]) { return }
+    proof := secure_mix(&mixed, secret[:], h.message[:KEM_PUBLIC], ciphertext, true)
+    if crypto.compare_constant_time(proof[:], answer[KEM_CIPHERTEXT:]) != 1 { p.endpoint.stats.invalid += 1; return }
+    p.secure = mixed
+    peer_begin(p)
+    peer_connected(p, nil)
+    p.ping = true // the other end waits for a datagram under the keys
 }
 
 @(private)
@@ -305,7 +387,7 @@ initiate_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     for slot in e.slots {
         p := slot.peer
         if p == nil || p.state != .Confirming || p.opened || p.handshake.ephemeral != ephemeral { continue }
-        if p.address == from { send_copy(e, from, p.handshake.message[:p.handshake.size]); return }
+        if p.address == from { if p.handshake.halves == {} { send_copy(e, from, p.handshake.message[:p.handshake.size]) }; return }
         // Each address has keys of its own, so whoever uses them got the Response there. A copy from
         // another one costs a slot only when it is real.
         if !proven { retry_send(e, from, salt); return }
@@ -350,7 +432,7 @@ initiate_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     put_u8(&w, u8(Packet.Response))
     put_u64(&w, salt)
     _, status = noise.handshake_write_message(&state, answer[:], message[w.used:])
-    if status != .Handshake_Complete || p != nil && !noise_keys(&state, &p.secure, false) {
+    if status != .Handshake_Complete || p != nil && !noise_keys(&state, &p.handshake.secure, false) {
         if p != nil { peer_free(p) }
         return
     }
@@ -381,11 +463,17 @@ handshake_confirm :: proc(p: ^Peer) -> bool {
         return false
     }
     if h.invitation != 0 { endpoint_invite(e, {}) }
-    kept := slice.clone(claim, e.allocator)
+    return true
+}
+
+// The first datagram under the mixed keys came.
+@(private)
+handshake_complete :: proc(p: ^Peer) {
+    e, h := p.endpoint, p.handshake
+    kept := slice.clone(h.claim[:h.claim_size], e.allocator)
     append(&e.claims, kept)
     peer_begin(p)
     peer_connected(p, kept)
-    return true
 }
 
 // Whether one more connection may come with this key. Those of an invitation have none, and each was
@@ -396,7 +484,7 @@ key_has_room :: proc(e: ^Endpoint, key: Key) -> bool {
     count := 0
     for slot in e.slots {
         p := slot.peer
-        if p == nil || p.opened || p.key != key || p.state == .Confirming || p.state == .Ended && !peer_unread(p) { continue }
+        if p == nil || p.opened || p.key != key || p.state == .Confirming && !p.handshake.agreed || p.state == .Ended && !peer_unread(p) { continue }
         count += 1
     }
     return count < e.desc.max_per_key

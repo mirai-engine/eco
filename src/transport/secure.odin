@@ -3,8 +3,10 @@ package transport
 import "core:crypto"
 import "core:crypto/aegis"
 import "core:crypto/ecdh"
+import "core:crypto/ed25519"
 import "core:crypto/hkdf"
 import "core:crypto/hmac"
+import "core:crypto/mlkem"
 import "core:crypto/noise"
 import "core:crypto/sha2"
 import "core:crypto/siphash"
@@ -21,6 +23,12 @@ import "core:encoding/endian"
 // told of a connection has been accepted. The message can be recorded and sent again, so the
 // accepting end reports nothing and takes no data until a datagram under the keys of the connection
 // shows that its sender holds them.
+//
+// Under the keys of Noise the two then exchange a secret with ML-KEM-768, whose key is too large for the
+// first datagram, and mix it into both keys before anything of the application goes: who records it all
+// and breaks X25519 one day still reads nothing but the claim.
+//
+//     Kem      -> the encapsulation key, in two datagrams     <- the ciphertext, and a proof of the secret
 //
 // Every datagram is then sealed with AEGIS-128L, on the AES instructions of the processor. There is
 // a key per direction and the counter of the datagram is the nonce. The key of a direction is the
@@ -44,7 +52,7 @@ Authorize :: struct {
 
 @(private) NOISE_IK :: "Noise_IK_25519_ChaChaPoly_SHA256"
 @(private) NOISE_NK :: "Noise_NKpsk0_25519_ChaChaPoly_SHA256"
-@(private) TRANSPORT_VERSION :: 2 // of everything both ends must agree on in this package
+@(private) TRANSPORT_VERSION :: 3 // of everything both ends must agree on in this package
 @(private) TAG_BYTES :: aegis.TAG_SIZE_128
 @(private) MAC_BYTES :: 16
 @(private) PROLOGUE_BYTES :: 17 // type, salt, protocol
@@ -55,6 +63,12 @@ Authorize :: struct {
 @(private) INITIATE_LEAST :: INITIATE_HEADER+KEY_BYTES+SETUP_BYTES+TAG_BYTES+MAC_BYTES
 #assert(RESPONSE_BYTES <= INITIATE_LEAST) // a made-up sender gains nothing
 @(private) COOKIE_SECONDS :: 10
+@(private) KEM_HEADER :: 4 // type, slot of the receiver, part
+@(private) KEM_PUBLIC :: 1184
+@(private) KEM_CIPHERTEXT :: 1088
+@(private) KEM_HALF :: KEM_PUBLIC/2
+@(private) KEM_PROBE :: 2 // the part after the two halves: a cookie, for an address that was never asked
+#assert(KEM_HEADER+KEM_CIPHERTEXT+MAC_BYTES+TAG_BYTES <= PACKET_BYTES)
 @(private) REKEY_INTERVAL :: u64(1) << 24
 
 // The accepting end computes HANDSHAKE_RATE key exchanges a second, and once it ran out asks for
@@ -174,6 +188,83 @@ noise_keys :: proc(hs: ^noise.Handshake_State, s: ^Secure, initiator: bool) -> b
         aegis.init(&cipher.aead, cipher.key[:aegis.KEY_SIZE_128L])
     }
     return true
+}
+
+// Replaces the keys of Noise by those that also take the secret of ML-KEM. Each direction has its own, so
+// the proof, which the opener compares, is of the one that only the accepting end sends with.
+@(private)
+secure_mix :: proc(s: ^Secure, secret, public, ciphertext: []u8, opener: bool) -> (proof: [MAC_BYTES]u8) {
+    info: [20+32]u8
+    label := copy(info[:], "eco transport kem 1 ")
+    ctx: sha2.Context_256
+    sha2.init_256(&ctx)
+    sha2.update(&ctx, public)
+    sha2.update(&ctx, ciphertext)
+    sha2.final(&ctx, info[label:])
+    for cipher in ([2]^Cipher{&s.send, &s.receive}) {
+        mixed: Key
+        hkdf.extract_and_expand(.SHA256, cipher.key[:], secret, info[:], mixed[:])
+        cipher^ = {key = mixed}
+        aegis.init(&cipher.aead, cipher.key[:aegis.KEY_SIZE_128L])
+        crypto.zero_explicit(&mixed, KEY_BYTES)
+    }
+    hkdf.expand(.SHA256, s.receive.key[:] if opener else s.send.key[:], transmute([]u8)string("eco transport kem proof"), proof[:])
+    return
+}
+
+// The encapsulation key of the opener comes from a seed, which is all it keeps until the answer.
+@(private)
+kem_public :: proc(seed, public: []u8) {
+    key: mlkem.Decapsulation_Key
+    defer mlkem.decapsulation_key_clear(&key)
+    ensure(mlkem.decapsulation_key_set_bytes(&key, .ML_KEM_768, seed))
+    mlkem.decapsulation_key_encaps_bytes(&key, public)
+}
+
+@(private)
+kem_open :: proc(seed, ciphertext, secret: []u8) -> bool {
+    key: mlkem.Decapsulation_Key
+    defer mlkem.decapsulation_key_clear(&key)
+    return mlkem.decapsulation_key_set_bytes(&key, .ML_KEM_768, seed) && mlkem.decaps(&key, ciphertext, secret)
+}
+
+// An application that knows its users by Ed25519 keys puts this in front of its claim: the public key and
+// its signature over the X25519 key of the endpoint, which the handshake proves. It holds for that key
+// and protocol until the application says otherwise, so it is made once.
+IDENTITY_BYTES :: ed25519.PUBLIC_KEY_SIZE+ed25519.SIGNATURE_SIZE
+
+// private is the Ed25519 seed. False: it is not usable.
+identity_sign :: proc(private, endpoint: Key, protocol: string) -> (identity: [IDENTITY_BYTES]u8, ok: bool) {
+    private := private
+    key: ed25519.Private_Key
+    defer ed25519.private_key_clear(&key)
+    defer crypto.zero_explicit(&private, KEY_BYTES)
+    if !ed25519.private_key_set_bytes(&key, private[:]) { return }
+    message := identity_message(endpoint, protocol)
+    ed25519.private_key_public_bytes(&key, identity[:KEY_BYTES])
+    ed25519.sign(&key, message[:], identity[KEY_BYTES:])
+    return identity, true
+}
+
+// For Authorize.check and the Connected event: who vouches for peer, and the claim behind it. Not ok: nobody
+// does. One that came with an invitation has proved no key that could be vouched for.
+identity_verify :: proc(claim: []u8, peer: Key, protocol: string) -> (identity: Key, rest: []u8, ok: bool) {
+    if len(claim) < IDENTITY_BYTES || peer == {} { return }
+    key: ed25519.Public_Key
+    if !ed25519.public_key_set_bytes(&key, claim[:KEY_BYTES]) { return }
+    message := identity_message(peer, protocol)
+    if !ed25519.verify(&key, message[:], claim[KEY_BYTES:IDENTITY_BYTES]) { return }
+    copy(identity[:], claim)
+    return identity, claim[IDENTITY_BYTES:], true
+}
+
+@(private)
+identity_message :: proc(endpoint: Key, protocol: string) -> (message: [32+8+KEY_BYTES]u8) {
+    endpoint := endpoint
+    copy(message[:32], "eco transport identity 1")
+    endian.unchecked_put_u64le(message[32:], protocol_hash(protocol))
+    copy(message[40:], endpoint[:])
+    return
 }
 
 @(private)

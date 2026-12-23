@@ -1,6 +1,7 @@
 package transport
 
 import "core:fmt"
+import "core:math/rand"
 import "core:testing"
 
 @(private)
@@ -45,7 +46,9 @@ load_run :: proc(t: ^testing.T, load: Load) -> (result: Load_Result) {
     world_conditions(&w, {latency = load.rtt/2, loss = f32(load.loss), jitter = load.jitter, bandwidth = bandwidth, queue = load.queue})
     sender, receiver := w.endpoints[1], w.endpoints[0]
     c, _, _ := world_connect(t, &w)
-    // No counter is skipped, as that is random and would change which datagrams the network loses.
+    // What the network loses does not depend on how many datagrams the handshake took, nor on a skipped
+    // counter, as that is random.
+    for &endpoint, i in w.sim.endpoints { rand.reset(5+u64(i)*7919, rand.xoshiro256_random_generator(&endpoint.line.random)) }
     for e in w.endpoints { e.slots[0].peer.skip = max(u64) }
     bulk, _ := stream_open(sender, c)
     small, _ := stream_open(sender, c)

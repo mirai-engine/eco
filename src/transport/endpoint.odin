@@ -326,7 +326,7 @@ peer_make :: proc(e: ^Endpoint) -> ^Peer {
     if !free {
         for slot, i in e.slots {
             if slot.peer.state == .Ended && !peer_unread(slot.peer) { index, free = i, true; break }
-            if slot.peer.state != .Confirming { continue }
+            if slot.peer.state != .Confirming || slot.peer.handshake.agreed { continue }
             if !free || slot.peer.handshake.started < e.slots[index].peer.handshake.started { index, free = i, true }
         }
         if !free { return nil }
@@ -352,6 +352,7 @@ packet_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     case .Data: data_receive(e, bytes, from)
     case .Initiate, .Invited, .Response, .Retry, .Denied: handshake_receive(e, packet, bytes, from)
     case .Check, .Unknown: check_receive(e, packet, bytes, from)
+    case .Kem: kem_receive(e, bytes, from)
     case .Punch:
     case: e.stats.invalid += 1
     }

@@ -154,6 +154,7 @@ Peer :: struct {
 
     advertised, announced: Address_List, // of this end, and of the other
     addresses_due: bool,
+    coordinator: Connection, // that introduced the two, should there be one
     introduces: bool, // the application chose it as a coordinator
     announces: bool,  // it chose this end as one
     introductions: [INTRODUCTIONS]Introduction, // that it asked for last
@@ -580,7 +581,10 @@ data_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     if len(bytes) < DATA_HEADER+1+TAG_BYTES { e.stats.invalid += 1; return }
     index := int(bytes[3]) | int(bytes[4]) << 8
     p := e.slots[index].peer if index < len(e.slots) else nil
-    if p == nil || p.state == .Connecting || p.state == .Ended && !p.lingers { e.stats.invalid += 1; return }
+    if p == nil || p.state == .Connecting || p.state == .Confirming && !p.handshake.agreed || p.state == .Ended && !p.lingers {
+        e.stats.invalid += 1
+        return
+    }
     // The counter nearest to the newest that has these low bits.
     counter := p.newest+u64(i64(i16(u16(bytes[1]) | u16(bytes[2]) << 8-u16(p.newest))))
     end := len(bytes)-TAG_BYTES
@@ -590,7 +594,7 @@ data_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
         return
     }
     // Whoever holds the keys got them where the Response went, so that address is proven.
-    if p.state == .Confirming && !(echo_confirms(p, body) if p.opened else handshake_confirm(p)) { return }
+    if p.state == .Confirming { handshake_complete(p) }
     p.stats.packets_received += 1
     p.stats.bytes_received += u64(len(bytes))
     if from == p.address { p.here = max(p.here, counter) }
