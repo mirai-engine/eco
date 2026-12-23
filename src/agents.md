@@ -4,9 +4,40 @@
 
 Run T3 Code on the project computer and use existing CLI sign-ins on a second computer.
 This preview supports `codex`, `claude` and `agy`. T3 launches a local ACP command. The
-command opens an authenticated Eco stream to the agent computer. Project tools return over
-a second authenticated connection to a **named share on the project computer**. Each
-direction reuses Eco's client daemon. There is no project mount or sync step.
+command opens an authenticated Eco stream to the agent computer. The provider CLI runs there,
+and every project tool and MCP server runs **on the project computer**, in the folder that each
+T3 thread has open. There is no project mount or sync step.
+
+## Quick start: lend a whole account
+
+Esteban lends the agents of his computer to Tomas. After [pairing](#permissions) the computers,
+one direction is enough, each one runs one command.
+
+```sh
+# On Esteban's computer. The name is the one his Eco shows for Tomas's device.
+eco --host tomas agents allow claude codex agy
+
+# On Tomas's computer
+eco --host esteban t3 add
+```
+
+T3 Code on Tomas's computer now has **Claude · esteban**, **Codex · esteban** and
+**Antigravity · esteban**. They work in any project or worktree there, with these features.
+
+| Feature | Notes |
+| --- | --- |
+| Any folder | Each thread works in its own folder. No share or return connection is needed. |
+| Images | In prompts, and `eco_read_image` for PNG, JPEG, WebP and GIF files of the project. Codex and Claude only. |
+| Long commands | 5 minutes by default, up to 60 when the agent asks for it with `timeout_ms`. **Stop** ends the command and all it started. |
+| MCP servers of T3 Code | Including its own, so the agent can delegate to other providers, worktrees and linked computers. |
+| Resume | After a lost connection, a stopped turn or a restart of T3 Code. |
+
+If two devices use the same name, or a device that paired in one direction chose another one,
+`agents allow` prints the paired devices. Its public key also works after `--host`.
+Add `--for 12h`, `1d` or `1w` for a temporary permission, and `agents revoke` ends it.
+
+To limit the agents to one shared folder that Eco itself enforces, use `--share` as described
+in [One shared folder](#one-shared-folder).
 
 ## Requirements
 
@@ -34,8 +65,14 @@ select **Enter code**, type the eight characters and choose **Connect**. Compare
 verification digits on both screens before selecting **Pair both ways** on the project
 computer. You can also pair by IP address. For these examples, `casa` is the agent computer's alias on the project
 computer. `mac` is the project computer's alias on the agent computer. Substitute the actual
-aliases. Both directions must use the saved server keys and pins. Check the two `whoami`
-outputs. Each `identity` must equal the other computer's `peer`.
+aliases. With `--share`, both directions must use the saved server keys and pins. Check the two
+`whoami` outputs. Each `identity` must equal the other computer's `peer`.
+
+### One shared folder
+
+The rest of this section is only for `--share`. There the tools go through a second connection,
+from the agent computer to a named share of the project computer. That needs pairing in both
+directions and a folder grant. Requests from Eco Control always name a folder.
 
 On the **project computer**, check the connection and add a share if needed.
 
@@ -112,8 +149,8 @@ you select a duration for all three CLIs and usage reporting. Set **Its folder**
 For specific providers use `eco --host mac --share mirai agents allow --for 1d --no-usage codex claude`.
 The CLI's `--for` accepts `12h`, `1d`, `1w` or `always`. Omitting it retains the original
 permanent CLI grant. Omitting `--no-usage` enables limits. Each manual grant replaces the
-previous policy for this guest. An empty folder or omitted `--share` applies to **all**
-its allowed reverse shares. An interactive request always specifies a folder.
+previous policy for this guest. An empty folder or omitted `--share` lets it use the agents on
+**any** of its folders. An interactive request always specifies a folder.
 `eco access list` shows saved
 `agents` records including expired ones. No agent access exists by default.
 
@@ -127,11 +164,12 @@ eco --host casa usage
 
 ## T3 Code
 
-After approval choose **Devices → casa → Add to T3 Code**, or run
-`eco --host casa --share mirai t3 add`. `--share` is optional when the approval names a folder.
+After approval choose **Devices → casa → Add to T3 Code**, or run `eco --host casa t3 add`.
+When the approval names a folder, the entries are limited to it. Otherwise they work in any
+folder, and `--share mirai` limits them to one.
 Eco adds one provider per installed agent, for example **Codex · casa**, to
 `~/.t3/userdata/settings.json` (or `T3CODE_HOME`). T3 Code picks up the change without a restart.
-Open the shared folder as the project in T3 Code.
+With a named folder, open that one as the project in T3 Code.
 
 - Eco changes only the entries it added. Your names, colors and on/off choices survive **Update
   T3 Code**. The previous file is kept as `ECO_HOME/t3-settings.backup.json`.
@@ -150,22 +188,44 @@ without shell quoting. Create one entry for each provider you want.
 
 | Display name | Arguments in order |
 | --- | --- |
-| Eco · Codex · casa | `--host` `casa` `--share` `mirai` `acp` `codex` |
-| Eco · Claude · casa | `--host` `casa` `--share` `mirai` `acp` `claude` |
-| Eco · Antigravity · casa | `--host` `casa` `--share` `mirai` `acp` `agy` |
+| Eco · Codex · casa | `--host` `casa` `acp` `codex` |
+| Eco · Claude · casa | `--host` `casa` `acp` `claude` |
+| Eco · Antigravity · casa | `--host` `casa` `acp` `agy` |
 
-Choose the model in T3. Start with **Supervised**. Eco requests permission for each edit
-and command. T3 can answer automatically in other permission modes. Use the exact project
-root shared as `mirai`. T3 can probe available models in a temporary directory, but Eco
-checks the folder, local permission and device identity before sending a prompt and
-before approving each tool. A worktree in another directory needs its own named share
-and matching command.
+For one shared folder, add `--share` and `mirai` before `acp`.
 
-The adapter supports ACP v1 over stdio, model selection, text prompts, streamed updates,
-permissions, cancellation and session close. The T3 client negotiates v1 from its v2 probe.
-It does not forward client MCP servers, load past native conversations or pass image prompts.
-Canceling a turn closes the remote worker. A later prompt reconnects with fresh provider
-context. No command is automatically replayed after an interruption.
+Choose the model in T3. Start with **Supervised**. Eco requests permission for each edit,
+command and MCP call. T3 can answer automatically in other permission modes. Reading and
+listing files inside the folder needs no approval. Eco checks the folder and the device
+identity before sending a prompt and before each tool. With `--share`, it also checks the
+grant and requires the exact root of that share, so a worktree needs its own share.
+
+The adapter supports ACP v1 over stdio: model selection, text and image prompts, streamed
+updates, permissions, MCP servers over stdio and HTTP, cancellation, `session/load` and session
+close. The T3 client negotiates v1 from its v2 probe. No command is automatically replayed
+after an interruption.
+
+### MCP servers
+
+Eco starts the MCP servers that T3 Code configures for a thread on the project computer, and
+stops them with the session. The agent computer receives the name, description and input schema
+of each tool, never a command, address, header, token or environment variable. The
+agent calls them as `mcp_SERVER_TOOL`, for example `mcp_t3-code_delegate_task`. Eco asks T3 for
+permission, calls the server here and returns its text and images. A call can take up to an
+hour. A server that does not start is reported in T3's log for the provider and left out.
+Up to 256 tools and 2 MiB of definitions fit in a session.
+
+### Conversations
+
+The agent computer keeps each conversation in `ECO_HOME/agent-sessions/`, in a folder for
+the verified key of the device. No other device can open it. Eco deletes those not used for 30 days
+and keeps up to 100 per device. **Revoking the agents or removing the device deletes them all.**
+
+- Claude Code resumes its own session. It keeps the transcript under its configuration folder,
+  in a project of its own for each conversation, and Eco deletes it with the rest.
+- Codex and Antigravity start a new isolated thread that receives the earlier messages, up to
+  300 kB from the most recent ones, with long tool results shortened. Codex cannot
+  resume a saved thread without giving it the shell of the agent computer, so Eco never does.
 
 ## Subscription limits
 
@@ -201,29 +261,46 @@ file contents and tool output can reach the other computer and the model service
 CLIs can update caches, logs, session history or their own sign-in state there.
 
 The fixed agent operation accepts no executable, shell arguments or environment from the
-peer. Each provider starts in its own temporary directory. The five project tools are
-`eco_list`, `eco_read`, `eco_write`, `eco_edit` and `eco_run`. Text files and command output
-are limited to 128 KiB, prompts to 512 KiB and commands to 120 seconds. Edits require a
-single exact match. An edit is a read followed by a write. Avoid concurrent edits to the
-same file. [Scoped execution](README.md#scoped-execution-and-gpu-access) still applies.
+peer. Each provider starts in a private directory of its own, without the instructions, MCP
+servers or tools of the owner. The project tools are `eco_list`, `eco_read`, `eco_read_image`,
+`eco_write`, `eco_edit` and `eco_run`. None of them runs on the agent computer.
+
+| Limit | Value |
+| --- | --- |
+| Text file, page or MCP result | 480 KiB. `offset` and `limit` read a larger file by lines. |
+| Command output | The first 32 KiB and the last 96 KiB |
+| Text of a prompt | 512 KiB, 180 kB with Antigravity |
+| Images | 10 MiB each, 16 MiB per prompt or result |
+| Command time | 5 minutes, or `timeout_ms` up to 60 minutes |
+
+Without `--share`, file tools follow links and refuse any path that leads out of the folder of
+the thread. A command is **not** limited to that folder. It runs as your user, like one of a local
+agent, so review it or choose the permission mode of T3 accordingly. On Windows it needs Git
+Bash. With `--share`, [scoped execution](README.md#scoped-execution-and-gpu-access) applies.
+
+While a tool runs, its computer says so every 15 seconds. After two minutes of silence the other one
+gives up. Edits require a single exact match. An edit is a read followed by a write. Avoid
+concurrent edits to the same file.
 
 - Codex must acknowledge `isolatedDynamicTools` before the worker sends the prompt.
-  The app-server receives only the five dynamic tools and an empty environment list.
+  The app-server receives only Eco's dynamic tools and an empty environment list.
 - Claude Code runs in restricted mode with built-in tools disabled and one in-process
-  MCP server. Its tools use the same five operations.
+  MCP server with the same tools, also when it resumes.
 - Antigravity is **experimental**. Eco uses a temporary primary agent with only the
   `finish` tool for returning structured decisions, strict permissions and deny rules.
   It checks the startup profile, mode, schema and directory and stops on reported
   native actions. The CLI can advertise its general tool registry even when the
   profile is restricted. This is a
   policy boundary inside the CLI. The CLI runs under the agent computer's user account.
-  Start a fresh session to change the Antigravity model.
+  Start a fresh session to change the Antigravity model. Its headless mode takes only text.
+  Images would need a tool that reads files of the agent computer, so Eco refuses them.
 
 Run `python3 -B src/agents_test.py -v` after building on macOS or Linux. The suite uses
 real loopback listeners and simulated providers. `python3 -B src/agents_cli_test.py` is an
-optional compatibility check with all three executables installed. It uses disposable homes,
-local model responses for Codex and Claude, and a startup check for Antigravity. CLI versions
-tested on Apple Silicon were Codex 0.179.0, Claude Code 2.1.353 and Antigravity 1.6.1.
+optional compatibility check with all three executables installed. It uses disposable homes and
+local model responses to check the tools that each CLI offers, that it reads no personal
+instructions, MCP, images, cancellation and resume. CLI versions tested on Apple Silicon were
+Codex 0.179.0, Claude Code 2.1.357 and Antigravity 1.6.3.
 With Node.js and an installed T3 checkout, run
 `python3 -B src/agents_t3_test.py /path/to/t3code` to verify the ACP client and HTTP
 quota schema against the simulated providers. This leaves T3 settings untouched.

@@ -1,8 +1,40 @@
 # Usá tus agentes de otra PC en T3 Code
 
 Esta versión de prueba deja T3 Code y el proyecto en tu Mac. La otra PC ejecuta los
-programas que ya tienen sesión iniciada. Para empezar, usá una carpeta de prueba con un
-archivo de texto. Una vez que verifiques las dos direcciones, podés habilitar Mirai.
+programas que ya tienen sesión iniciada. Los archivos, los comandos y los servidores MCP
+siempre se usan en tu Mac.
+
+## Lo más corto: que un amigo te preste su cuenta
+
+Esteban te presta los agentes de su PC para usarlos en **cualquier carpeta** de la tuya.
+Primero vinculen las dos PCs como indica el [punto 2](#2-conectá-las-dos-casas). Alcanza con que la
+tuya llegue a la de él. Después cada uno ejecuta un comando.
+
+```sh
+# En la PC de Esteban. El nombre es el que su Eco muestra para tu equipo.
+eco --host tomas agents allow claude codex agy
+
+# En tu PC
+eco --host esteban t3 add
+```
+
+En T3 Code te aparecen **Claude · esteban**, **Codex · esteban** y **Antigravity · esteban**.
+
+- **Cualquier carpeta o worktree**. Cada hilo trabaja en la carpeta que tiene abierta.
+- **Imágenes** en los mensajes, y el agente puede mirar las del proyecto. Solo con Claude y Codex.
+- **Comandos largos**, de 5 minutos o hasta 60 si el agente lo pide. **Stop** los corta en el acto.
+- **Subagentes en tus otras PCs**. El agente usa los servidores MCP de tu T3 Code, incluido el
+  propio, así que puede delegar tareas a otros agentes, worktrees y equipos que tengas vinculados.
+- **Retoma la conversación** si se corta la conexión, si frenás una respuesta o si reiniciás T3.
+
+En la PC de Esteban los agentes no pueden abrir sus archivos, su terminal ni su pantalla. Con
+`eco --host tomas agents revoke` termina el permiso y se borran las conversaciones guardadas
+en su PC. Si el nombre no coincide, el primer comando muestra los equipos vinculados. También
+podés usar la clave pública en lugar del nombre. Para un plazo fijo agregá `--for 12h`, `1d` o
+`1w` después de `allow`.
+
+El resto de la guía explica la vinculación y la variante limitada a **una carpeta compartida**
+con `--share`. Para esa variante, empezá con una carpeta de prueba con un archivo de texto.
 
 | Equipo | Nombre de ejemplo que le puso el otro equipo | Qué necesita |
 | --- | --- | --- |
@@ -72,7 +104,9 @@ debe poder recibir tráfico del otro en su puerto de Eco. Si ambas PCs están de
 mismo router, la conexión por Internet también depende de que el router admita el retorno
 hacia su propia IP pública.
 
-## 3. Pedí los agentes desde tu Mac
+## 3. Pedí los agentes desde tu Mac para una carpeta
+
+Este paso no hace falta si el dueño de la otra PC ya usó `agents allow` sin `--share`.
 
 1. **En la Mac**, elegí **Folders → Add folder** y agregá la raíz del proyecto con el
    nombre `mirai`. En **Devices → casa → What you allow casa → mirai**, otorgale a
@@ -105,13 +139,13 @@ Si vence primero, los agentes pierden el acceso al proyecto aunque sigan visible
 Para elegir agentes por terminal, por ejemplo por 12 horas sin compartir las cuotas, usá
 `eco --host mac --share mirai agents allow --for 12h --no-usage codex claude`. La
 activación manual reemplaza el permiso anterior. Si dejás el campo vacío u omitís
-`--share`, se admiten todas las carpetas que tu Mac le otorgue a esa PC.
+`--share`, podés usar los agentes en cualquier carpeta de tu Mac, sin compartirla.
 
 ## 4. Agregá los agentes a T3 Code
 
 En tu Mac elegí **Devices → casa → Add to T3 Code**. Eco agrega un proveedor por cada agente
 aprobado, por ejemplo **Codex · casa**, y T3 los detecta sin reiniciarse. Si compartiste las
-cuotas, también agrega la fuente. Abrí en T3 la raíz exacta de la carpeta compartida.
+cuotas, también agrega la fuente. Si el permiso es para una carpeta, abrí en T3 su raíz exacta.
 
 Eco guarda antes una copia de la configuración de T3 y solo cambia lo que agregó. Si movés Eco o
 aprobás otra carpeta u otros agentes, elegí **Update T3 Code**. **Remove from T3 Code** los
@@ -136,6 +170,7 @@ acp
 codex
 ```
 
+Para usarlo en cualquier carpeta, no pongas las filas `--share` y `mirai`.
 Para las otras dos entradas cambiá solo la última fila por `claude` o `agy`. Los modelos
 aparecen al consultar cada agente. Abrí en T3 la raíz exacta de la carpeta compartida.
 Empezá con el modo **Supervised** para revisar ediciones y comandos.
@@ -143,7 +178,7 @@ Empezá con el modo **Supervised** para revisar ediciones y comandos.
 **Prueba inicial**. Pedile al agente que liste los archivos de la raíz y lea un archivo de
 prueba. Después de habilitar escritura, pedile que cree `prueba-eco.txt` con el texto
 `Funciona`. Revisá la solicitud en T3 y comprobá que el archivo aparece en tu Mac.
-Si el hilo usa otro directorio o un worktree aparte, Eco bloquea el envío del prompt.
+Con `--share`, si el hilo usa otro directorio o un worktree aparte, Eco bloquea el prompt.
 
 ## 5. Mostrá las cuotas
 
@@ -157,6 +192,11 @@ Para asociar los límites a un hilo específico o exigir un token local, consult
 
 ## Qué conviene tener presente
 
+- Sin `--share`, las herramientas de archivos no salen de la carpeta del hilo, pero un comando
+  corre con tu usuario, como el de un agente local. Usá **Supervised** si querés revisar cada
+  edición, cada comando y cada uso de un servidor MCP.
+- Eco nunca envía a la otra PC los comandos, direcciones ni claves de tus servidores MCP. Solo
+  manda el nombre, la descripción y los parámetros de cada herramienta, y sus resultados.
 - Los permisos son por equipo. Una PC puede controlarte y otra no. En **This PC** ves qué puede
   hacer cada una. El acceso completo, ver la pantalla, las carpetas y los agentes son permisos
   separados que podés combinar. Si `casa` ya tiene acceso completo a tu Mac no hace falta darle

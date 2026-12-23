@@ -8,6 +8,9 @@ if __name__ == "__main__":
         if sys.argv[2] == "worker":
             from worker import serve
             serve(*sys.argv[3:])
+        elif sys.argv[2] == "forget":
+            from sessions import forget
+            forget(sys.argv[3])
         else:
             from client import main
             main(*sys.argv[3:])

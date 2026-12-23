@@ -11,9 +11,12 @@ from pathlib import Path
 from agy import Agy
 from claude import Claude
 from codex import Codex
-from common import Error, MAX_PROMPT, PROTOCOL, PROVIDERS, provider_env, read, send, target
+from common import (Beat, Error, Inbox, MAX_PROMPT, PROTOCOL, PROVIDERS, images, provider_env, read, send,
+                    target)
 from limits import windows
-from workspace import Workspace
+from sessions import Session
+from tools import proxied
+from workspace import Shared, Workspace
 
 DRIVERS = {"codex": Codex, "claude": Claude, "agy": Agy}
 PROBE_ERRORS = (Error, EOFError, KeyError, TypeError, ValueError, AttributeError, OSError, subprocess.TimeoutExpired)
@@ -61,40 +64,84 @@ def inspect_agent(provider, usage):
     return status
 
 
+def prompt_content(msg):
+    """The text and the images of a prompt."""
+    text, pictures = [], []
+    for block in msg["content"]:
+        if block["type"] == "text" and isinstance(block["text"], str):
+            text.append(block["text"])
+        elif block["type"] == "image":
+            pictures.append(block)
+        else:
+            raise Error("Invalid prompt")
+    text = "\n".join(text)
+    if len(text.encode()) > MAX_PROMPT or not (text.strip() or pictures):
+        raise Error("Invalid prompt")
+    return text, images(pictures)
+
+
 def run_session(req, host, identity, peer, allowed):
-    provider = req.get("provider")
+    provider, share = req.get("provider"), req.get("share", "")
     if provider not in allowed:
         raise Error("This agent is not enabled for your device")
     exe = binary(provider)
     if not exe:
         raise Error("Agent executable not found on that computer")
-    workspace = Workspace(host, identity, peer, req.get("share"))
-    with tempfile.TemporaryDirectory(prefix="eco-agent-") as cwd, DRIVERS[provider](exe, cwd) as proc:
-        proc.initialize()
-        models = model_list(proc.models())
-        send({"type": "ready", "models": models})
-        while True:
-            msg = read(sys.stdin.buffer)
-            prompt, model = msg.get("text"), msg.get("model")
-            if (msg.get("type") != "prompt" or not isinstance(prompt, str) or
-                    not prompt.strip() or len(prompt.encode()) > MAX_PROMPT or
-                    model not in [m["modelId"] for m in models]):
-                raise Error("Invalid prompt or unavailable model")
-            proc.prompt(prompt, None if model == "default" else model, workspace)
-            send({"type": "done"})
+    shared = Shared(host, identity, peer, share) if share else None
+    tools = proxied(req.get("tools", []))
+    inbox = Inbox(sys.stdin.buffer)
+    with Session(peer, provider, share, req.get("resume")) as session, \
+            tempfile.TemporaryDirectory(prefix="eco-agent-") as cwd:
+        with Beat(send, {"type": "progress"}):
+            proc = DRIVERS[provider].open(exe, cwd, tools, session)
+        with proc:
+            models = model_list(proc.models())
+            workspace = Workspace(inbox, tools, session, shared)
+            ready = {"type": "ready", "models": models, "session": session.id, "resumed": session.resumed}
+            if session.resumed and req.get("history") is True:
+                ready["history"] = session.history()
+            send(ready)
+            while True:
+                try:
+                    msg = inbox.next(None)
+                except Error:
+                    return  # The caller left.
+                if msg.get("type") == "tool_progress":
+                    continue
+                model = msg.get("model")
+                if msg.get("type") != "prompt" or model not in [m["modelId"] for m in models]:
+                    raise Error("Invalid prompt or unavailable model")
+                text, pictures = prompt_content(msg)
+                with Beat(send, {"type": "progress"}):
+                    try:
+                        proc.prompt(text, pictures, None if model == "default" else model, workspace)
+                    finally:
+                        workspace.flush()
+                send({"type": "done"})
+
+
+def returns(host, identity, peer):
+    try:
+        return target(host) == (identity, peer)
+    except Error:
+        return False
 
 
 def serve(host, identity, peer, providers, share, usage):
     req = read(sys.stdin.buffer)
-    if (req.get("version") != PROTOCOL or req.get("peer") != identity or
-            req.get("identity") != peer or target(host) != (identity, peer)):
-        raise Error("Pair both ways and verify the matching server keys")
+    if req.get("version") != PROTOCOL:
+        raise Error("Install the same version of Eco on both computers")
+    if req.get("peer") != identity or req.get("identity") != peer:
+        raise Error("Device identities changed. Pair the computers again")
     allowed = providers.split(",")
     op = req.get("op")
     if op == "usage" and usage != "usage":
         raise Error("Subscription statistics are not shared by this computer")
     if op == "acp" and share != "*" and req.get("share") != share:
-        raise Error("Agent access was granted for a different folder")
+        raise Error("Agent access was granted for a different folder. Use --share " + share)
+    # Only the tools of a shared folder come back through a connection of this computer.
+    if op == "acp" and req.get("share") and not returns(host, identity, peer):
+        raise Error("Pair both ways to use --share, or leave it out")
     if op in ("agents", "usage"):
         with ThreadPoolExecutor(max_workers=3) as pool:
             records = list(pool.map(lambda p: inspect_agent(p, op == "usage"), allowed))

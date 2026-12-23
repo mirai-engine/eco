@@ -1,16 +1,37 @@
-"""Codex app-server. No default executor, built-in tools or inherited MCP."""
+"""Codex app-server. No default executor, built-in tools or inherited MCP.
+
+A thread with only our tools is always ephemeral, and thread/resume gives a saved one the
+shell of this computer back. So a conversation continues in a new isolated thread that
+receives its earlier messages."""
 from __future__ import annotations
 
-from common import Child, Error, provider_env, send
-from workspace import INSTRUCTIONS, TOOLS
+from common import Child, Error, provider_env
+from tools import INSTRUCTIONS, LIMIT, TOOLS
+
+
+def url(picture):
+    return f"data:{picture['mimeType']};base64,{picture['data']}"
 
 
 class Codex(Child):
-    def __init__(self, exe, cwd):
+    def __init__(self, exe, cwd, tools=()):
         super().__init__([exe, "app-server", "--listen", "stdio://"], cwd, provider_env())
         self.seq = 0
         self.thread = None
         self.cwd = cwd
+        self.tools = [*TOOLS, *tools]
+        self.session = None
+
+    @classmethod
+    def open(cls, exe, cwd, tools, session):
+        proc = cls(exe, cwd, tools)
+        try:
+            proc.initialize()
+        except BaseException:
+            proc.close()
+            raise
+        proc.session = session
+        return proc
 
     def initialize(self):
         self.rpc("initialize", {"clientInfo": {"name": "eco", "title": "Eco", "version": "1"},
@@ -51,19 +72,29 @@ class Codex(Child):
         params = {"cwd": self.cwd, "ephemeral": True, "environments": [],
                   "isolatedDynamicTools": True, "baseInstructions": "You are a coding assistant.",
                   "developerInstructions": INSTRUCTIONS, "approvalPolicy": "never",
-                  "dynamicTools": [dict(t, type="function", deferLoading=False) for t in TOOLS]}
+                  # Codex cuts the middle out of longer results. This fits a page of eco_read.
+                  "config": {"tool_output_token_limit": LIMIT // 4 + 1000},
+                  "dynamicTools": [dict(t, type="function", deferLoading=False) for t in self.tools]}
         if model:
             params["model"] = model
         result = self.rpc("thread/start", params)
         # Older app-servers ignore unknown params. Never send a prompt unless acknowledged.
         if result.get("isolatedDynamicTools") is not True:
             raise Error("Codex did not confirm isolatedDynamicTools. Update Codex before using Eco.")
-        self.thread = result["thread"]["id"]
+        thread = result["thread"]["id"]
+        text, pictures = self.session.context()
+        if text:
+            self.rpc("thread/inject_items", {"threadId": thread, "items": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}] + [
+                    {"type": "input_image", "image_url": url(p)} for p in pictures]}]})
+        self.thread = thread
 
-    def prompt(self, prompt, model, workspace):
+    def prompt(self, text, pictures, model, workspace):
         if not self.thread:
             self.start(model)
-        params = {"threadId": self.thread, "input": [{"type": "text", "text": prompt}]}
+        self.session.user(text, pictures)
+        params = {"threadId": self.thread, "input": [{"type": "text", "text": text}] * bool(text.strip()) + [
+            {"type": "image", "url": url(p)} for p in pictures]}
         if model:
             params["model"] = model
         turn = self.rpc("turn/start", params)["turn"]["id"]
@@ -76,18 +107,19 @@ class Codex(Child):
                         p.get("turnId") != turn or p.get("namespace")):
                     self.reject(row)
                     continue
-                ok, text = workspace.call(p.get("tool"), p.get("arguments"))
-                self.write({"id": row["id"], "result": {"success": ok,
-                            "contentItems": [{"type": "inputText", "text": text}]}})
+                ok, result, shown = workspace.call(p.get("tool"), p.get("arguments"))
+                self.write({"id": row["id"], "result": {"success": ok, "contentItems": [
+                    {"type": "inputText", "text": result}, *({"type": "inputImage", "imageUrl": url(i)}
+                                                           for i in shown)]}})
             elif p.get("threadId") != self.thread:
                 continue
             elif method == "item/agentMessage/delta":
                 streamed.add(p.get("itemId"))
-                send({"type": "text", "text": p["delta"]})
+                workspace.say(p["delta"])
             elif method == "item/completed":
                 item = p["item"]
                 if item.get("type") == "agentMessage" and item.get("id") not in streamed:
-                    send({"type": "text", "text": item["text"]})
+                    workspace.say(item["text"])
             elif method == "turn/completed" and p["turn"]["id"] == turn:
                 if p["turn"].get("status") != "completed":
                     raise Error("Codex turn failed or was interrupted. Check the account and model.")

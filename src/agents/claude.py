@@ -3,23 +3,58 @@ from __future__ import annotations
 
 import json
 import subprocess
+import uuid
 
-from common import Child, Error, provider_env, send
-from workspace import INSTRUCTIONS, TOOLS
+from common import Child, Error, provider_env
+from sessions import transcripts
+from tools import INSTRUCTIONS, TOOLS
+
+# A tool runs on the other computer for as long as it needs. Its caller says when it ends.
+WAIT = str(65 * 60 * 1000)
 
 
 class Claude(Child):
-    def __init__(self, exe, cwd):
+    def __init__(self, exe, cwd, tools=(), keep=("--no-session-persistence",)):
         env = provider_env()
-        env.update(DISABLE_AUTOUPDATER="1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
+        env.update(DISABLE_AUTOUPDATER="1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
+                   ENABLE_TOOL_SEARCH="false", MCP_TOOL_TIMEOUT=WAIT,
+                   CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT=WAIT, CLAUDE_CODE_SDK_MCP_TOOL_IDLE_TIMEOUT=WAIT)
         super().__init__([exe, "-p", "--restricted", "--tools", "", "--strict-mcp-config",
-                          "--disable-slash-commands", "--no-session-persistence",
+                          "--disable-slash-commands", *keep,
                           "--permission-mode", "dontAsk", "--allowedTools", "mcp__eco__*",
                           "--system-prompt", INSTRUCTIONS, "--verbose", "--input-format",
                           "stream-json", "--output-format", "stream-json"], cwd, env)
         self.exe, self.cwd, self.seq = exe, cwd, 0
+        # Without the hint the CLI saves a long result to a file that the model cannot open.
+        self.tools = [dict(t, _meta={"anthropic/maxResultSizeChars": 500000}) for t in [*TOOLS, *tools]]
         self.info = {}
         self.model = None
+        self.session, self.before = None, ("", [])
+
+    @classmethod
+    def open(cls, exe, _cwd, tools, session):
+        """Continue the saved conversation, or tell a new one what was said."""
+        cwd = str(session.work())
+        for keep in (("--resume", session.native), None):
+            if keep and not transcripts(session.native):
+                continue
+            if keep is None:
+                session.native = str(uuid.uuid4())
+                keep = "--session-id", session.native
+            proc = cls(exe, cwd, tools, keep)
+            try:
+                proc.initialize()
+            except BaseException as exc:
+                proc.close()
+                if keep[0] == "--resume" and isinstance(exc, Error):
+                    continue
+                raise
+            proc.session = session
+            if keep[0] == "--resume":
+                proc.model = ""  # Set it again, the conversation remembers another one.
+            else:
+                proc.before = session.context()
+            return proc
 
     def mcp(self, msg, workspace):
         reply = {"jsonrpc": "2.0", "id": msg.get("id")}
@@ -30,10 +65,11 @@ class Claude(Child):
             reply["result"] = {"protocolVersion": params["protocolVersion"],
                                "capabilities": {"tools": {}}, "serverInfo": {"name": "eco", "version": "1"}}
         elif method == "tools/list":
-            reply["result"] = {"tools": TOOLS}
+            reply["result"] = {"tools": self.tools}
         elif method == "tools/call" and workspace:
-            ok, text = workspace.call(params.get("name"), params.get("arguments"))
-            reply["result"] = {"isError": not ok, "content": [{"type": "text", "text": text}]}
+            ok, text, pictures = workspace.call(params.get("name"), params.get("arguments"))
+            reply["result"] = {"isError": not ok, "content": [
+                {"type": "text", "text": text}, *({"type": "image", **p} for p in pictures)]}
         elif method == "ping":
             reply["result"] = {}
         else:
@@ -84,26 +120,35 @@ class Claude(Child):
     def usage(self):
         return self.control("get_usage")
 
-    def prompt(self, prompt, model, workspace):
+    def prompt(self, text, pictures, model, workspace):
         if model != self.model:
             self.control("set_model", model=model or "default")
             self.model = model
         # Literal user content, never an argv fragment, file path or slash command.
-        self.write({"type": "user", "message": {"role": "user", "content": prompt}})
+        self.session.user(text, pictures)
+        before, self.before = self.before, ("", [])
+        self.write({"type": "user", "message": {"role": "user", "content": [
+            {"type": "text", "text": t} for t in (before[0], text) if t.strip()] + [
+            {"type": "image", "source": {"type": "base64", "media_type": p["mimeType"], "data": p["data"]}}
+            for p in before[1] + pictures]}})
         emitted = False
         while True:
             row = self.next(1800)
             kind = row.get("type")
             if kind == "control_request":
                 self.handle(row, workspace)
+            elif kind == "system" and row.get("subtype") == "init":
+                if row.get("session_id") not in (None, self.session.native):
+                    self.session.native = row["session_id"]
+                    self.session.save()
             elif kind == "assistant":
                 for block in row["message"]["content"]:
                     if block.get("type") == "text":
-                        send({"type": "text", "text": block["text"]})
+                        workspace.say(block["text"])
                         emitted = True
             elif kind == "result":
                 if row.get("is_error") or row.get("subtype") != "success":
                     raise Error("Claude turn failed. Check the account and model.")
                 if not emitted and row.get("result"):
-                    send({"type": "text", "text": row["result"]})
+                    workspace.say(row["result"])
                 return

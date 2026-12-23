@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from agents_test import BINARY, Pair, output
+from agents_test import BINARY, PNG, Pair, output
 
 # Running the snippets from the package directories resolves T3's own dependencies
 # without copying them or changing global settings.
@@ -35,7 +35,7 @@ for (const agent of ["codex", "claude", "agy"]) {
   const config = Schema.decodeUnknownSync(AcpRegistrySettings)(entry.config);
   assert.equal(config.source, "local");
   assert.equal(config.commandPath, process.env.ECO_BIN);
-  assert.deepEqual(config.commandArgs, ["--host", "casa", "--share", "mirai", "acp", agent]);
+  assert.deepEqual(config.commandArgs, ["--host", "casa", "acp", agent]);
 }
 assert.equal(settings.usageLimitSources.eco.kind, "http");
 console.log("generated T3 settings accepted");
@@ -52,7 +52,7 @@ const program = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   for (const provider of ["codex", "claude", "agy"]) {
     const child = yield* spawner.spawn(ChildProcess.make(
-      process.env.ECO_BIN, ["--host", "casa", "--share", "mirai", "acp", provider],
+      process.env.ECO_BIN, ["--host", "casa", "acp", provider],
       { cwd: process.env.PROJECT, env: { ...process.env } },
     ));
     yield* Effect.gen(function* () {
@@ -68,7 +68,13 @@ const program = Effect.gen(function* () {
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       });
       assert.equal(init.protocolVersion, 1);
-      const session = yield* acp.agent.createSession({ cwd: process.env.PROJECT, mcpServers: [] });
+      const caps = init.agentCapabilities;
+      assert.equal(caps.loadSession, true);
+      assert.equal(caps.promptCapabilities.image, provider !== "agy");
+      // The shape that T3 gives its own server for an agent that defers tools through a proxy.
+      const mcpServers = [{ name: "t3-code", command: process.env.MCP, args: ["--serve", "PRIVATE-ARGUMENT"],
+        env: [{ name: "MCP_TOKEN", value: "PRIVATE-TOKEN" }] }];
+      const session = yield* acp.agent.createSession({ cwd: process.env.PROJECT, mcpServers });
       const sessionId = session.sessionId;
       const model = session.configOptions[0].options.at(-1).value;
       const config = yield* acp.agent.setSessionConfigOption({ sessionId, configId: "model", value: model });
@@ -77,8 +83,21 @@ const program = Effect.gen(function* () {
       assert.equal(response.stopReason, "end_turn");
       assert.deepEqual(permissions, ["edit", "edit", "execute"]);
       assert(updates.includes("agent_message_chunk"));
+      permissions.length = 0;
+      const prompt = [{ type: "text", text: "mcp" }];
+      if (provider !== "agy") {
+        prompt.push({ type: "image", data: process.env.PNG, mimeType: "image/png" });
+      }
+      assert.equal((yield* acp.agent.prompt({ sessionId, prompt })).stopReason, "end_turn");
+      assert.deepEqual(permissions, ["other", "other"]);
       yield* acp.agent.closeSession({ sessionId });
-      console.log(provider, "model, approvals, tools and final response passed");
+      updates.length = 0;
+      const loaded = yield* acp.agent.loadSession({ sessionId, cwd: process.env.PROJECT, mcpServers });
+      assert.equal(loaded.configOptions[0].currentValue, "default");
+      assert.deepEqual(updates, ["user_message_chunk", "agent_message_chunk",
+                                 "user_message_chunk", "agent_message_chunk"]);
+      yield* acp.agent.closeSession({ sessionId });
+      console.log(provider, "model, approvals, tools, MCP, images and session load passed");
     }).pipe(Effect.provide(AcpClient.layerChildProcess(child)));
   }
 });
@@ -88,9 +107,10 @@ await Effect.runPromise(program.pipe(Effect.scoped, Effect.provide(NodeServices.
 
 def main(checkout):
     with ExitStack() as stack:
-        pair = Pair(stack)
-        pair.approve("1w")
-        env = dict(pair.client, ECO_BIN=str(BINARY), PROJECT=str(pair.project))
+        pair = Pair(stack, one_way=True)
+        pair.allow()
+        env = dict(pair.client, ECO_BIN=str(BINARY), PROJECT=str(pair.project), PNG=PNG,
+                   MCP=str(pair.test_bin / "mcp"))
         for key in ("USER", "SHELL", "TERM"):
             if key in os.environ:
                 env[key] = os.environ[key]

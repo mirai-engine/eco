@@ -7,16 +7,12 @@ import re
 import tempfile
 from pathlib import Path
 
-from common import ECO, Error, eco_info, name, target
+from common import ECO, Error, eco_info, home, name
 
 LABELS = {"codex": "Codex", "claude": "Claude", "agy": "Antigravity"}
 PORT = 9843
 SOURCE = "eco"
 URL = f"http://127.0.0.1:{PORT}/usage"
-
-
-def home():
-    return Path(os.environ.get("ECO_HOME") or Path.home() / ".eco")
 
 
 def replace(path, data, mode=0o600):
@@ -34,7 +30,7 @@ def replace(path, data, mode=0o600):
         raise
 
 
-# One line per computer: name, folder, usage or no-usage, agent=instance pairs.
+# One line per computer: name, folder or nothing for any, usage or no-usage, agent=instance pairs.
 # Eco only ever changes or removes the T3 entries recorded here.
 def load():
     try:
@@ -45,7 +41,7 @@ def load():
     for row in rows:
         try:
             host, share, usage, ids = row.split("\t")
-            result[name(host)] = {"share": name(share), "usage": usage == "usage",
+            result[name(host)] = {"share": name(share) if share else "", "usage": usage == "usage",
                                   "ids": dict(pair.split("=") for pair in ids.split(","))}
         except ValueError:
             raise Error("Invalid t3.conf in the Eco folder") from None
@@ -106,8 +102,8 @@ def owned(entry, host, provider):
     """An entry that runs this agent through Eco, including one the user made by hand."""
     config = entry.get("config") if isinstance(entry, dict) else None
     args = config.get("commandArgs") if isinstance(config, dict) else None
-    return (isinstance(args, list) and entry.get("driver") == "acpRegistry" and len(args) == 6 and
-            args[:2] == ["--host", host] and args[4:] == ["acp", provider])
+    return (isinstance(args, list) and entry.get("driver") == "acpRegistry" and len(args) in (4, 6) and
+            args[:2] == ["--host", host] and args[-2:] == ["acp", provider])
 
 
 def executable():
@@ -125,21 +121,10 @@ def executable():
 
 
 def folder(host, granted, chosen):
-    if chosen:
-        if granted not in ("*", chosen):
-            raise Error(f"{host} shares its agents for the folder {granted}")
-        return chosen
-    if granted != "*":
-        return name(granted)
-    peer = target(host)[1]
-    rows = [line.split("\t") for line in eco_info("access", "list", peer)]
-    if ["peer", peer, "trusted"] in rows:
-        rows = [["grant", peer, line.split("\t")[1]] for line in eco_info("share", "list")]
-    names = [row[2] for row in rows if row[0] == "grant"]
-    if len(names) != 1:
-        raise Error("Choose the project with --share FOLDER" if names else
-                    f"Share a folder with {host} first")
-    return names[0]
+    """The shared folder the agents are limited to, or nothing to use them on any folder."""
+    if chosen and granted not in ("*", chosen):
+        raise Error(f"{host} shares its agents for the folder {granted}")
+    return chosen or ("" if granted == "*" else name(granted))
 
 
 def add(host, chosen, reply):
@@ -169,7 +154,8 @@ def add(host, chosen, reply):
                 entry = entries[ident] = {"driver": "acpRegistry", "enabled": True,
                                           "displayName": f"{LABELS[provider]} · {host}"}
             entry["config"] = {**entry.get("config", {}), "source": "local", "commandPath": executable(),
-                               "commandArgs": ["--host", host, "--share", share, "acp", provider]}
+                               "commandArgs": ["--host", host, *(["--share", share] if share else []),
+                                               "acp", provider]}
             others = [v for v in entry.get("environment", []) if v.get("name") != "ECO_HOME"]
             if others or env:
                 entry["environment"] = others + env
@@ -178,10 +164,13 @@ def add(host, chosen, reply):
 
     edit(change)
     save(state)
-    paths = [row.split("\t")[2] for row in eco_info("share", "list") if row.startswith(f"share\t{share}\t")]
+    paths = [row.split("\t")[2] for row in eco_info("share", "list")
+             if share and row.startswith(f"share\t{share}\t")]
     print("Added to T3 Code: " + ", ".join(f"{LABELS[p]} · {host}" for p in ids))
     if paths:
         print(f"Open {paths[0]} as the project in T3 Code to use them.")
+    elif not share:
+        print("They work in any project of T3 Code on this computer.")
     for agent in agents:
         if agent.get("authenticated") is False:
             print(f"{LABELS[agent['id']]} is signed out on {host}.")

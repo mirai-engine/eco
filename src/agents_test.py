@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Two independent authenticated Eco listeners. No real logins or inference."""
+import base64
 from contextlib import ExitStack
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -10,8 +12,10 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import unittest.mock
 from urllib.parse import urlsplit
 
 from extended_test import endpoint, port_for, wait_ready
@@ -21,10 +25,12 @@ from smoke import BINARY, background, cli
 sys.path.insert(0, str(Path(__file__).parent / "agents"))
 from common import Child, Error
 from agy import Agy
+from sessions import Session
+from agent_fixture import PNG
 
 
 class Pair:
-    def __init__(self, stack, overrides=None, rendezvous=False, invite=False):
+    def __init__(self, stack, overrides=None, rendezvous=False, invite=False, one_way=False, tee=False):
         self.stack = stack
         base = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="eco-ag-", dir="/tmp"))).resolve()
         self.base = base
@@ -34,9 +40,10 @@ class Pair:
         self.test_bin = base / "bin"
         self.test_bin.mkdir()
         self.flags = ["--host", "casa"]
+        self.guest = "mac"  # The name of the project computer on the agent computer.
         self.acp = [BINARY, *self.flags, "--share", "mirai", "acp"]
         self.cli = {}
-        for driver in ("codex", "claude", "agy"):
+        for driver in ("codex", "claude", "agy", "mcp"):
             exe = self.test_bin / driver
             shutil.copyfile(Path(__file__).parent / "agent_fixture.py", exe)
             exe.chmod(0o700)
@@ -57,6 +64,13 @@ class Pair:
 
         self.client, self.clientkey = computer("mac")
         self.host, self.hostkey = computer("casa")
+        if tee:
+            # Keep all that the project computer sends to the agent runtime of the other one.
+            self.wire = base / "wire"
+            wrapper = self.test_bin / "python"
+            wrapper.write_text(f"#!/bin/sh\ntee -a '{self.wire}' | '{sys.executable}' \"$@\"\n")
+            wrapper.chmod(0o700)
+            self.host["ECO_AGENT_PYTHON"] = str(wrapper)
         if rendezvous:
             from relay_test import listening
             hub, pub = computer("hub")
@@ -94,8 +108,13 @@ class Pair:
             wait_ready(Path(spec["socket"]), proc)
             return proc
 
-        mac = start(self.client, "run")
+        mac = None if one_way else start(self.client, "run")
         casa = start(self.host, "read")
+        self.connect = lambda: connect(self.client, "casa", casa, self.hostkey)
+        if one_way:
+            self.pair_one_way(casa)
+            self.daemon = self.connect()
+            return
         if invite:
             self.invite_pair(mac, rendezvous)
             mac = selection(self.host, "--host", "mac")["addr"]
@@ -125,10 +144,25 @@ class Pair:
                 home = Path(env["HOME"])
                 output(env, "host", "add", alias, addr, home / "server.key")
                 output(env, "trust", "add", home / "servers", key, addr)
-        self.daemon = connect(self.client, "casa", casa, self.hostkey)
-        self.connect = lambda: connect(self.client, "casa", casa, self.hostkey)
+        self.daemon = self.connect()
         connect(self.host, "mac", mac, self.clientkey)
         connect(self.host, "mac", mac, self.clientkey, "mirai")
+
+    def pair_one_way(self, casa):
+        """The project computer can reach the agent computer. The way back does not exist."""
+        with subprocess.Popen([BINARY, "pair", casa, "casa"],
+                              env=dict(self.client, ECO_KEY=str(self.base / "mac/server.key")),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as pairing:
+            try:
+                row = wait_for(lambda: next((r for r in output(self.host, "control", "pending").splitlines()
+                                             if r.startswith("pending\t")), None))
+                _, code, _, self.guest, _, ticket = row.split("\t")
+                output(self.host, "control", "approve", code + "@" + ticket, "guest")
+                assert pairing.wait(timeout=5) == 0, pairing.stderr.read()
+            finally:
+                if pairing.poll() is None:
+                    pairing.kill()
+        assert output(self.host, "host", "list") == ""
 
     def invite_pair(self, mac, internet):
         owner, joining = self.client, self.host
@@ -162,10 +196,10 @@ class Pair:
         assert "invite\t" not in output(owner, "control", "status")
 
     def allow(self, *providers):
-        output(self.host, "--host", "mac", "agents", "allow", *providers)
+        output(self.host, "--host", self.guest, "agents", "allow", *providers)
 
     def revoke(self):
-        output(self.host, "--host", "mac", "agents", "revoke")
+        output(self.host, "--host", self.guest, "agents", "revoke")
 
     def reconnect(self):
         self.daemon.terminate()
@@ -206,26 +240,47 @@ class AntigravityTests(unittest.TestCase):
             self.assertEqual(Agy("agy", str(alias)).cwd, str(root.resolve()))
 
 
-class Tests(unittest.TestCase):
+    def test_agy_message_limit(self):
+        """The CLI cuts the end of a long message, so nothing may push the request out of it."""
+        sent = []
+
+        class Fake(Agy):
+            def start(self, model):
+                self.child = self
+
+            def write(self, row):
+                sent.append(row["message"]["content"][0]["text"])
+
+            def next(self, _):
+                return {"event": "result", "result": {"status": "SUCCESS", "structured_output": {
+                    "action": "eco_read", "path": "x"} if len(sent) == 1 else {"action": "answer", "text": "ok"}}}
+
+        class Workspace:
+            say = staticmethod(lambda text: None)
+            call = staticmethod(lambda tool, args: (True, 'ñ"\n' * 120000, []))
+
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(os.environ, {"ECO_HOME": tmp}):
+            session = Session("a" * 64, "agy", "")
+            for i in range(300):
+                session.agent(f"{i} " + "ñ\n" * 600)
+            with session:
+                Fake("agy", tmp, [], session).prompt("REQUEST", [], None, Workspace)
+                with self.assertRaisesRegex(Error, "too long"):
+                    Fake("agy", tmp, [], session).prompt("x" * 200000, [], None, Workspace)
+        self.assertTrue(sent[0].endswith("User request:\nREQUEST"))
+        self.assertIn("299 ñ", sent[0])
+        self.assertIn("Earlier messages omitted", sent[0])
+        self.assertIn("offset and limit", sent[1])
+        self.assertTrue(all(150000 < len(t.encode()) <= 180000 for t in sent), [len(t.encode()) for t in sent])
+
+
+class Case(unittest.TestCase):
+    options = {}
+
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
-        self.pair = Pair(stack)
-
-    def test_gate(self):
-        pair = self.pair
-        for stage in ["off", "enabled", "revoked"]:
-            denied = stage != "enabled"
-            result = cli(*pair.flags, "agents", "--json", env=pair.client, check=False)
-            self.assertEqual(bool(result.returncode), denied, result.stderr)
-            if not denied:
-                self.assertEqual([x["id"] for x in json.loads(result.stdout)], ["claude"])
-            rejected(pair.client, *pair.flags, "run", "--", "/usr/bin/true")
-            rejected(pair.client, *pair.flags, "list", ".")
-            if stage == "off":
-                pair.allow("claude")
-            elif stage == "enabled":
-                pair.revoke()
+        self.pair = Pair(stack, **self.options)
 
     def session(self, provider="codex", cwd=None):
         p = self.pair
@@ -281,6 +336,22 @@ class Tests(unittest.TestCase):
                     else:
                         self.assertEqual(output_text, "done")
                 return calls, approvals
+
+class Tests(Case):
+    def test_gate(self):
+        pair = self.pair
+        for stage in ["off", "enabled", "revoked"]:
+            denied = stage != "enabled"
+            result = cli(*pair.flags, "agents", "--json", env=pair.client, check=False)
+            self.assertEqual(bool(result.returncode), denied, result.stderr)
+            if not denied:
+                self.assertEqual([x["id"] for x in json.loads(result.stdout)], ["claude"])
+            rejected(pair.client, *pair.flags, "run", "--", "/usr/bin/true")
+            rejected(pair.client, *pair.flags, "list", ".")
+            if stage == "off":
+                pair.allow("claude")
+            elif stage == "enabled":
+                pair.revoke()
 
     def test_inventory(self):
         p = self.pair
@@ -364,7 +435,7 @@ class Tests(unittest.TestCase):
         channel = self.session()
         self.prompt(channel, "deny", "cancel")
         self.assertFalse((self.pair.project / "denied").exists())
-        self.prompt(channel, "go", reconnect=True)
+        self.prompt(channel, "go")
 
     def test_revoke_active(self):
         p = self.pair
@@ -373,7 +444,7 @@ class Tests(unittest.TestCase):
         p.revoke()
         # The connection was already established, the worker must be stopped.
         time.sleep(1)
-        with self.assertRaisesRegex(Error, "channel|closed"):
+        with self.assertRaisesRegex(Error, "did not open its agents"):
             self.prompt(channel, "go")
         self.assertFalse((p.project / "codex.txt").exists())
         p.allow()
@@ -391,7 +462,7 @@ class Tests(unittest.TestCase):
         self.assertIn("Unknown model", channel.next()["error"]["message"])
         channel.write({"jsonrpc": "2.0", "id": 6, "method": "session/prompt",
                        "params": {"sessionId": channel.sid, "prompt": [{"type": "image"}]}})
-        self.assertIn("text", channel.next()["error"]["message"])
+        self.assertIn("PNG", channel.next()["error"]["message"])
         with Child([*p.acp, "claude"], env=p.client) as denied:
             denied.write({"jsonrpc": "2.0", "id": 1, "method": "session/new",
                           "params": {"cwd": str(p.project), "mcpServers": []}})
@@ -628,7 +699,7 @@ class Tests(unittest.TestCase):
             self.assertIn("different folder", other.next()["error"]["message"])
         self.assertLess(time.time(), deadline)
         wait_for(lambda: time.time() > deadline + 0.5, 6)
-        with self.assertRaisesRegex(Error, "channel|closed"):
+        with self.assertRaisesRegex(Error, "did not open its agents"):
             self.prompt(channel, "go")
         rejected(p.client, *p.flags, "agents")
         self.assertFalse((p.project / "codex.txt").exists())
@@ -642,7 +713,7 @@ class Tests(unittest.TestCase):
         env = dict(p.client, T3CODE_HOME=str(t3))
         eco = lambda action, *flags: output(env, *p.flags, *flags, "t3", action)
         rejected(env, *p.flags, "t3", "add")
-        p.allow("--for", "1d", "codex", "claude")
+        output(p.host, "--host", "mac", "--share", "mirai", "agents", "allow", "--for", "1d", "codex", "claude")
         self.assertIn(b"not found", rejected(env, *p.flags, "t3", "add"))
         settings.parent.mkdir(parents=True)
         # Unreadable settings stay exactly as they are.
@@ -720,7 +791,7 @@ class Tests(unittest.TestCase):
         time.sleep(.3)
         p.revoke()
         time.sleep(1)
-        with self.assertRaisesRegex(Error, "channel|closed|did not open"):
+        with self.assertRaisesRegex(Error, "did not open its agents"):
             self.prompt(channel, "second")
         self.assertIsNone(watch.poll())
         self.assertEqual([r[0] for r in allowed(p.client, *p.flags)], ["--pc", "--limit"])
@@ -758,6 +829,317 @@ class Tests(unittest.TestCase):
         # The saved permission does not lift the limit by itself.
         rejected(p.client, *p.flags, "run", "--", "/usr/bin/true")
         self.assertIn(b"limits all devices", rejected(p.client, *p.flags, "request", "--pc"))
+
+
+class ClientSide(Case):
+    """No --share: the tools run in the folder of each session, on the project computer."""
+
+    options = {"one_way": True, "tee": True, "overrides": {"ECO_AGENT_BEAT": ".25"}}
+
+    def setUp(self):
+        super().setUp()
+        p = self.pair
+        p.acp = [BINARY, *p.flags, "acp"]
+        p.project.joinpath("shot.png").write_bytes(base64.b64decode(PNG))
+        output(p.host, "--host", p.guest, "agents", "allow")
+
+    def open(self, provider, cwd=None, servers=(), load=None):
+        """A session over a new process, with what the client got when it opened."""
+        p = self.pair
+        channel = Child([*p.acp, provider], env=dict(p.client, T3_ACP_MCP_AUTHORIZATION="PRIVATE-T3"))
+        self.addCleanup(channel.close)
+        channel.write({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
+        channel.capabilities = channel.next(5)["result"]["agentCapabilities"]
+        params = {"cwd": str(cwd or p.project), "mcpServers": list(servers)}
+        channel.write({"jsonrpc": "2.0", "id": 2, "method": "session/load" if load else "session/new",
+                       "params": {**params, **({"sessionId": load} if load else {})}})
+        channel.replayed = []
+        while "id" not in (row := channel.next(10)):
+            update = row["params"]["update"]
+            channel.replayed.append((update["sessionUpdate"], update["content"]["text"]))
+        if "error" in row:
+            raise Error(row["error"]["message"])
+        channel.sid = load or row["result"]["sessionId"]
+        self.assertEqual("sessionId" in row["result"], not load)
+        return channel
+
+    def turn(self, channel, text, blocks=(), cancel=None):
+        """One prompt with every approval granted: the reply, the titles and the results of its tools."""
+        prompt = ([{"type": "text", "text": text}] if text else []) + list(blocks)
+        channel.write({"jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+                       "params": {"sessionId": channel.sid, "prompt": prompt}})
+        said, asked, results = "", [], []
+        while True:
+            row = channel.next(20)
+            update = row.get("params", {}).get("update", {})
+            if row.get("method") == "session/request_permission":
+                asked.append(row["params"]["toolCall"]["title"])
+                channel.write({"jsonrpc": "2.0", "id": row["id"], "result": {
+                    "outcome": {"outcome": "selected", "optionId": "allow"}}})
+            elif update.get("sessionUpdate") == "agent_message_chunk":
+                said += update["content"]["text"]
+            elif update.get("status") in ("completed", "failed"):
+                results.append((update["status"], [b["content"] for b in update["content"]]))
+            elif update.get("status") == "in_progress" and cancel:
+                cancel()
+                channel.write({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": channel.sid}})
+            elif row.get("id") == 4:
+                if "error" in row:
+                    raise Error(row["error"]["message"])
+                return row["result"]["stopReason"], said, asked, results
+
+    def test_any_folder(self):
+        p = self.pair
+        self.assertIn(b"both ways", rejected(p.host, "--host", p.guest, "--share", "mirai", "agents", "allow"))
+        self.assertIn(p.clientkey.encode(), rejected(p.host, "--host", "nobody", "agents", "allow"))
+        output(p.host, "--host", p.clientkey, "agents", "allow")
+        for provider in ("codex", "claude", "agy"):
+            for name in ("first", "second tree"):
+                with self.subTest(provider=provider, folder=name):
+                    root = p.base / name
+                    root.mkdir(exist_ok=True)
+                    root.joinpath("seed").write_text("hello")
+                    channel = self.open(provider, root)
+                    stop, said, asked, results = self.turn(channel, "go")
+                    self.assertEqual((stop, said, len(asked), len(results)), ("end_turn", "done", 3, 5))
+                    self.assertEqual((root / (provider + ".copy")).read_text(), "hola ☀\n")
+                    channel.close()
+        self.assertFalse(list(Path(p.host["HOME"]).rglob("*.copy")))
+        with self.assertRaisesRegex(Error, "existing project folder"):
+            self.open("codex", p.base / "missing")
+        # A folder needs the way back, and this pairing does not have it.
+        p.acp = [BINARY, *p.flags, "--share", "mirai", "acp"]
+        with self.assertRaisesRegex(Error, "Pair both ways"):
+            self.open("codex")
+
+    def test_paths_and_environment(self):
+        p = self.pair
+        outside = p.base / "outside"
+        outside.mkdir()
+        outside.joinpath("secret").write_text("x")
+        p.project.joinpath("out").symlink_to(outside)
+        p.project.joinpath("long").write_text("line\n" * 120000)
+        channel = self.open("codex")
+        results = self.turn(channel, "links")[3]
+        self.assertEqual([p.name for p in outside.iterdir()], ["secret"])
+        self.assertEqual(results[4], ("completed", [{"type": "text", "text": "line\n"}]))
+        self.assertIn("offset", results[5][1][0]["text"])
+        self.turn(channel, "environment")
+        text = p.project.joinpath("environment").read_text()
+        self.assertIn("HOME=", text)
+        self.assertNotRegex(text, "ECO_|PRIVATE")
+
+    def test_images(self):
+        block = {"type": "image", "data": PNG, "mimeType": "image/png"}
+        for provider in ("codex", "claude"):
+            with self.subTest(provider=provider):
+                channel = self.open(provider)
+                self.assertTrue(channel.capabilities["promptCapabilities"]["image"])
+                _, said, asked, results = self.turn(channel, "see", [block, block])
+                self.assertEqual((said, asked), ("saw [True, True, True]", []))
+                self.assertEqual([r[0] for r in results], ["completed", "failed"])
+                self.assertEqual(results[0][1][1], block)
+                self.assertEqual(self.turn(channel, "", [block])[1], "done")
+                for bad in ({**block, "mimeType": "image/svg+xml"}, {**block, "data": "bm90IGFuIGltYWdl"},
+                            {**block, "data": "%"}, {"type": "audio"}):
+                    with self.assertRaises(Error):
+                        self.turn(channel, "see", [bad])
+        channel = self.open("agy")
+        self.assertFalse(channel.capabilities["promptCapabilities"]["image"])
+        with self.assertRaisesRegex(Error, "only supports text"):
+            self.turn(channel, "see", [block])
+
+    def test_long_commands(self):
+        for provider in ("codex", "claude", "agy"):
+            with self.subTest(provider=provider):
+                # Silence would end the session after two seconds here.
+                results = self.turn(self.open(provider), "slow")[3]
+                self.assertEqual(results[0], ("completed", [{"type": "text", "text": "late\n"}]))
+                self.assertEqual(results[1][0], "failed")
+                self.assertRegex(results[1][1][0]["text"], "Stopped after 1 s|timed out")
+                self.assertIn("before", results[1][1][0]["text"])
+
+    def test_cancel_command(self):
+        p = self.pair
+        channel = self.open("claude")
+        self.turn(channel, "PINEAPPLE")
+        started = time.monotonic()
+        stop = self.turn(channel, "hang", cancel=lambda: wait_for(
+            lambda: (p.project / "pid").exists() and (p.project / "pid").read_text().strip()))[0]
+        self.assertEqual(stop, "cancelled")
+        self.assertLess(time.monotonic() - started, 5)
+        for name in ("pid", "parent"):
+            pid = int((p.project / name).read_text())
+            wait_for(lambda: subprocess.run(["ps", "-p", str(pid)], stdout=subprocess.DEVNULL).returncode)
+        self.assertEqual(self.turn(channel, "recall")[1], "remembers")
+
+    def test_cancel_while_reconnecting(self):
+        p = self.pair
+        channel = self.open("codex")
+        self.turn(channel, "PINEAPPLE")
+        p.reconnect()
+        channel.write({"jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+                       "params": {"sessionId": channel.sid, "prompt": [{"type": "text", "text": "go"}]}})
+        channel.write({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": channel.sid}})
+        self.assertEqual(channel.next(20)["result"]["stopReason"], "cancelled")
+        time.sleep(1)
+        self.assertFalse((p.project / "codex.txt").exists())
+        self.assertEqual(p.wire.read_text().count('"text":"go"'), 0)
+        self.assertEqual(self.turn(channel, "recall")[1], "remembers")
+
+    def mcp(self):
+        return {"name": "t3-code", "command": str(self.pair.test_bin / "mcp"),
+                "args": ["--serve", "PRIVATE-ARGUMENT"], "env": [{"name": "MCP_TOKEN", "value": "PRIVATE-TOKEN"}]}
+
+    def test_mcp_servers(self):
+        p = self.pair
+        broken = [{"name": "gone", "command": "/nonexistent/PRIVATE", "args": [], "env": []},
+                  {"type": "sse", "name": "old", "url": "http://127.0.0.1/PRIVATE", "headers": []}]
+        for provider in ("codex", "claude", "agy"):
+            with self.subTest(provider=provider):
+                channel = self.open(provider, servers=[self.mcp(), *broken])
+                _, said, asked, results = self.turn(channel, "mcp")
+                self.assertEqual((said, asked), ("done", ["t3-code · who", "t3-code · fails"]))
+                self.assertEqual(results[0], ("completed", [
+                    {"type": "text", "text": f"I am {p.project}"},
+                    {"type": "image", "data": PNG, "mimeType": "image/png"}]))
+                self.assertEqual(results[1], ("failed", [{"type": "text", "text": "It failed"}]))
+                pid = (p.project / "mcp.pid").read_text()
+                channel.write({"jsonrpc": "2.0", "id": 9, "method": "session/close",
+                               "params": {"sessionId": channel.sid}})
+                self.assertEqual(channel.next()["result"], {})
+                self.assertTrue(subprocess.run(["ps", "-p", pid], stdout=subprocess.DEVNULL).returncode)
+        stop = self.turn(self.open("codex", servers=[self.mcp()]), "mcp-hang", cancel=lambda: None)[0]
+        self.assertEqual(stop, "cancelled")
+        wire = p.wire.read_text()
+        self.assertIn("mcp_t3-code_who", wire)
+        self.assertNotRegex(wire, "PRIVATE|MCP_TOKEN|/bin/mcp|--serve")
+
+    def test_mcp_over_http(self):
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_DELETE(self):
+                seen.append("closed")
+                self.send_response(204)
+                self.end_headers()
+
+            def do_POST(self):
+                row = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                seen.append((self.headers["Authorization"], self.headers["Mcp-Session-Id"]))
+                if "id" not in row:
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+                result = {"initialize": {"protocolVersion": "2025-06-18"},
+                          "tools/list": {"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]},
+                          "tools/call": {"content": [{"type": "text", "text": str(row["params"].get("arguments"))}]},
+                          }[row["method"]]
+                data = json.dumps({"jsonrpc": "2.0", "id": row["id"], "result": result})
+                stream = row["method"] == "tools/call"
+                if stream:
+                    data = f'event: message\ndata: {{"method": "notifications/progress"}}\n\ndata: {data}\n\n'
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream" if stream else "application/json")
+                self.send_header("Mcp-Session-Id", "abc")
+                self.end_headers()
+                self.wfile.write(data.encode())
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            channel = self.open("codex", servers=[{
+                "type": "http", "name": "web", "url": f"http://127.0.0.1:{server.server_port}/PRIVATE-PATH",
+                "headers": [{"name": "Authorization", "value": "PRIVATE-HEADER"}]}])
+            results = self.turn(channel, "mcp-http")[3]
+            self.assertEqual(results, [("completed", [{"type": "text", "text": "{'text': 'hi'}"}])])
+            channel.close()
+            wait_for(lambda: "closed" in seen)
+            server.shutdown()
+        self.assertEqual(seen[:2], [("PRIVATE-HEADER", None), ("PRIVATE-HEADER", "abc")])
+        self.assertNotIn("PRIVATE", self.pair.wire.read_text())
+
+    def test_resume(self):
+        p = self.pair
+        kept = Path(p.host["HOME"]) / "agent-sessions" / p.clientkey
+        for provider in ("codex", "claude", "agy"):
+            with self.subTest(provider=provider):
+                first = self.open(provider)
+                self.turn(first, "PINEAPPLE")
+                # The connection between the computers drops in the middle of the conversation.
+                p.reconnect()
+                self.assertEqual(self.turn(first, "recall")[1], "remembers")
+                first.close()
+                again = self.open(provider, load=first.sid)
+                self.assertTrue(again.capabilities["loadSession"])
+                self.assertEqual(again.replayed, [
+                    ("user_message_chunk", "PINEAPPLE"), ("agent_message_chunk", "done"),
+                    ("user_message_chunk", "recall"), ("agent_message_chunk", "remembers")])
+                self.assertEqual(self.turn(again, "recall")[1], "remembers")
+                again.close()
+                self.assertEqual(self.turn(self.open(provider), "recall")[1], "forgot")
+                other = "claude" if provider == "codex" else "codex"
+                for bad, agent in ((first.sid, other), ("0" * 32, provider), ("../" + first.sid, provider)):
+                    with self.assertRaises(Error):
+                        self.open(agent, load=bad)
+        # Listing the models leaves nothing behind.
+        self.open("claude").close()
+        wait_for(lambda: all((d / "session.json").exists() for d in kept.iterdir()))
+        self.assertEqual(kept.stat().st_mode & 0o777, 0o700)
+        projects = Path(p.host["HOME"]) / ".claude/projects"
+        self.assertTrue(list(projects.rglob("*.jsonl")))
+        mine = projects / "mine/personal.jsonl"
+        mine.parent.mkdir()
+        mine.write_text("{}")
+        p.revoke()
+        self.assertFalse(kept.exists())
+        self.assertEqual(list(projects.rglob("*")), [mine.parent, mine])
+        p.allow()
+        with self.assertRaisesRegex(Error, "not stored"):
+            self.open("claude", load=first.sid)
+
+    def test_lost_transcript(self):
+        """Claude Code deletes old conversations by itself. Eco's copy continues them."""
+        channel = self.open("claude")
+        self.turn(channel, "PINEAPPLE")
+        channel.close()
+        shutil.rmtree(Path(self.pair.host["HOME"]) / ".claude")
+        self.assertEqual(self.turn(self.open("claude", load=channel.sid), "recall")[1], "remembers")
+
+    def test_t3_any_folder(self):
+        p = self.pair
+        t3 = p.base / "t3"
+        (t3 / "userdata").mkdir(parents=True)
+        env = dict(p.client, T3CODE_HOME=str(t3))
+        self.assertIn("any project", output(env, *p.flags, "t3", "add"))
+        entries = json.loads((t3 / "userdata/settings.json").read_text())["providerInstances"]
+        self.assertEqual({k: v["config"]["commandArgs"] for k, v in entries.items()}, {
+            f"eco-casa-{a}": ["--host", "casa", "acp", a] for a in ("codex", "claude", "agy")})
+        output(env, *p.flags, "t3", "remove")
+        self.assertFalse((Path(env["ECO_HOME"]) / "t3.conf").exists())
+
+
+class SharedFolder(ClientSide):
+    """The same tools through --share, which stays limited to one folder."""
+
+    options = {"overrides": {"ECO_AGENT_BEAT": ".25"}, "tee": True}
+    test_any_folder = test_paths_and_environment = test_mcp_over_http = None
+    test_lost_transcript = test_t3_any_folder = test_cancel_command = None
+    test_cancel_while_reconnecting = None
+
+    def setUp(self):
+        super().setUp()
+        self.pair.acp = [BINARY, *self.pair.flags, "--share", "mirai", "acp"]
+
+    def test_only_that_folder(self):
+        output(self.pair.host, "--host", "mac", "--share", "mirai", "agents", "allow")
+        with self.assertRaisesRegex(Error, "exact folder"):
+            self.turn(self.open("codex", self.pair.base), "go")
+        self.pair.acp = [BINARY, *self.pair.flags, "acp"]
+        with self.assertRaisesRegex(Error, "different folder"):
+            self.open("codex")
 
 
 if __name__ == "__main__":

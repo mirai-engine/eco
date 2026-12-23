@@ -680,9 +680,11 @@ them.
 
 ## Adapters for agents and tools
 
-The [remote agents adapter](agents.md) runs the provider CLI on a paired device,
-routes project tools back to a named share here and serves a local ACP command for T3 Code.
-After granting the device access to a local folder, choose **Devices → computer → Ask to
+The [remote agents adapter](agents.md) runs the provider CLI on a paired device and serves a
+local ACP command for T3 Code. The project tools and MCP servers run here, in the folder of each
+session. The owner of the agent computer allows it with `eco --host DEVICE agents allow`, and
+`eco --host casa t3 add` adds the agents to T3 Code. With `--share`, the tools go through a named
+share instead. After granting the device access to a local folder, choose **Devices → computer → Ask to
 use agents** or use `eco --host casa --share mirai agents request`. The agent computer chooses
 the providers, whether to share subscription limits, and a duration of one connection,
 12 hours, one day, one week or permanent access. The local folder grant remains independent.

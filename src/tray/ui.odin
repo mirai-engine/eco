@@ -486,7 +486,7 @@ time_left :: proc(expiry, now: u64) -> string {
 
 agent_grant_row :: proc(a: ^App, y: int, grant: eco.Agent_Grant, once: bool) {
     duration := "This connection" if once else time_left(grant.expiry,eco.unix_now())
-    share := grant.share if grant.share != "" else "Any granted folder"
+    share := grant.share if grant.share != "" else "Any folder"
     stats := "Limits hidden" if grant.no_usage else "Limits shared"
     text(a,{36,y,a.width-260,26},fmt.tprintf("%s   ·   %s",share,grant.providers))
     text(a,{36,y+27,a.width-260,24},fmt.tprintf("%s   ·   %s",duration,stats),muted,0)
@@ -593,20 +593,22 @@ device_page :: proc(a: ^App, y0: int, peer: ^eco.Trust_Entry, trusted: bool) -> 
             agent_grant_row(a,y,once,true)
         } else if grant != {} {
             agent_grant_row(a,y,grant,false)
-        } else if alias == "" {
-            y += paragraph(a,36,y,w-72,fmt.tprintf("Pair both ways to let %s use your agents.",name))-40
         } else if a.confirm == .Agents {
-            y += 10+paragraph(a,36,y,w-72,fmt.tprintf("%s can send prompts, spend your quota and see your subscription limits. The agents work on its folders, not on this computer.",name),warn)
+            y += 10+paragraph(a,36,y,w-72,fmt.tprintf("%s can send prompts, spend your quota and see your subscription limits. The agents work on its files, not on this computer.",name),warn)
             text(a,{36,y,132,42},"Its folder")
-            field(a,{176,y,w-212,42},&a.manual_share,"Any folder it shares with you")
+            field(a,{176,y,w-212,42},&a.manual_share,"Any of its folders")
             y += 54
             labels := agent_labels
             text(a,{36,y,132,42},"Duration")
             segment(a,{176,y,w-212,42},labels[1:],a.manual_period,.ManualPeriod)
             y += 54
             button(a,{36,y,120,38},"Cancel",{kind=.Select,key=key})
-            if a.manual_share == "" || eco.valid_name(a.manual_share) {
-                button(a,{w-220,y,184,38},"Allow all three",{kind=.AllowAgents,key=key,value=alias},ink,true)
+            if a.manual_share != "" && alias == "" {
+                text(a,{176,y,w-212,38},"Pair both ways to choose one folder, or leave it empty.",warn,0)
+            } else if a.manual_share == "" || eco.valid_name(a.manual_share) {
+                // A device that paired in one direction has no name here, only its key.
+                button(a,{w-220,y,184,38},"Allow all three",
+                       {kind=.AllowAgents,key=key,value=alias if alias != "" else key},ink,true)
             } else {
                 text(a,{176,y,w-212,38},"Enter a folder name as shown in Eco, without its path.",warn,0)
             }
@@ -895,7 +897,7 @@ remote_agents :: proc(a: ^App, y0: int, host, key: string) -> int {
     if r.agents != "" {
         until := "" if r.agents_left == 0 else fmt.tprintf(" %s.",time_left(eco.unix_now()+r.agents_left,eco.unix_now()))
         info = fmt.tprintf("%s lets you use %s on %s.%s",host,provider_names(r.agents),
-                           fmt.tprintf("your folder %s",r.agents_folder) if r.agents_folder != "" else "any folder you share with it",until)
+                           fmt.tprintf("your folder %s",r.agents_folder) if r.agents_folder != "" else "any folder of this computer",until)
     }
     y += 12+paragraph(a,36,y,w-72,info)
     added := T3_Entry{}
@@ -913,7 +915,7 @@ remote_agents :: proc(a: ^App, y0: int, host, key: string) -> int {
     }
     y += 52
     if added != {} {
-        text(a,{36,y,w-272,38},fmt.tprintf("In T3 Code   ·   Folder %s%s",added.share,
+        text(a,{36,y,w-272,38},fmt.tprintf("In T3 Code   ·   %s%s",fmt.tprintf("Folder %s",added.share) if added.share != "" else "Any folder",
              "   ·   Limits shown while Eco is open" if added.usage else ""),muted,0)
         button(a,{w-226,y,190,38},"Remove from T3 Code",{kind=.T3Remove,key=host},danger)
         y += 46

@@ -71,20 +71,66 @@ save_agent_grant :: proc(key: [32]byte, grant: Agent_Grant) -> bool {
     i := peer_index(&p, key)
     if !ok || !p.enabled || i < 0 { return false }
     p.peers[i].agents = grant
-    return save_policy(path, &p)
+    if !save_policy(path, &p) { return false }
+    if grant == {} { forget_agent_sessions(key) }
+    return true
+}
+
+// Deletes what the agents kept to continue the conversations of a device. The runtime also
+// removes what Claude Code wrote. Without it, the conversations cannot be opened again.
+forget_agent_sessions :: proc(key: [32]byte) {
+    dir := fmt.tprintf("%s/agent-sessions/%s", eco_home(), hex_key(key))
+    if !os.exists(dir) { return }
+    if prefix, ok := agent_command(); ok {
+        args := make([]string, len(prefix)+2, context.temp_allocator)
+        copy(args, prefix)
+        args[len(prefix)], args[len(prefix)+1] = "forget", hex_key(key)
+        _, _, _, _ = os.process_exec({command = args}, context.temp_allocator)
+    }
+    if os.exists(dir) { _ = os.remove_all(dir) }
+}
+
+// A device that paired only in its direction has no entry in hosts.conf here. Its public key
+// names it, or the name it gave when pairing if no other device uses that name.
+agent_guest :: proc(p: ^Sharing, entries: []Trust_Entry, name: string, now: u64) -> (key: [32]byte, ok: bool) {
+    exact, is_key := parse_peer(name)
+    for &entry in entries {
+        label := trust_label(&entry)
+        same := entry.key == exact if is_key else label[strings.last_index_byte(label, ':')+1:] == name
+        if !same || !trust_active(&entry, now) || peer_index(p, entry.key) < 0 { continue }
+        if ok && entry.key != key { return {}, false }
+        key, ok = entry.key, true
+    }
+    return
 }
 
 agent_admin :: proc(host: string, args: []string, expected_peer := "", share := "") -> int {
     if share != "" && (args[0] != "allow" || !valid_name(share)) {
         return error_exit("use --share NAME only when granting access to a named project folder")
     }
+    if env("ECO_PEER") != "" { return error_exit("unset ECO_PEER to manage agent access") }
     target, ok := resolve_target(host, REQUEST_PC, true)
-    if !ok || target.pin == "" || target.identity == "" || env("ECO_PEER") != "" ||
-       (expected_peer != "" && expected_peer != target.pin) {
-        return error_exit("pair both ways first; agent access requires a saved host key and peer pin")
+    key: [32]byte
+    if ok && target.pin != "" && target.identity != "" {
+        key, ok = parse_peer(target.pin)
+    } else if share != "" {
+        // The tools of a folder come back through a connection of this computer.
+        return error_exit("pair both ways to limit agents to a folder, or leave out --share")
+    } else {
+        p, loaded := load_policy(policy_path())
+        entries, valid := trust_load(fmt.tprintf("%s/clients", eco_home()))
+        ok = loaded && valid && p.enabled
+        if ok { key, ok = agent_guest(&p, entries, host, unix_now()) }
+        target.pin, target.identity = hex_key(key), server_identity()
     }
-    key, valid := parse_peer(target.pin)
-    if !valid { return error_exit("invalid peer key") }
+    if !ok || target.identity == "" || (expected_peer != "" && expected_peer != target.pin) {
+        // The name of a device that paired in one direction is the one it chose.
+        entries, _ := trust_load(fmt.tprintf("%s/clients", eco_home()))
+        for &entry in entries {
+            if trust_active(&entry, unix_now()) { fmt.eprintfln("  %s  %s", hex_key(entry.key), trust_label(&entry)) }
+        }
+        return error_exit("no single paired device has that name. Use --host with a name or key of the paired devices above")
+    }
     if args[0] == "revoke" && len(args) == 1 {
         if !save_agent_grant(key, {}) { return error_exit("cannot revoke agent access") }
         // Single-connection approvals only exist on the running listener.
@@ -119,8 +165,8 @@ agent_admin :: proc(host: string, args: []string, expected_peer := "", share := 
     if !save_agent_grant(key, g) {
         return error_exit("cannot save grant; pair this device first")
     }
-    fmt.printfln("Allowed %s to use %s for %s (%s)", host, g.providers,
-                 g.share if g.share != "" else "any granted folder", usage_flag(g))
+    fmt.printfln("Allowed %s (%s) to use %s on %s (%s)", host, target.pin, g.providers,
+                 fmt.tprintf("its folder %s", g.share) if g.share != "" else "any of its folders", usage_flag(g))
     return 0
 }
 
@@ -167,7 +213,7 @@ agent_cli :: proc(host, share: string, args: []string) -> int {
     if args[0] == "t3" && len(args) == 2 && args[1] == "serve" && host == "" && share == "" {
         // Reads the computers to report from t3.conf.
     } else if host == "" || share == REQUEST_PC || (share != "" && args[0] != "acp" && args[0] != "t3") {
-        return error_exit("use --host NAME and, for acp, --share LOCAL_FOLDER")
+        return error_exit("use --host NAME. Only acp and t3 take --share LOCAL_FOLDER")
     }
     prefix, ok := agent_command()
     if !ok { return error_exit("install eco-agents next to eco and Python 3.9+ (or set ECO_AGENT_PYTHON)") }

@@ -166,7 +166,7 @@ load_t3 :: proc(home: string) -> []T3_Entry {
     rest := string(data)
     for line in strings.split_lines_iterator(&rest) {
         f := strings.split(line, "\t", context.temp_allocator)
-        if len(f) != 4 || !eco.valid_name(f[0]) || !eco.valid_name(f[1]) { continue }
+        if len(f) != 4 || !eco.valid_name(f[0]) || (f[1] != "" && !eco.valid_name(f[1])) { continue }
         append(&entries, T3_Entry{f[0], f[1], f[2] == "usage"})
     }
     return entries[:]

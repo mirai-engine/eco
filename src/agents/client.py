@@ -185,4 +185,4 @@ def main(host, share, action, *args):
         from acp import ACP
         parser.add_argument("provider", choices=PROVIDERS)
         opts = parser.parse_args(args)
-        ACP(host, name(share), opts.provider, Channel).serve()
+        ACP(host, name(share) if share else "", opts.provider, Channel).serve()

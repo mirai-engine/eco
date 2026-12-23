@@ -210,10 +210,11 @@ t3_computers :: proc(t: ^testing.T) {
     testing.expect(t, len(load_t3(dir)) == 0)
     path := fmt.tprintf("%s/t3.conf", dir)
     defer _ = os.remove(path)
-    text := "casa\tmirai\tusage\tcodex=eco-casa-codex\nbad line\noffice\twork\tno-usage\tagy=eco-office-agy\n"
+    text := "casa\tmirai\tusage\tcodex=eco-casa-codex\nbad line\noffice\twork\tno-usage\tagy=eco-office-agy\nlab\t\tusage\tcodex=eco-lab-codex\n"
     testing.expect(t, eco.save_private(path, transmute([]byte)text))
     entries := load_t3(dir)
-    testing.expect(t, len(entries) == 2 && entries[0] == {"casa", "mirai", true} && entries[1] == {"office", "work", false})
+    testing.expect(t, len(entries) == 3 && entries[0] == {"casa", "mirai", true} && entries[1] == {"office", "work", false} &&
+                      entries[2] == {"lab", "", true})
 }
 
 @(test)

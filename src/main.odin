@@ -50,8 +50,10 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   agents [--json]                    discover allowed agents on --host NAME
   agents request                     ask --host NAME to share agents for --share LOCAL_FOLDER
   agents allow [--for 12h|1d|1w|always] [--no-usage] [codex] [claude] [agy] | agents revoke
-                                     manage LOCAL agents for --host NAME, limit allow to --share NAME
-  acp codex|claude|agy               serve ACP for --host NAME, operating on --share LOCAL_FOLDER
+                                     let the paired device --host NAME use the agents of THIS computer
+                                     on any of its folders, or only on --share NAME
+  acp codex|claude|agy               serve ACP with the agents of --host NAME. The tools run here, in the
+                                     folder of each session, or through --share LOCAL_FOLDER
   usage [--serve PORT]               T3 subscription limits from --host NAME
   t3 add|remove                      add the agents of --host NAME to T3 Code on this computer
   tools                              expose the named target over MCP stdio
@@ -116,15 +118,20 @@ process_exit :: proc(code: u32) -> int {
     return int(code)
 }
 
-local_identity :: proc() -> int {
+// The public key of the managed server, or nothing before its first start.
+server_identity :: proc() -> string {
     key: ecdh.Private_Key
     defer ecdh.private_key_clear(&key)
-    if !load_private(fmt.tprintf("%s/server.key", eco_home()), &key) {
-        return error_exit("start the managed Eco server to create its identity first")
-    }
+    if !load_private(fmt.tprintf("%s/server.key", eco_home()), &key) { return "" }
     public: [32]byte
     ecdh.private_key_public_bytes(&key, public[:])
-    fmt.println(hex_key(public))
+    return hex_key(public)
+}
+
+local_identity :: proc() -> int {
+    identity := server_identity()
+    if identity == "" { return error_exit("start the managed Eco server to create its identity first") }
+    fmt.println(identity)
     return 0
 }
 

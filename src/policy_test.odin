@@ -193,3 +193,28 @@ agent_expiry_and_folder :: proc(t: ^testing.T) {
         testing.expectf(t,!parsed,"accepted %q",bad)
     }
 }
+
+@(test)
+agent_guest_without_a_return_route :: proc(t: ^testing.T) {
+    first, second, stranger: [32]byte = 1, 2, 3
+    entries := []Trust_Entry{trust_entry(first[:], "192.168.1.5:8443:tomas"), trust_entry(second[:], "laptop"),
+                             trust_entry(stranger[:], "stranger")}
+    p, _ := parse_policy(POLICY_HEADER)
+    set_peer(&p, first, false)
+    set_peer(&p, second, false)
+    for name, i in ([]string{"tomas", "laptop", hex_key(first)}) {
+        key, ok := agent_guest(&p, entries, name, 10)
+        testing.expectf(t, ok && key == (second if i == 1 else first), "cannot find %q", name)
+    }
+    for name in ([]string{"", "toma", "5:8443:tomas", "stranger", hex_key(stranger)}) {
+        _, ok := agent_guest(&p, entries, name, 10)
+        testing.expectf(t, !ok, "accepted %q", name)
+    }
+    // Two devices can say that they have the same name. Only the key tells them apart.
+    entries[1] = trust_entry(second[:], "10.0.0.1:1:tomas")
+    _, ambiguous := agent_guest(&p, entries, "tomas", 10)
+    testing.expect(t, !ambiguous)
+    entries[1].revoked = true
+    key, ok := agent_guest(&p, entries, "tomas", 10)
+    testing.expect(t, ok && key == first)
+}

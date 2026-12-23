@@ -60,7 +60,8 @@ forget :: proc(a: ^App, key: string) -> bool {
     if i := eco.peer_index(&policy, pub); i >= 0 {
         eco.set_peer(&policy, pub, false)
         ordered_remove(&policy.peers, i)
-        return eco.save_policy(path, &policy)
+        if !eco.save_policy(path, &policy) { return false }
+        eco.forget_agent_sessions(pub)
     }
     return true
 }

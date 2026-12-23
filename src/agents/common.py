@@ -1,6 +1,7 @@
 """Bounded JSON lines shared by the agent client, worker and provider CLIs."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 import queue
@@ -8,13 +9,30 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 PROVIDERS = ("codex", "claude", "agy")
-MAX_LINE = 4 * 1024 * 1024
+MAX_LINE = 32 * 1024 * 1024
 MAX_PROMPT = 512 * 1024
+MAX_IMAGE = 10 * 1024 * 1024  # One image, decoded.
+MAX_IMAGES = 16 * 1024 * 1024  # Every image of a prompt or of a tool result, decoded.
+MIMES = ("image/png", "image/jpeg", "image/webp", "image/gif")
 ECO = sys.argv[1] if len(sys.argv) > 1 else ""
-PROTOCOL = 1
+PROTOCOL = 2
+
+
+def interval(value):
+    try:
+        return min(max(float(value), .05), 60)
+    except ValueError:
+        return 15
+
+
+# Whoever works while the other end waits says so every BEAT seconds. Silence for
+# STALL seconds means the connection is dead, however long the work itself takes.
+BEAT = interval(os.environ.get("ECO_AGENT_BEAT", "15"))
+STALL = 8 * BEAT
 
 
 class Error(Exception):
@@ -60,6 +78,72 @@ def send(data):
     with _write_lock:
         sys.stdout.buffer.write(encode(data))
         sys.stdout.buffer.flush()
+
+
+class Beat:
+    """Keep telling the other end that this one is still working."""
+
+    def __init__(self, write, message):
+        self.write, self.message = write, message
+        self.stop = threading.Event()
+
+    def _run(self):
+        while not self.stop.wait(BEAT):
+            try:
+                self.write(self.message)
+            except (Error, OSError, ValueError):
+                return
+
+    def __enter__(self):
+        threading.Thread(target=self._run, daemon=True).start()
+        return self
+
+    def __exit__(self, *_):
+        self.stop.set()
+
+
+def image(data, mime):
+    """Check an image received as base64. The type comes from its bytes, not from its label."""
+    if mime not in MIMES or not isinstance(data, str) or len(data) > MAX_IMAGE * 4 // 3 + 4:
+        raise Error("Use PNG, JPEG, WebP or GIF images of up to 10 MiB")
+    try:
+        raw = base64.b64decode(data, validate=True)
+    except ValueError:
+        raw = b""
+    found = image_type(raw)
+    if not found or len(raw) > MAX_IMAGE:
+        raise Error("Use PNG, JPEG, WebP or GIF images of up to 10 MiB")
+    return {"data": data, "mimeType": found}, len(raw)
+
+
+def image_type(raw):
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    return None
+
+
+def images(values):
+    """Check the images of one message together."""
+    if not isinstance(values, list) or len(values) > 32:
+        raise Error("Too many images in one message")
+    result, total = [], 0
+    for value in values:
+        checked, size = image(value.get("data"), value.get("mimeType"))
+        result.append(checked)
+        total += size
+    if total > MAX_IMAGES:
+        raise Error("The images of one message must fit in 16 MiB")
+    return result
+
+
+def home():
+    return Path(os.environ.get("ECO_HOME") or Path.home() / ".eco")
 
 
 def eco_env(keys=None):
@@ -115,25 +199,20 @@ def stop(p):
             p.wait()
 
 
-class Child:
+class Inbox:
     """Read one JSON line at a time, with deadlines even on Windows pipes."""
 
-    def __init__(self, argv, cwd=None, env=None):
+    def __init__(self, stream):
+        self.stream = stream
         self.inbox = queue.Queue(maxsize=32)
-        self.closing = threading.Lock()
         self.done = threading.Event()
-        try:
-            self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=subprocess.DEVNULL, cwd=cwd, env=env)
-        except OSError:
-            raise Error("Cannot start " + Path(argv[0]).name) from None
         self.reader = threading.Thread(target=self._drain, daemon=True)
         self.reader.start()
 
     def _drain(self):
         while not self.done.is_set():
             try:
-                msg = read(self.p.stdout)
+                msg = read(self.stream)
             except (EOFError, Error, OSError, ValueError):
                 msg = None
             while not self.done.is_set():
@@ -145,21 +224,46 @@ class Child:
             if msg is None:
                 return
 
-    def write(self, data):
-        try:
-            self.p.stdin.write(encode(data))
-            self.p.stdin.flush()
-        except (OSError, ValueError):
-            raise Error("Connection closed") from None
-
-    def next(self, timeout=60):
-        try:
-            msg = self.inbox.get(timeout=timeout)
-        except queue.Empty:
-            raise Error("No response before timeout") from None
+    def next(self, timeout=60, canceled=None):
+        """Wait for a message, or without limit with None. Setting canceled ends the wait."""
+        end = None if timeout is None else time.monotonic() + timeout
+        while True:
+            left = None if end is None else max(end - time.monotonic(), 0)
+            try:
+                msg = self.inbox.get(timeout=left if canceled is None else min(.25, .25 if left is None else left))
+                break
+            except queue.Empty:
+                if canceled is not None and canceled.is_set():
+                    raise Error("Canceled") from None
+                if left is not None and left <= .25:
+                    raise Error("No response before timeout") from None
         if msg is None:
             raise Error("Process closed the channel or sent an invalid response")
         return msg
+
+
+class Child(Inbox):
+    def __init__(self, argv, cwd=None, env=None):
+        self.closing = threading.Lock()
+        self.writing = threading.Lock()
+        try:
+            self.p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, cwd=cwd, env=env)
+        except OSError:
+            raise Error("Cannot start " + Path(argv[0]).name) from None
+        super().__init__(self.p.stdout)
+
+    def write(self, data):
+        raw = encode(data)
+        try:
+            with self.writing:
+                self.p.stdin.write(raw)
+                self.p.stdin.flush()
+        except (OSError, ValueError):
+            raise Error("Connection closed") from None
+
+    def alive(self):
+        return not self.done.is_set() and self.reader.is_alive()
 
     def close(self):
         with self.closing:
