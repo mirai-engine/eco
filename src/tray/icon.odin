@@ -7,7 +7,7 @@ when ODIN_OS == .Linux {
     foreign import sni "../../.eco-deps/libeco_sni.a"
     foreign sni {
         eco_sni_open :: proc "c" () -> rawptr ---
-        eco_sni_update :: proc "c" (item, pixels: rawptr, toggle, server: cstring,
+        eco_sni_update :: proc "c" (item, pixels: rawptr, toggle: cstring,
                                     hosts: [^]cstring, count, hosts_changed: i32) ---
         eco_sni_poll :: proc "c" (item: rawptr) -> i32 ---
         eco_sni_close :: proc "c" (item: rawptr) ---
@@ -18,9 +18,9 @@ Icon :: struct {
     logo: ^s.Texture,
     item: rawptr,
     tray: ^s.Tray,
-    toggle, server: ^s.TrayEntry,
+    toggle: ^s.TrayEntry,
     color: u32,
-    visible, managed, external: bool,
+    visible: bool,
     hosts: [dynamic]string,
     pixels: [1024]u32,
 }
@@ -79,22 +79,18 @@ update_icon :: proc(a: ^App) {
     color := u32(0xff96a2b4)
     if a.status.mode != "" { color = 0xff46dca1 }
     if a.status.pending.code != "" || a.status.access.ticket != "" { color = 0xffffba53 }
-    managed, external := a.server != nil, a.server == nil && a.status.mode != ""
     changed := len(icon.hosts) != len(a.hosts)
     if !changed {
         for host, i in a.hosts { if host.name != icon.hosts[i] { changed = true; break } }
     }
-    if !changed && icon.color == color && icon.visible == a.visible &&
-       icon.managed == managed && icon.external == external { return }
-    icon.color, icon.visible, icon.managed, icon.external = color, a.visible, managed, external
+    if !changed && icon.color == color && icon.visible == a.visible { return }
+    icon.color, icon.visible = color, a.visible
     badge(&icon.pixels, color)
     surface := s.CreateSurfaceFrom(32, 32, .ARGB8888, &icon.pixels, 128)
     if surface == nil { return }
     defer s.DestroySurface(surface)
     _ = s.SetWindowIcon(a.window, surface)
     toggle: cstring = "Hide Control Window" if a.visible else "Show Control Window"
-    server: cstring = "Stop Allowing Connections" if a.server != nil else "Allow Connections"
-    if a.server == nil && a.status.mode != "" { server = "Managed Elsewhere" }
     for host in icon.hosts { delete(host) }
     clear(&icon.hosts)
     names := make([]cstring, len(a.hosts), context.temp_allocator)
@@ -103,13 +99,12 @@ update_icon :: proc(a: ^App) {
         names[i] = z(host.name)
     }
     when ODIN_OS == .Linux {
-        eco_sni_update(icon.item, &icon.pixels, toggle, server, raw_data(names),
+        eco_sni_update(icon.item, &icon.pixels, toggle, raw_data(names),
                        i32(len(names)), i32(changed))
     } else {
         if icon.tray != nil && !changed {
             s.SetTrayIcon(icon.tray, surface)
             s.SetTrayEntryLabel(icon.toggle, toggle)
-            s.SetTrayEntryLabel(icon.server, server)
             return
         }
         if icon.tray != nil { s.DestroyTray(icon.tray) }
@@ -117,7 +112,6 @@ update_icon :: proc(a: ^App) {
         if icon.tray == nil { show(a, true); return }
         menu := s.CreateTrayMenu(icon.tray)
         icon.toggle = menu_entry(menu, toggle, 1)
-        icon.server = menu_entry(menu, server, 2)
         entry := s.InsertTrayEntryAt(menu, -1, "Control Desktop", {.SUBMENU})
         sub := s.CreateTraySubmenu(entry)
         if len(names) == 0 { s.SetTrayEntryEnabled(entry, false) }
@@ -129,7 +123,6 @@ update_icon :: proc(a: ^App) {
 quick :: proc(a: ^App, id: int) {
     switch id {
     case 1: show(a, !a.visible)
-    case 2: toggle_server(a)
     case 3: a.quit = true
     case:
         if id >= 4 && id-4 < len(a.icon.hosts) { query(a,.Control,a.icon.hosts[id-4]) }

@@ -395,9 +395,8 @@ atomically replaced. Restart the tray after editing this file directly.
 | `agent_command` | One executable name only. GPT uses `codex`, Gemini uses `gemini`, Claude uses `claude` (default). |
 | `terminal_command` | An installed Linux terminal such as `konsole -e`, `Terminal.app` on macOS or `wt.exe` on Windows. Quote an executable path containing spaces with double quotes. Extra flags are space-separated. |
 
-**This PC** lists what each paired device can do here. Permissions belong to one device.
-Eco allows connections whenever it opens. **Allow connections to this computer** stops the server
-for all of them until you turn it on again or reopen Eco.
+**Devices** manages every paired device and what it is allowed to do here. Eco accepts
+connections whenever it runs. **This PC** holds startup and the collapsible **Advanced** settings.
 `access_mode` is a limit shared by every device, not a permission. It is under **Advanced** as
 **Read files**, **Read + write**, **Read + tunnel** or **Everything** (`run`). When it holds back
 a permission, Eco Control says so, names the other devices that raising it would affect and

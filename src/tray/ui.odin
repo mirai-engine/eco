@@ -11,17 +11,22 @@ import eco ".."
 
 Box :: struct {x, y, w, h: int}
 Hit :: struct {rect: Box, intent: Intent}
+Badge :: struct {glyph: Glyph, label: string, fg, bg: u32}
 
-bg :: 0x0b1415
-panel :: 0x122022
-line :: 0x2b4041
-ink :: 0xf1faf8
-muted :: 0xa1b7b6
-accent :: 0x48edc4
+bg         :: 0x0b1415
+panel      :: 0x122022
+panel_alt  :: 0x16282a
+line       :: 0x2b4041
+ink        :: 0xf1faf8
+muted      :: 0xa1b7b6
+accent     :: 0x48edc4
+accent_bg  :: 0x10392f
+warn_bg    :: 0x322a20
 control_bg :: 0x1b2e30
-hover_bg :: 0x294344
-warn :: 0xffc26d
-danger :: 0xff9c9c
+hover_bg   :: 0x294344
+warn       :: 0xffc26d
+danger     :: 0xff9c9c
+dot_off    :: 0x506667
 
 open_fonts :: proc(a: ^App) -> bool {
     paths := []string{eco.env("ECO_TRAY_FONT"), "/usr/share/fonts/inter/InterVariable.ttf",
@@ -68,6 +73,13 @@ fill :: proc(a: ^App, r: Box, color: u32, round := false, radius := 7) {
         if box.h <= 0 { return }
     }
     _ = s.RenderFillRect(a.renderer, &box)
+}
+
+text_width :: proc(a: ^App, label: string, font := 0) -> int {
+    if label == "" || a.fonts[font] == nil { return 0 }
+    w, h: c.int
+    if !t.GetStringSize(a.fonts[font], raw_data(label), c.size_t(len(label)), &w, &h) { return len(label)*8 }
+    return int(math.ceil(f32(w)/max(a.scale, 0.1)))
 }
 
 text :: proc(a: ^App, r: Box, label: string, color: u32 = ink, font := 1, center := false) {
@@ -133,6 +145,62 @@ button :: proc(a: ^App, r: Box, label: string, intent: Intent, color: u32 = ink,
     text(a, {r.x+5,r.y,r.w-10,r.h}, label, bg if active else color, 1, true)
 }
 
+icon_button :: proc(a: ^App, r: Box, glyph: Glyph, label: string, intent: Intent, color: u32 = ink, active := false) {
+    hover := hit_area(a, r, intent)
+    if active || hover || color == ink {
+        fill(a, r, (0x90ffdf if hover else accent) if active else (hover_bg if hover else control_bg), true, 9)
+    }
+    fg := bg if active else color
+    if glyph == .None {
+        text(a, {r.x+6, r.y, r.w-12, r.h}, label, fg, 1, true)
+        return
+    }
+    tw := text_width(a, label, 1)
+    total := 14 + 7 + tw
+    sx := r.x + max(10, (r.w - total)/2)
+    draw_glyph(a, glyph, sx, r.y + (r.h-14)/2, 14, fg)
+    text(a, {sx+21, r.y, r.x+r.w-sx-26, r.h}, label, fg, 1)
+}
+
+badge_width :: proc(a: ^App, b: Badge) -> int {
+    tw := text_width(a, b.label, 0)
+    icon_w := 13 + (5 if b.label != "" else 0) if b.glyph != .None else 0
+    return 16 + icon_w + tw
+}
+
+draw_badge :: proc(a: ^App, x, y, h: int, b: Badge) -> int {
+    bw := badge_width(a, b)
+    fill(a, {x, y, bw, h}, b.bg, true, h/2)
+    cx := x + 8
+    if b.glyph != .None {
+        draw_glyph(a, b.glyph, cx, y + (h-13)/2, 13, b.fg)
+        cx += 18
+    }
+    if b.label != "" {
+        text(a, {cx, y, bw - (cx - x) - 6, h}, b.label, b.fg, 0)
+    }
+    return bw
+}
+
+draw_badges_right :: proc(a: ^App, right_x, y, h: int, badges: []Badge) -> int {
+    x := right_x
+    for i := len(badges) - 1; i >= 0; i -= 1 {
+        bw := badge_width(a, badges[i])
+        x -= bw
+        _ = draw_badge(a, x, y, h, badges[i])
+        x -= 6
+    }
+    return x
+}
+
+draw_badges_left :: proc(a: ^App, start_x, y, h: int, badges: []Badge) -> int {
+    x := start_x
+    for b in badges {
+        x += draw_badge(a, x, y, h, b) + 6
+    }
+    return x
+}
+
 field :: proc(a: ^App, r: Box, target: ^string, hint: string) {
     _ = hit_area(a,r,{kind=.Edit, field=target})
     focused := a.focus == target
@@ -155,16 +223,25 @@ segment :: proc(a: ^App, r: Box, labels: []string, selected: int, kind: Action) 
     }
 }
 
+toggle_switch :: proc(a: ^App, x, y: int, on: bool) {
+    fill(a, {x, y, 36, 20}, accent if on else dot_off, true, 10)
+    fill(a, {x+(19 if on else 3), y+3, 14, 14}, bg if on else ink, true)
+}
+
 toggle :: proc(a: ^App, r: Box, label: string, intent: Intent, on: bool) {
     hover := hit_area(a,r,intent)
-    x,y := r.x+r.w-54,r.y+r.h/2-10
     text(a,{r.x+18,r.y,r.w-78,r.h},label,accent if hover else ink)
-    fill(a,{x,y,36,20}, accent if on else 0x506667,true,10)
-    fill(a,{x+(19 if on else 3),y+3,14,14},bg if on else ink,true)
+    toggle_switch(a, r.x+r.w-54, r.y+r.h/2-10, on)
 }
 
 section :: proc(a: ^App, y: int, label: string) -> int {
     text(a,{36,y,a.width-72,26},label,accent)
+    return y+34
+}
+
+section_icon :: proc(a: ^App, y: int, glyph: Glyph, label: string) -> int {
+    draw_glyph(a, glyph, 36, y+5, 15, accent)
+    text(a, {58, y, a.width-94, 26}, label, accent)
     return y+34
 }
 
@@ -173,8 +250,16 @@ option :: proc(a: ^App, y: int, title, subtitle: string, intent: Intent, on: boo
     hover := hit_area(a,{36,y,w-72,62},intent)
     text(a,{54,y+9,w-190,24},title,accent if hover else ink)
     text(a,{54,y+33,w-190,20},subtitle,muted,0)
-    fill(a,{w-90,y+21,36,20}, accent if on else 0x506667,true,10)
-    fill(a,{w-90+(19 if on else 3),y+24,14,14},bg if on else ink,true)
+    toggle_switch(a, w-90, y+21, on)
+}
+
+option_icon :: proc(a: ^App, y: int, glyph: Glyph, title, subtitle: string, intent: Intent, on: bool) {
+    w := a.width
+    hover := hit_area(a, {36, y, w-72, 54}, intent)
+    draw_glyph(a, glyph, 54, y+18, 17, accent if on || hover else muted)
+    text(a, {82, y+7, w-218, 22}, title, accent if hover else ink)
+    text(a, {82, y+29, w-218, 18}, subtitle, muted, 0)
+    toggle_switch(a, w-90, y+17, on)
 }
 
 heading :: proc(a: ^App, y: int, label: string, action := "", intent := Intent{}, primary := false) {
@@ -184,34 +269,26 @@ heading :: proc(a: ^App, y: int, label: string, action := "", intent := Intent{}
 
 row :: proc(a: ^App, y: int, title, subtitle, value: string, intent: Intent) {
     w := a.width
-    r := Box{36,y,w-72,76}
+    r := Box{36,y,w-72,70}
     hover := hit_area(a,r,intent)
     if hover { fill(a,r,panel,true,10) }
-    text(a,{52,y+10,w-340,30},title,accent if hover else ink)
-    text(a,{52,y+40,w-140,24},subtitle,muted,0)
-    text(a,{w-282,y+10,190,30},value,muted,0,true)
-    text(a,{w-78,y+15,26,42},"›",accent if hover else muted,2,true)
-    fill(a,{52,y+75,w-104,1},line)
+    text(a,{52,y+10,w-340,28},title,accent if hover else ink)
+    text(a,{52,y+38,w-140,22},subtitle,muted,0)
+    text(a,{w-274,y+10,188,28},value,muted,0,true)
+    draw_glyph(a, .Chevron_Right, w-68, y+27, 15, accent if hover else muted)
+    fill(a,{52,y+69,w-104,1},line)
 }
 
 settings_page :: proc(a: ^App, y0: int) -> int {
     y,w := y0,a.width
-    local := a.page == .Server
-    heading(a,y,"Advanced" if local else "Local terminal","Cancel",{kind=.Settings})
-    y += 74
-    if local {
-        text(a,{36,y,152,40},"Listen address",muted)
-        field(a,{200,y,w-236,40},&a.draft_address,"IP:port")
-        y += 54
-    }
-    text(a,{36,y,156,40},"Root directory" if local else "Terminal",muted)
-    field(a,{200,y,w-236,40},&a.draft_path,"Absolute path" if local else "Terminal and options")
-    y += 58
-    if local { text(a,{36,y,w-72,24},"Keep private files outside shared folders.",muted,0) }
-    else { text(a,{36,y,w-72,24},"Ctrl+] detaches. Your terminal may keep scrollback.",muted,0) }
-    button(a,{w-208,y+48,172,40},"Save and restart" if local && a.server!=nil else "Save",
-           {kind=.Save},ink,true)
-    return y+112
+    heading(a,y,"Local terminal","Cancel",{kind=.Settings})
+    y += 68
+    text(a,{36,y,156,40},"Terminal",muted)
+    field(a,{200,y,w-236,40},&a.draft_path,"Terminal and options")
+    y += 54
+    text(a,{36,y,w-72,22},"Ctrl+] detaches.",muted,0)
+    button(a,{w-196,y+38,160,40},"Save",{kind=.Save},ink,true)
+    return y+98
 }
 
 current_mode :: proc(a: ^App) -> int {
@@ -280,6 +357,49 @@ access_summary :: proc(a: ^App, peer: ^eco.Trust_Entry) -> string {
     return strings.join(parts[:],", ",context.temp_allocator) if len(parts) > 0 else "No access"
 }
 
+peer_badges :: proc(a: ^App, peer: ^eco.Trust_Entry) -> []Badge {
+    out := make([dynamic]Badge, context.temp_allocator)
+    i := eco.peer_index(&a.policy, peer.key)
+    now := eco.unix_now()
+    if is_trusted(a, peer) {
+        lbl := "Full" if peer.expires_at == 0 else fmt.tprintf("Full · %s", time_left(peer.expires_at, now))
+        append(&out, Badge{.Monitor, lbl, accent, accent_bg})
+    } else if i >= 0 {
+        if a.policy.peers[i].view_only {
+            append(&out, Badge{.Eye, "Screen", accent, accent_bg})
+        }
+        folders := 0
+        first_folder := ""
+        for rule in a.policy.rules {
+            if rule.key == peer.key && (rule.expiry == 0 || rule.expiry > now) {
+                if folders == 0 { first_folder = rule.name }
+                folders += 1
+            }
+        }
+        if folders == 1 {
+            append(&out, Badge{.Folder_Open, first_folder, accent, accent_bg})
+        } else if folders > 1 {
+            append(&out, Badge{.Folder_Open, fmt.tprintf("%d folders", folders), accent, accent_bg})
+        }
+    }
+    key := eco.hex_key(peer.key)
+    if i >= 0 && (eco.agent_active(a.policy.peers[i].agents, now) || a.status.agent_once[key] != {}) {
+        append(&out, Badge{.Spark, "Agents", accent, accent_bg})
+    }
+    if a.status.once[key] != "" {
+        append(&out, Badge{.Clock, "Session", accent, accent_bg})
+    }
+    if len(out) == 0 {
+        append(&out, Badge{.None, "No access", muted, control_bg})
+    }
+    return out[:]
+}
+
+peer_is_limited :: proc(a: ^App, peer: ^eco.Trust_Entry) -> bool {
+    i := eco.peer_index(&a.policy, peer.key)
+    return i >= 0 && limited_rights(a, device_rights(a, &a.policy.peers[i])) != 0
+}
+
 // macOS keeps two switches of its own. Mention them only when a device needs them.
 mac_permissions :: proc(a: ^App, y0: int, watch, control: bool) -> int {
     y,w := y0,a.width
@@ -287,13 +407,14 @@ mac_permissions :: proc(a: ^App, y0: int, watch, control: bool) -> int {
     screen, input := !a.mac_screen, control && !a.mac_input
     if !screen && !input { return y }
     height := 74+(50 if screen else 0)+(50 if input else 0)
-    fill(a,{36,y,w-72,height},0x322a20,true,12)
-    text(a,{54,y+12,w-108,26},"macOS also has to allow this",warn)
-    text(a,{54,y+38,w-108,22},"Until you turn it on, no device can see or control this screen.",ink,0)
+    fill(a,{36,y,w-72,height},warn_bg,true,12)
+    draw_glyph(a, .Warn, 54, y+16, 16, warn)
+    text(a,{78,y+12,w-132,26},"macOS permissions required",warn)
+    text(a,{54,y+38,w-108,22},"Turn these on in System Settings to share this screen.",ink,0)
     y += 70
     for missing, i in ([]bool{screen,input}) {
         if !missing { continue }
-        text(a,{54,y,w-300,38},"Show this screen" if i == 0 else "Use the mouse and keyboard")
+        text(a,{54,y,w-300,38},"Screen Recording" if i == 0 else "Accessibility (mouse & keyboard)")
         button(a,{w-244,y,190,38},"Open System Settings" if a.mac_asked[i] else "Allow…",
                {kind=.MacAllow,key="screen" if i == 0 else "input",index=i},ink,true)
         y += 50
@@ -301,63 +422,109 @@ mac_permissions :: proc(a: ^App, y0: int, watch, control: bool) -> int {
     return y0+height+14
 }
 
-advanced_page :: proc(a: ^App, y0: int) -> int {
-    y,w := settings_page(a,y0)+12,a.width
-    fill(a,{36,y,w-72,1},line)
-    y = section(a,y+20,"Limit for all devices")
-    labels, mode := mode_labels, current_mode(a)
-    segment(a,{36,y,w-72,42},labels[:],mode,.Mode)
-    y += 54
-    y += paragraph(a,36,y,w-72,"A limit, not a permission. Each device can still do only what you allow it, and this can hold it back further. Changing it restarts the connections.")
-    if names := also_unlocked(a,len(modes)-1,""); names != "" {
-        y += 8+paragraph(a,36,y+8,w-72,fmt.tprintf("Holding back permissions you gave to %s.",names),warn)
+advanced_card :: proc(a: ^App, y0: int) -> int {
+    w := a.width
+    held := also_unlocked(a, len(modes)-1, "")
+    labels := mode_labels
+    mode := current_mode(a)
+
+    if !a.settings {
+        r := Box{36, y0, w-72, 56}
+        hover := hit_area(a, r, {kind=.Settings})
+        fill(a, r, hover_bg if hover else panel, true, 12)
+        draw_glyph(a, .Sliders, 54, y0+20, 16, accent if hover else muted)
+        text(a, {80, y0, 160, 56}, "Advanced", accent if hover else ink)
+        right_x := w - 72
+        if held != "" {
+            right_x -= draw_badge(a, right_x - badge_width(a, {.Warn, "Limit", warn, warn_bg}), y0+15, 26, {.Warn, "Limit", warn, warn_bg}) + 10
+        }
+        summary := fmt.tprintf("%s  ·  %s", a.cfg.address, labels[mode])
+        sw := text_width(a, summary, 0)
+        text(a, {max(220, right_x - sw), y0, min(sw, right_x - 220), 56}, summary, muted, 0)
+        draw_glyph(a, .Chevron_Right, w-66, y0+20, 15, accent if hover else muted)
+        return y0 + 56
     }
-    return relay_section(a,y+28)+20
+
+    // Expanded inline Advanced card.
+    inner_x, inner_w := 54, w - 108
+    warn_text := fmt.tprintf("Holding back permissions for %s.", held) if held != "" else ""
+    warn_h := (6 + paragraph_height(a, inner_w, warn_text)) if warn_text != "" else 0
+    relay_h := 56 if eco.env("ECO_RELAY") != "" else 68
+    total_h := 52 + 1 + 14 + 44 + 44 + 44 + 14 + 24 + 42 + 22 + warn_h + 14 + relay_h + 14
+
+    fill(a, {36, y0, w-72, total_h}, panel, true, 12)
+    header := Box{36, y0, w-72, 52}
+    hover := hit_area(a, header, {kind=.Settings})
+    if hover { fill(a, header, hover_bg, true, 12) }
+    draw_glyph(a, .Sliders, 54, y0+18, 16, accent)
+    text(a, {80, y0, 200, 52}, "Advanced", accent)
+    draw_glyph(a, .Chevron_Down, w-66, y0+18, 15, accent)
+
+    y := y0 + 52
+    fill(a, {54, y, inner_w, 1}, line)
+    y += 15
+
+    text(a, {inner_x, y, 128, 36}, "Listen address", muted, 0)
+    field(a, {inner_x+136, y, inner_w-136, 36}, &a.draft_address, "IP:port")
+    y += 44
+
+    text(a, {inner_x, y, 128, 36}, "Root directory", muted, 0)
+    field(a, {inner_x+136, y, inner_w-136, 36}, &a.draft_path, "Absolute path")
+    y += 44
+
+    button(a, {inner_x+inner_w-164, y, 164, 34}, "Save & restart" if a.server != nil else "Save",
+           {kind=.Save}, ink, true)
+    y += 44
+
+    fill(a, {inner_x, y, inner_w, 1}, line)
+    y += 14
+
+    text(a, {inner_x, y, inner_w, 22}, "Limit for all devices", accent, 0)
+    y += 24
+    segment(a, {inner_x, y, inner_w, 38}, labels[:], mode, .Mode)
+    y += 42
+    text(a, {inner_x, y, inner_w, 20}, "Caps all devices. Changing restarts connections.", muted, 0)
+    y += 22
+    if warn_text != "" {
+        y += 6 + paragraph(a, inner_x, y, inner_w, warn_text, warn)
+    }
+
+    y += 8
+    fill(a, {inner_x, y, inner_w, 1}, line)
+    y += 12
+
+    y = relay_section(a, inner_x, y, inner_w)
+    return max(y0 + total_h, y + 8)
 }
 
 server_page :: proc(a: ^App, y0: int) -> int {
-    if a.settings { return advanced_page(a,y0) }
-    y,w := y0,a.width
+    y, w := y0, a.width
     external := a.status.mode != "" && a.server == nil
-    on := a.server != nil || external
-    heading(a,y,"This computer")
-    y += 58
-    fill(a,{36,y,w-72,62},panel,true,12)
+    heading(a, y, "This PC")
+    y += 50
     if external {
-        text(a,{54,y,w-108,62},"Accepting connections. Started outside Eco Control.",muted)
-    } else {
-        option(a,y,"Allow connections to this computer",
-               "Each device has only the permissions you give it below." if on else "Off. You can still use your other computers.",
-               {kind=.Server},on)
+        fill(a, {36, y, w-72, 46}, panel, true, 12)
+        draw_dot(a, 58, y+23, 4, accent)
+        text(a, {74, y, w-260, 46}, "Server managed outside Eco Control", muted, 0)
+        labels := mode_labels
+        _ = draw_badges_right(a, w-52, y+10, 26, []Badge{{.None, labels[current_mode(a)], accent, accent_bg}})
+        y += 58
     }
     watch, control := screen_devices(a)
-    y = mac_permissions(a,y+78,watch,control)
-    y = section(a,y+6,"What you allow each device")
-    listed := false
-    for &peer in a.peers {
-        if !eco.trust_active(&peer,eco.unix_now()) { continue }
-        key := eco.hex_key(peer.key)
-        state := "Connected" if a.status.sessions[key] > 0 else "Not connected"
-        if i := eco.peer_index(&a.policy,peer.key); i >= 0 && limited_rights(a,device_rights(a,&a.policy.peers[i])) != 0 {
-            state = fmt.tprintf("%s   ·   Held back by the limit for all devices",state)
-        }
-        row(a,y,device_name(a,&peer),state,access_summary(a,&peer),{kind=.Select,key=key})
-        y += 76
-        listed = true
-    }
-    if !listed {
-        text(a,{36,y,w-72,30},"No devices yet. Pair one in Devices.",muted)
-        y += 38
-    }
-    y = section(a,y+22,"Startup")
-    fill(a,{36,y,w-72,54},panel,true,12)
-    toggle(a,{36,y,w-72,54},"Open Eco at login",{kind=.Login},a.login)
-    y += 70
+    y = mac_permissions(a, y, watch, control)
+
+    // Startup card.
+    fill(a, {36, y, w-72, 52}, panel, true, 12)
+    hover := hit_area(a, {36, y, w-72, 52}, {kind=.Login})
+    draw_glyph(a, .Power, 54, y+18, 16, accent if a.login || hover else muted)
+    text(a, {80, y, w-190, 52}, "Open Eco at login", accent if hover else ink)
+    toggle_switch(a, w-90, y+16, a.login)
+    y += 64
+
     if !external {
-        row(a,y,"Advanced","Address, shared root and limit for all devices","",{kind=.Settings})
-        y += 76
+        y = advanced_card(a, y) + 12
     }
-    return y+16
+    return y + 8
 }
 
 right_names :: [?]string{"Read","Write","Run","Tunnel","Watch screen","GPU"}
@@ -374,12 +541,20 @@ rights_summary :: proc(mask: u8) -> string {
     return result
 }
 
+short_rights :: proc(mask: u8) -> string {
+    if mask == eco.CAP_READ { return "Read" }
+    if mask == eco.CAP_READ|eco.CAP_WRITE { return "R/W" }
+    if mask == eco.CAP_READ|eco.CAP_WRITE|eco.CAP_RUN { return "R/W/Run" }
+    s := rights_summary(mask)
+    return "Custom" if len(s) > 14 else s
+}
+
 rights_editor :: proc(a: ^App, y0: int, intent: Intent, revoke := false) -> int {
     y,w := y0,a.width
     text(a,{36,y,132,42},"Access")
     segment(a,{176,y,w-212,42},{"Read only","Read & write","Custom"},
             2 if a.custom else (0 if a.rights==1 else 1),.Access)
-    y += 60
+    y += 58
     if a.custom {
         width := (w-212)/2
         fill(a,{176,y,width*2,138},panel,true,12)
@@ -389,88 +564,94 @@ rights_editor :: proc(a: ^App, y0: int, intent: Intent, revoke := false) -> int 
             pos := 1 if i==5 else i%3
             if pos != 0 { fill(a,{x+16,y+46*pos,width-32,1},line) }
             bit := u8(1)<<uint(i)
-            title := "GPU (requires Run)" if bit == eco.CAP_GPU && a.rights & eco.CAP_RUN == 0 else label
+            title := "GPU (needs Run)" if bit == eco.CAP_GPU && a.rights & eco.CAP_RUN == 0 else label
             toggle(a,{x,y+46*pos,width,46},title,{kind=.Right,index=i},a.rights & bit != 0)
         }
-        y += 156
+        y += 154
     }
     if intent.kind == .Grant {
-        text(a,{36,y,132,42},"Grant for")
+        text(a,{36,y,132,42},"Duration")
         durations := ttl_labels
         segment(a,{176,y,w-212,42},durations[:],a.ttl,.TTL)
-        y += 58
+        y += 56
     }
     if a.rights & eco.CAP_TUNNEL != 0 {
-        text(a,{36,y,w-72,24},"Tunnel access extends beyond this folder.",warn,0)
-        y += 30
+        text(a,{36,y,w-72,24},"Tunnel extends beyond this folder.",warn,0)
+        y += 28
     }
     if a.rights == 0 {
         text(a,{36,y,w-72,24},"Select at least one permission.",warn,0)
-        y += 30
+        y += 28
     }
-    if intent.kind == .Grant && a.rights != 0 {
-        name := a.host_label
-        y += 10+paragraph(a,36,y,w-72,fmt.tprintf("Whoever uses %s can open this folder too, not only its agents. Give access to people you trust.",name))
-        if limited_rights(a,a.rights) != 0 {
-            mode, labels := mode_for(a.rights,current_mode(a)), mode_labels
-            y += 8+paragraph(a,36,y,w-72,fmt.tprintf("This computer is limited to “%s”, which holds back part of this. %s",
-                             labels[current_mode(a)],raise_note(a,mode,intent.key,false)),warn)
-            button(a,{36,y,148,38},"Raise limit",{kind=.Raise,index=mode})
-            y += 46
-        }
+    if intent.kind == .Grant && a.rights != 0 && limited_rights(a,a.rights) != 0 {
+        mode, labels := mode_for(a.rights,current_mode(a)), mode_labels
+        y += 6+paragraph(a,36,y,w-72,fmt.tprintf("Limited to “%s”. %s",
+                         labels[current_mode(a)],raise_note(a,mode,intent.key,false)),warn)
+        button(a,{36,y,148,38},"Raise limit",{kind=.Raise,index=mode})
+        y += 46
     }
     fill(a,{36,y+8,w-72,1},line)
-    y += 28
+    y += 26
     if intent.kind == .Preset {
         button(a,{28,y,148,40},"Stop sharing",{kind=.Remove,key=intent.value},danger)
     } else if revoke {
-        button(a,{28,y,148,40},"Revoke access",{kind=.Revoke,key=intent.key,value=intent.value},danger)
+        button(a,{28,y,148,40},"Unassign",{kind=.Revoke,key=intent.key,value=intent.value},danger)
     }
     if a.rights != 0 {
-        button(a,{w-200,y,164,40},"Save changes" if intent.kind==.Preset else "Save access",intent,ink,true)
+        button(a,{w-196,y,160,40},"Save",intent,ink,true)
     }
-    return y+64
+    return y+60
 }
 
 shares_page :: proc(a: ^App, y0: int) -> int {
     y,w := y0,a.width
     back := Intent{kind=.Page,index=int(Page.Shares)}
     if a.adding {
-        heading(a,y,"Share a folder","Cancel",back)
-        y += 72
-        text(a,{36,y,126,42},"Folder name",muted)
-        field(a,{176,y,w-212,42},&a.share,"Name other devices will see")
-        y += 60
-        text(a,{36,y,126,42},"Local path",muted)
+        heading(a,y,"Add folder","Cancel",back)
+        y += 68
+        text(a,{36,y,126,42},"Name",muted)
+        field(a,{176,y,w-212,42},&a.share,"Folder name")
+        y += 58
+        text(a,{36,y,126,42},"Path",muted)
         field(a,{176,y,w-332,42},&a.folder,"Local folder path")
         button(a,{w-146,y,110,42},"Browse",{kind=.Browse})
-        text(a,{176,y+60,w-212,26},"Nobody gets access yet. You choose that for each device.",muted,0)
-        button(a,{w-200,y+112,164,40},"Share folder",{kind=.Add},ink,true)
-        return y+182
+        button(a,{w-196,y+68,160,40},"Share folder",{kind=.Add},ink,true)
+        return y+132
     }
     if share := eco.find_share(&a.policy,a.grant); share != nil {
         heading(a,y,share.name,"All folders",back)
-        text(a,{36,y+44,w-72,26},share.path,muted,0)
-        text(a,{36,y+94,w-72,28},"New requests",accent)
-        text(a,{176,y+94,w-212,28},"Each request can be approved once or always.",muted,0)
-        return rights_editor(a,y+142,{kind=.Preset,value=share.name})
+        text(a,{36,y+44,w-72,24},share.path,muted,0)
+        y = section(a,y+84,"Default access for requests")
+        return rights_editor(a,y+4,{kind=.Preset,value=share.name})
     }
-    heading(a,y,"Shared folders","Add folder",{kind=.New},true)
-    y += 72
+    text(a, {36, y, w-220, 42}, "Folders", ink, 2)
+    icon_button(a, {w-178, y, 142, 40}, .Plus, "Add folder", {kind=.New}, ink, true)
+    y += 64
     if len(a.policy.shares)==0 {
-        text(a,{36,y,w-72,36},"Add a folder to share it with a device.",muted)
-        return y+52
+        fill(a, {36, y, w-72, 64}, panel, true, 12)
+        draw_glyph(a, .Folder, 56, y+24, 17, muted)
+        text(a, {84, y, w-140, 64}, "No shared folders", muted)
+        return y+80
     }
     for share in a.policy.shares {
-        info := rights_summary(share.mask)
-        if len(info)>14 { info = "Custom" }
         devices, now := 0, eco.unix_now()
         for rule in a.policy.rules {
             if rule.name == share.name && (rule.expiry == 0 || rule.expiry > now) { devices += 1 }
         }
-        used := "No device has access" if devices == 0 else ("1 device has access" if devices == 1 else fmt.tprintf("%d devices have access",devices))
-        row(a,y,share.name,fmt.tprintf("%s   ·   %s",used,share.path),fmt.tprintf("Requests: %s",info),{kind=.Select,value=share.name})
-        y += 76
+        r := Box{36, y, w-72, 68}
+        hover := hit_area(a, r, {kind=.Select, value=share.name})
+        if hover { fill(a, r, panel, true, 10) }
+        draw_glyph(a, .Folder_Open if devices > 0 else .Folder, 52, y+25, 17, accent if devices > 0 || hover else muted)
+        badges := [2]Badge{
+            {.Devices, fmt.tprintf("%d", devices), accent if devices > 0 else muted, accent_bg if devices > 0 else control_bg},
+            {.None, short_rights(share.mask), ink, control_bg},
+        }
+        left_end := draw_badges_right(a, w-74, y+21, 26, badges[:])
+        text(a, {80, y+10, max(80, left_end - 88), 26}, share.name, accent if hover else ink)
+        text(a, {80, y+38, max(80, left_end - 88), 20}, share.path, muted, 0)
+        draw_glyph(a, .Chevron_Right, w-66, y+26, 15, accent if hover else muted)
+        fill(a, {52, y+67, w-104, 1}, line)
+        y += 68
     }
     return y+16
 }
@@ -487,16 +668,18 @@ time_left :: proc(expiry, now: u64) -> string {
 }
 
 agent_grant_row :: proc(a: ^App, y: int, grant: eco.Agent_Grant, once: bool) {
-    duration := "This connection" if once else time_left(grant.expiry,eco.unix_now())
+    duration := "Session" if once else time_left(grant.expiry,eco.unix_now())
     share := grant.share if grant.share != "" else "Any folder"
     stats := "Limits hidden" if grant.no_usage else "Limits shared"
-    text(a,{36,y,a.width-260,26},fmt.tprintf("%s   ·   %s",share,grant.providers))
-    text(a,{36,y+27,a.width-260,24},fmt.tprintf("%s   ·   %s",duration,stats),muted,0)
+    fill(a, {36, y, a.width-72, 64}, panel, true, 12)
+    draw_glyph(a, .Spark, 54, y+24, 16, accent)
+    text(a, {80, y+10, a.width-276, 24}, fmt.tprintf("%s  ·  %s", provider_names(grant.providers), share))
+    text(a, {80, y+35, a.width-276, 20}, fmt.tprintf("%s  ·  %s", duration, stats), muted, 0)
     if once {
-        button(a,{a.width-220,y+6,184,38},"End agent access",
-               {kind=.Answer,key=fmt.tprintf("end-agents\t%s",a.peer)},danger)
+        button(a, {a.width-182, y+13, 130, 38}, "End",
+               {kind=.Answer, key=fmt.tprintf("end-agents\t%s", a.peer)}, danger)
     } else {
-        button(a,{a.width-220,y+6,184,38},"Revoke agents",{kind=.RevokeAgents,key=a.peer},danger)
+        button(a, {a.width-182, y+13, 130, 38}, "Revoke", {kind=.RevokeAgents, key=a.peer}, danger)
     }
 }
 
@@ -511,50 +694,61 @@ device_page :: proc(a: ^App, y0: int, peer: ^eco.Trust_Entry, trusted: bool) -> 
     key, name := a.peer, device_name(a,peer)
     a.host_label = name
     if share := eco.find_share(&a.policy,a.grant); !trusted && share != nil {
-        heading(a,y,share.name,"Back to device",{kind=.Select,key=key})
-        text(a,{36,y+48,w-72,30},fmt.tprintf("What you allow %s in this folder",name),accent)
-        return rights_editor(a,y+96,{kind=.Grant,key=key,value=share.name},
+        heading(a,y,share.name,"Back",{kind=.Select,key=key})
+        text(a,{36,y+44,w-72,24},fmt.tprintf("%s  ·  %s",name,share.path),muted,0)
+        return rights_editor(a,y+86,{kind=.Grant,key=key,value=share.name},
                              eco.rule_index(&a.policy,peer.key,share.name)>=0)
     }
     alias := ""
     for h in a.hosts {
         if a.peer_by_address[h.address] == key { alias = h.name; break }
     }
-    heading(a,y,fmt.tprintf("What you allow %s",name),"Back" if alias != "" else "All devices",
-            {kind=.Host,key=alias} if alias != "" else {kind=.Page,index=int(Page.Devices)})
-    text(a,{36,y+42,w-72,26},fmt.tprintf("On this computer, only for this device   ·   Key %s",key[:12]),muted,0)
-    y += 84
+    connected := a.status.sessions[key] > 0
+    draw_dot(a, 44, y+21, 5, accent if connected else dot_off)
+    text(a, {58, y, w-256, 42}, name, ink, 2)
+    button(a, {w-184, y, 148, 38}, "Back" if alias != "" else "All devices",
+           {kind=.Host, key=alias} if alias != "" else {kind=.Page, index=int(Page.Devices)}, muted)
+    text(a, {58, y+38, w-256, 20}, fmt.tprintf("Key %s", key[:12]), muted, 0)
+    y += 64
+
     if scope := a.status.once[key]; scope != "" {
-        text(a,{36,y,w-260,38},fmt.tprintf("Allowed for this session    ·    %s",scope),accent)
-        button(a,{w-220,y,184,38},"End session access",{kind=.Answer,key=fmt.tprintf("end-once\t%s",key)},danger)
-        y += 52
+        fill(a, {36, y, w-72, 44}, accent_bg, true, 10)
+        draw_glyph(a, .Clock, 52, y+15, 15, accent)
+        text(a, {76, y, w-250, 44}, fmt.tprintf("Session: %s", scope), accent, 0)
+        button(a, {w-162, y+6, 112, 32}, "End", {kind=.Answer, key=fmt.tprintf("end-once\t%s", key)}, danger)
+        y += 54
     }
+
     i := eco.peer_index(&a.policy,peer.key)
     guest := i >= 0 && !trusted
     view := guest && a.policy.peers[i].view_only
     grant := a.policy.peers[i].agents if i >= 0 else eco.Agent_Grant{}
-    fill(a,{36,y,w-72,62 if trusted else 125},panel,true,12)
-    option(a,y,"Full access","Control the screen, open files and run commands as you.",
-           {kind=.Full,key=key,index=int(trusted)},trusted)
-    y += 62
+
+    // Access card: Full access & Watch screen.
+    fill(a, {36, y, w-72, 54 if trusted else 109}, panel, true, 12)
+    option_icon(a, y, .Monitor, "Full access", "Screen, files & commands",
+                {kind=.Full, key=key, index=int(trusted)}, trusted)
+    y += 54
     if !trusted {
-        fill(a,{54,y,w-108,1},line)
-        option(a,y+1,"Watch the screen","See and capture it, without controlling it.",{kind=.Watch,key=key,index=int(view)},view)
-        y += 63
+        fill(a, {54, y, w-108, 1}, line)
+        option_icon(a, y+1, .Eye, "Watch screen", "View only",
+                    {kind=.Watch, key=key, index=int(view)}, view)
+        y += 55
     }
+
     if a.confirm == .Full || a.confirm == .Watch {
         full := a.confirm == .Full
-        note := fmt.tprintf("%s will be able to control this screen, use the clipboard, open your files and run commands as your user, until you turn this off.",name) if full else
-                fmt.tprintf("%s will be able to see and capture everything on this screen, until you turn this off.",name)
+        note := fmt.tprintf("%s can control this screen, clipboard, files and commands until turned off.",name) if full else
+                fmt.tprintf("%s can view and capture this screen until turned off.",name)
         if full && eco.peer_has_rules(&a.policy,peer.key) {
-            note = fmt.tprintf("%s This replaces its folder permissions.",note)
+            note = fmt.tprintf("%s Replaces folder permissions.",note)
         }
         if limited_rights(a,eco.SHARE_ALL if full else eco.CAP_VIEW) != 0 {
             note = fmt.tprintf("%s %s",note,raise_note(a,len(modes)-1,key))
         }
         y += 12
-        height := 80+paragraph_height(a,w-108,note)
-        fill(a,{36,y,w-72,height},0x322a20,true,12)
+        height := 78+paragraph_height(a,w-108,note)
+        fill(a,{36,y,w-72,height},warn_bg,true,12)
         _ = paragraph(a,54,y+16,w-108,note,warn)
         confirm_box(a,y,height,"Give full access" if full else "Allow watching",
                     {kind=.GiveFull if full else .GiveWatch,key=key})
@@ -562,72 +756,127 @@ device_page :: proc(a: ^App, y0: int, peer: ^eco.Trust_Entry, trusted: bool) -> 
     } else if i >= 0 && limited_rights(a,device_rights(a,&a.policy.peers[i])) != 0 {
         mode, labels := mode_for(device_rights(a,&a.policy.peers[i]),current_mode(a)), mode_labels
         y += 12
-        y += 8+paragraph(a,36,y,w-72,fmt.tprintf("This computer is limited to “%s”, which holds back part of what you allowed. %s",
-                         labels[current_mode(a)],raise_note(a,mode,key,false)),warn)
-        button(a,{36,y,148,38},"Raise limit",{kind=.Raise,index=mode})
-        y += 42
+        note := fmt.tprintf("Limited to “%s”. %s", labels[current_mode(a)], raise_note(a,mode,key,false))
+        nh := paragraph_height(a, w-108, note)
+        fill(a, {36, y, w-72, nh+68}, warn_bg, true, 12)
+        _ = paragraph(a, 54, y+14, w-108, note, warn)
+        button(a, {54, y+nh+22, 140, 34}, "Raise limit", {kind=.Raise, index=mode}, ink, true)
+        y += nh+68
     }
-    y = mac_permissions(a,y+14,trusted || view,trusted)+10
+
+    y = mac_permissions(a, y+12, trusted || view, trusted) + 6
+
+    // Shared folders assignment section.
+    draw_glyph(a, .Folder, 36, y+5, 15, accent)
+    text(a, {58, y, w-260, 26}, "Shared folders", accent)
+    if !trusted {
+        icon_button(a, {w-170, y-3, 134, 30}, .Plus, "New folder", {kind=.NewShare}, muted)
+    }
+    y += 34
+
     if trusted {
-        y += paragraph(a,36,y,w-72,"This includes every folder and the screen. Turn it off to choose them one by one.")+22
+        fill(a, {36, y, w-72, 48}, panel, true, 12)
+        draw_glyph(a, .Folder_Open, 54, y+16, 16, accent)
+        text(a, {80, y, w-130, 48}, "All folders included with Full access", muted, 0)
+        y += 60
+    } else if len(a.policy.shares) == 0 {
+        fill(a, {36, y, w-72, 54}, panel, true, 12)
+        draw_glyph(a, .Folder, 54, y+19, 16, muted)
+        text(a, {80, y, w-270, 54}, "No shared folders", muted)
+        icon_button(a, {w-184, y+9, 132, 36}, .Plus, "Add folder", {kind=.NewShare}, ink, true)
+        y += 66
     } else {
-        y = section(a,y,"Folders")
-        if len(a.policy.shares)==0 {
-            text(a,{36,y,w-260,38},"No shared folders on this computer.",muted)
-            button(a,{w-220,y,184,38},"Share a folder…",{kind=.NewShare})
-            y += 54
-        }
-        for share in a.policy.shares {
-            access, expiry := "No access", "Allow…"
-            if j := eco.rule_index(&a.policy,peer.key,share.name); j >= 0 {
+        now := eco.unix_now()
+        row_h :: 56
+        card_h := len(a.policy.shares) * row_h
+        fill(a, {36, y, w-72, card_h}, panel, true, 12)
+        for share, idx in a.policy.shares {
+            ry := y + idx*row_h
+            if idx > 0 { fill(a, {54, ry, w-108, 1}, line) }
+            j := eco.rule_index(&a.policy, peer.key, share.name)
+            assigned := j >= 0 && (a.policy.rules[j].expiry == 0 || a.policy.rules[j].expiry > now)
+
+            // Left area opens detailed rights/duration editor.
+            left_rect := Box{36, ry, w-146, row_h}
+            hover_left := hit_area(a, left_rect, {kind=.Select, key=key, value=share.name})
+            if hover_left { fill(a, {38, ry+2, w-150, row_h-4}, hover_bg, true, 9) }
+
+            draw_glyph(a, .Folder_Open if assigned else .Folder, 54, ry+19, 17, accent if assigned || hover_left else muted)
+
+            right_edge := w - 122
+            if assigned {
                 rule := a.policy.rules[j]
-                access, expiry = rights_summary(rule.mask), time_left(rule.expiry,eco.unix_now())
+                lbl := short_rights(rule.mask)
+                if rule.expiry != 0 { lbl = fmt.tprintf("%s · %s", lbl, time_left(rule.expiry, now)) }
+                bw := badge_width(a, {.None, lbl, accent, accent_bg})
+                draw_glyph(a, .Chevron_Right, right_edge-16, ry+21, 13, accent if hover_left else muted)
+                _ = draw_badge(a, right_edge - 22 - bw, ry+15, 26, {.None, lbl, accent, accent_bg})
+                right_edge -= 28 + bw
+            } else if hover_left {
+                lbl := "Edit"
+                bw := text_width(a, lbl, 0)
+                draw_glyph(a, .Chevron_Right, right_edge-16, ry+21, 13, accent)
+                text(a, {right_edge - 22 - bw, ry, bw, row_h}, lbl, accent, 0)
+                right_edge -= 28 + bw
             }
-            row(a,y,share.name,access,expiry,{kind=.Select,key=key,value=share.name})
-            y += 76
+
+            text(a, {82, ry+7, max(80, right_edge-86), 22}, share.name, accent if hover_left else (ink if assigned else muted))
+            text(a, {82, ry+30, max(80, right_edge-86), 18}, share.path, muted, 0)
+
+            // Right toggle switch directly assigns / unassigns this folder.
+            toggle_intent := Intent{kind=.Revoke, key=key, value=share.name} if assigned else Intent{kind=.QuickGrant, key=key, value=share.name}
+            _ = hit_area(a, {w-110, ry, 74, row_h}, toggle_intent)
+            toggle_switch(a, w-90, ry+18, assigned)
         }
-        y += 22
+        y += card_h + 14
     }
+
+    // Agents section.
     if i >= 0 {
-        y = section(a,y,"Your agents")
+        y = section_icon(a, y, .Spark, "Agents")
         once := a.status.agent_once[key]
         if once != {} {
-            agent_grant_row(a,y,once,true)
+            agent_grant_row(a, y, once, true)
+            y += 74
         } else if grant != {} {
-            agent_grant_row(a,y,grant,false)
+            agent_grant_row(a, y, grant, false)
+            y += 74
         } else if a.confirm == .Agents {
-            y += 10+paragraph(a,36,y,w-72,fmt.tprintf("%s can send prompts, spend your quota and see your subscription limits. The agents work on its files, not on this computer.",name),warn)
-            text(a,{36,y,132,42},"Its folder")
-            segment(a,{176,y,w-212,42},{"Any folder","Only one folder"},int(a.manual_one),.ManualFolder)
-            y += 54
+            y += 10+paragraph(a,36,y,w-72,fmt.tprintf("%s can send prompts using your quota on its own files.",name),warn)
+            text(a,{36,y,132,42},"Folder")
+            segment(a,{176,y,w-212,42},{"Any folder","One folder"},int(a.manual_one),.ManualFolder)
+            y += 52
             if a.manual_one {
-                field(a,{176,y,w-212,42},&a.manual_share,"Folder name as shown in Eco there")
-                y += 54
+                field(a,{176,y,w-212,42},&a.manual_share,"Folder name on that device")
+                y += 52
             }
             labels := agent_labels
             text(a,{36,y,132,42},"Duration")
             segment(a,{176,y,w-212,42},labels[1:],a.manual_period,.ManualPeriod)
-            y += 54
+            y += 52
             button(a,{36,y,120,38},"Cancel",{kind=.Select,key=key})
             if a.manual_share != "" && alias == "" {
-                text(a,{176,y,w-212,38},"Pair both ways to choose one folder, or leave it empty.",warn,0)
+                text(a,{176,y,w-212,38},"Pair both ways to pick one folder.",warn,0)
             } else if !a.manual_one || eco.valid_name(a.manual_share) {
-                // A device that paired in one direction has no name here, only its key.
                 button(a,{w-220,y,184,38},"Allow all three",
                        {kind=.AllowAgents,key=key,value=alias if alias != "" else key},ink,true)
             } else {
-                text(a,{176,y,w-212,38},"Enter a folder name as shown in Eco, without its path.",warn,0)
+                text(a,{176,y,w-212,38},"Enter a valid folder name.",warn,0)
             }
+            y += 52
         } else {
-            text(a,{36,y,w-260,38},"Codex, Claude Code and Antigravity")
-            button(a,{w-220,y,184,38},"Let it use them…",{kind=.ConfirmAgents,key=key})
+            fill(a, {36, y, w-72, 58}, panel, true, 12)
+            draw_glyph(a, .Spark, 54, y+21, 16, muted)
+            text(a, {80, y, w-270, 58}, "Codex · Claude Code · Antigravity", muted, 0)
+            button(a, {w-184, y+10, 132, 38}, "Allow…", {kind=.ConfirmAgents, key=key})
+            y += 70
         }
-        y += 56
     }
-    fill(a,{36,y+8,w-72,1},line)
-    y += 24
-    button(a,{w-196,y,160,40},"Remove device",{kind=.Forget,key=key},danger)
-    return y+60
+
+    fill(a, {36, y+6, w-72, 1}, line)
+    y += 22
+    button(a, {w-196, y, 160, 40}, "Remove device", {kind=.Forget, key=key}, danger)
+    return y+58
 }
 
 is_trusted :: proc(a: ^App, peer: ^eco.Trust_Entry) -> bool {
@@ -636,8 +885,36 @@ is_trusted :: proc(a: ^App, peer: ^eco.Trust_Entry) -> bool {
 }
 
 host_address :: proc(h: eco.Host) -> string {
-    address := "Through the coordinator" if strings.has_prefix(h.address,eco.UNATTENDED_NOWHERE) else h.address
-    return address if h.share=="" else fmt.tprintf("%s   /   %s",address,h.share)
+    address := "Coordinator" if strings.has_prefix(h.address,eco.UNATTENDED_NOWHERE) else h.address
+    return address if h.share=="" else fmt.tprintf("%s  /  %s",address,h.share)
+}
+
+device_list_row :: proc(a: ^App, y: int, name, subtitle: string, connected, limited, is_default: bool,
+                        badges: []Badge, intent: Intent) {
+    w := a.width
+    r := Box{36, y, w-72, 70}
+    hover := hit_area(a, r, intent)
+    if hover { fill(a, r, panel, true, 10) }
+
+    dot_color: u32 = accent if connected else (warn if limited else dot_off)
+    draw_dot(a, 54, y+24, 4, dot_color)
+
+    right_x := w - 72
+    if limited {
+        draw_glyph(a, .Warn, right_x-16, y+27, 15, warn)
+        right_x -= 24
+    }
+    left_end := draw_badges_right(a, right_x, y+22, 26, badges)
+
+    nw := text_width(a, name, 1)
+    name_max := max(80, left_end - 76 - (68 if is_default else 0))
+    text(a, {68, y+11, name_max, 26}, name, accent if hover else ink)
+    if is_default {
+        _ = draw_badge(a, 68 + min(nw, name_max) + 8, y+13, 22, {.None, "Default", accent, accent_bg})
+    }
+    text(a, {68, y+39, max(80, left_end - 76), 20}, subtitle, muted, 0)
+    draw_glyph(a, .Chevron_Right, w-64, y+27, 15, accent if hover else muted)
+    fill(a, {52, y+69, w-104, 1}, line)
 }
 
 devices_page :: proc(a: ^App, y0: int) -> int {
@@ -651,44 +928,57 @@ devices_page :: proc(a: ^App, y0: int) -> int {
     }
     if a.inviting { return invite_page(a,y0) }
     if a.adding || a.host != "" { return remote_page(a,y0) }
-    heading(a,y,"Devices","Pair computer",{kind=.New},true)
-    button(a,{w-340,y,148,40},"Invite friend",{kind=.Invite})
-    if len(a.hosts)+len(a.peers) > 0 { text(a,{w-332,y+46,286,24},"You allow it",muted,0,true) }
-    y += 74
+    text(a, {36, y, w-340, 42}, "Devices", ink, 2)
+    button(a, {w-312, y, 128, 40}, "Invite", {kind=.Invite})
+    icon_button(a, {w-174, y, 138, 40}, .Plus, "Pair", {kind=.New}, ink, true)
+    y += 64
     for h in a.hosts {
-        both := a.peer_by_address[h.address]!=""
+        key := a.peer_by_address[h.address]
+        both := key != ""
         selected := a.current==h.name || strings.has_prefix(a.current,fmt.tprintf("%s/",h.name))
-        address := host_address(h)
-        if selected { address = fmt.tprintf("%s   ·   Default",address) }
-        label := "Can’t connect"
+        connected := both && a.status.sessions[key] > 0
+        limited := false
+        badges := []Badge{{.None, "Outbound", muted, control_bg}}
         if both {
             for &peer in a.peers {
-                if eco.hex_key(peer.key) == a.peer_by_address[h.address] { label = access_summary(a,&peer) }
+                if eco.hex_key(peer.key) == key {
+                    badges = peer_badges(a, &peer)
+                    limited = peer_is_limited(a, &peer)
+                    break
+                }
             }
         }
-        row(a,y,h.name,address,label,{kind=.Host,key=h.name})
-        y += 76
+        device_list_row(a, y, h.name, host_address(h), connected, limited, selected, badges, {kind=.Host, key=h.name})
+        y += 70
     }
     for &peer in a.peers {
         if !eco.trust_active(&peer,eco.unix_now()) { continue }
         key := eco.hex_key(peer.key)
         if a.paired[key] { continue }
-        info := fmt.tprintf("Connects to this computer only   ·   Key %s",key[:12])
-        row(a,y,eco.trust_label(&peer),info,access_summary(a,&peer),{kind=.Select,key=key})
+        connected := a.status.sessions[key] > 0
+        limited := peer_is_limited(a, &peer)
+        info := fmt.tprintf("Inbound  ·  %s", key[:10])
+        device_list_row(a, y, eco.trust_label(&peer), info, connected, limited, false,
+                        peer_badges(a, &peer), {kind=.Select, key=key})
+        y += 70
+    }
+    if y == y0+64 {
+        fill(a, {36, y, w-72, 64}, panel, true, 12)
+        draw_glyph(a, .Devices, 56, y+24, 17, muted)
+        text(a, {84, y, w-140, 64}, "No paired devices", muted)
         y += 76
     }
-    if y == y0+74 { text(a,{36,y,w-72,36},"No paired devices yet.",muted); y += 44 }
-    if open_invites(a) > 0 { y = invite_rows(a,y+22) }
-    if len(a.jobs)>0 { y += 28; text(a,{36,y,w-72,38},"Active jobs",ink,2); y += 46 }
+    if open_invites(a) > 0 { y = invite_rows(a,y+18) }
+    if len(a.jobs)>0 { y += 22; y = section_icon(a, y, .Terminal, "Active jobs") }
     for job in a.jobs {
-        row(a,y,fmt.tprintf("%s   %s","Terminal" if job.tty else "Job",job.id[:12]),
-            fmt.tprintf("Owner   %s",job.owner[:12]),"Details",{kind=.Inspect,key=job.path})
-        y += 76
+        row(a,y,fmt.tprintf("%s  %s","Terminal" if job.tty else "Job",job.id[:12]),
+            fmt.tprintf("Owner %s",job.owner[:12]),"Details",{kind=.Inspect,key=job.path})
+        y += 70
         if job.path==a.inspected {
-            text(a,{36,y,w-72,32},job.owner,muted,0)
-            text(a,{36,y+32,w-240,38},job.path,muted,0)
-            button(a,{w-184,y+32,148,38},"Stop job",{kind=.Kill,key=job.path},danger)
-            y += 78
+            text(a,{36,y,w-72,28},job.owner,muted,0)
+            text(a,{36,y+28,w-240,36},job.path,muted,0)
+            button(a,{w-184,y+26,148,36},"Stop job",{kind=.Kill,key=job.path},danger)
+            y += 72
         }
     }
     return y+16
@@ -698,28 +988,25 @@ pair_by_code :: proc(a: ^App, y0: int, busy: bool) -> int {
     y, w := y0, a.width
     if a.status.invitation != "" {
         code, seconds := a.status.invitation, a.status.seconds
-        fill(a, {36, y, w-72, 116}, panel, true, 12)
-        text(a, {56, y+14, w-306, 26}, "Internet invitation" if code[0] == 'W' else "Local network invitation", accent, 0)
-        text(a, {56, y+48, w-306, 42}, code, ink, 2)
-        text(a, {w-225, y+14, 166, 26}, fmt.tprintf("Expires in %d:%02d", seconds/60, seconds%60), muted, 0, true)
-        button(a, {w-225, y+50, 166, 38}, "Cancel code", {kind = .Answer, key = "invite\tcancel"}, danger)
-        text(a, {36, y+132, w-72, 26}, "On the other computer, open Devices > Pair computer > Enter code.", ink, 0)
-        text(a, {36, y+162, w-72, 26}, "Compare the verification digits on both screens before approving.", muted, 0)
-        return y+204
+        fill(a, {36, y, w-72, 114}, panel, true, 12)
+        text(a, {56, y+14, w-306, 24}, "Internet code" if code[0] == 'W' else "LAN code", accent, 0)
+        text(a, {56, y+44, w-306, 42}, code, ink, 2)
+        text(a, {w-225, y+14, 166, 24}, fmt.tprintf("%d:%02d", seconds/60, seconds%60), muted, 0, true)
+        button(a, {w-225, y+48, 166, 38}, "Cancel", {kind = .Answer, key = "invite\tcancel"}, danger)
+        text(a, {36, y+128, w-72, 24}, "Enter this code on the other computer and match verification digits.", muted, 0)
+        return y+166
     }
     if a.status.pending.code != "" {
-        text(a, {36, y, w-72, 36}, "Check both screens and respond to the request above.", muted)
-        return y+56
+        text(a, {36, y, w-72, 34}, "Verify digits and respond above.", muted)
+        return y+50
     }
     if a.pair_mode == 0 {
-        text(a, {36, y, w-72, 34}, "Where is the other computer?", ink)
-        y += 48
-        row(a, y, "Same network", "Find this computer on your LAN without a coordinator.", "Create LAN code",
+        row(a, y, "Same network", "Direct LAN pairing", "LAN code",
             {kind = .Answer, key = "invite\tlan"})
-        row(a, y+76, "Another network", "Both devices need access to the same Eco coordinator.", "Create internet code",
+        row(a, y+70, "Another network", "Uses Eco coordinator", "Internet code",
             {kind = .Answer, key = "invite\tinternet"})
-        text(a, {36, y+172, w-72, 26}, "Each code works once and expires in five minutes. Pairing alone gives no access.", muted, 0)
-        return y+216
+        text(a, {36, y+154, w-72, 24}, "Single-use, expires in 5 min.", muted, 0)
+        return y+192
     }
     if busy { return y }
     return redeem_section(a, y)
@@ -731,13 +1018,13 @@ remote_page :: proc(a: ^App, y0: int) -> int {
     back := Intent{kind=.Page,index=int(Page.Devices)}
     busy := a.task.process != nil
     if a.adding {
-        heading(a, y, "Pair a computer", "Cancel" if busy else "All devices", {kind = .Cancel} if busy else back)
-        y += 72
+        heading(a, y, "Pair a computer", "Cancel" if busy else "Back", {kind = .Cancel} if busy else back)
+        y += 66
         both := a.server != nil && a.status.mode != ""
         if both {
             if a.status.invitation == "" && a.status.pending.code == "" && !busy {
-                segment(a, {36, y, w-72, 44}, {"Create code", "Enter code", "IP address"}, a.pair_mode, .PairMode)
-                y += 68
+                segment(a, {36, y, w-72, 42}, {"Create code", "Enter code", "IP address"}, a.pair_mode, .PairMode)
+                y += 62
             }
             if a.pair_mode != 2 || a.status.invitation != "" || a.status.pending.code != "" {
                 y = pair_by_code(a, y, busy)
@@ -746,45 +1033,56 @@ remote_page :: proc(a: ^App, y0: int) -> int {
         if !both || a.pair_mode == 2 && a.status.invitation == "" && a.status.pending.code == "" {
             text(a, {36, y, 140, 42}, "Name", muted)
             field(a, {176, y, w-212, 42}, &a.alias, "Computer alias")
-            y += 60
+            y += 58
             text(a, {36, y, 140, 42}, "Address", muted)
             field(a, {176, y, w-212, 42}, &a.address, "IP:port")
             if !busy {
-                text(a, {36, y+68, w-256, 40}, "Each side approves access separately." if both else "Start your server to pair by code.", muted, 0)
-                button(a, {w-200, y+68, 164, 40}, "Pair both ways" if both else "Pair", {kind = .Pair}, ink, true)
+                button(a, {w-200, y+62, 164, 40}, "Pair both ways" if both else "Pair", {kind = .Pair}, ink, true)
             }
-            y += 130
-            // An invite needs no server here.
-            if !both && !busy { y = redeem_section(a, section(a, y, "Or use an invite you received")) }
+            y += 120
+            if !both && !busy { y = redeem_section(a, section(a, y, "Or use an invite")) }
         }
     } else if a.host != "" {
-        heading(a,y,a.host,"All devices",back)
-        y += 46
         for h in a.hosts {
             if h.name != a.host { continue }
-            text(a,{36,y,w-270,30},host_address(h),muted,0)
+            key := a.peer_by_address[h.address]
+            connected := key != "" && a.status.sessions[key] > 0
+            draw_dot(a, 44, y+21, 5, accent if connected else dot_off)
+            text(a, {58, y, w-256, 42}, a.host, ink, 2)
+            button(a, {w-184, y, 148, 40}, "All devices", back, muted)
+            y += 46
+            text(a, {58, y, w-270, 28}, host_address(h), muted, 0)
             selected := a.current==h.name || strings.has_prefix(a.current,fmt.tprintf("%s/",h.name))
-            if selected { text(a,{w-184,y,148,30},"Default",accent,0,true) }
-            else { button(a,{w-184,y,148,32},"Set default",{kind=.Default,key=h.name},accent) }
-            y += 58
+            if selected { _ = draw_badges_right(a, w-36, y+2, 24, []Badge{{.None, "Default", accent, accent_bg}}) }
+            else { button(a, {w-168, y-2, 132, 30}, "Set default", {kind=.Default, key=h.name}, accent) }
+            y += 48
             y = joined_banner(a,y,h.name)
-            y = connect_section(a,y,h,busy)
-            if key := a.peer_by_address[h.address]; key != "" {
-                y = remote_agents(a,y,h.name,key)
-                y = section(a,y+14,fmt.tprintf("What you allow %s on this computer",h.name))
+
+            // Permissions this PC gives to this device — prominent and direct for folder assignment.
+            if key != "" {
+                y = section(a, y, fmt.tprintf("Allowed on this PC"))
                 for &peer in a.peers {
                     if eco.hex_key(peer.key) != key { continue }
-                    row(a,y,access_summary(a,&peer),"Screen, folders and your agents","Change",{kind=.Select,key=key})
+                    card := Box{36, y, w-72, 74}
+                    hover := hit_area(a, card, {kind=.Select, key=key})
+                    fill(a, card, hover_bg if hover else panel, true, 12)
+                    _ = draw_badges_left(a, 54, y+13, 26, peer_badges(a, &peer))
+                    hint := "Edit full access, screen, shared folders & agents"
+                    text(a, {54, y+44, w-200, 20}, hint, muted, 0)
+                    text(a, {w-138, y, 66, 74}, "Edit", accent if hover else muted, 0, true)
+                    draw_glyph(a, .Chevron_Right, w-64, y+29, 15, accent if hover else muted)
+                    y += 88
+                    break
                 }
-                y += 84
+            }
+
+            y = connect_section(a, y, h, busy)
+            if key != "" {
+                y = remote_agents(a, y, h.name, key)
             } else {
-                // One that paired in this direction only can still lend its agents.
                 offered := remote_allowed(a,h.name).agents != "" || a.joined == h.name
                 for entry in a.t3 { offered ||= entry.host == h.name }
-                if offered { y = remote_agents(a,y,h.name,"") }
-                y = section(a,y+6,fmt.tprintf("What you allow %s on this computer",h.name))
-                text(a,{36,y,w-72,30},"Nothing. It can’t connect to this computer.",muted)
-                y += 42
+                if offered { y = remote_agents(a, y, h.name, "") }
             }
             break
         }
@@ -794,10 +1092,10 @@ remote_page :: proc(a: ^App, y0: int) -> int {
     if busy || a.task.host == a.host || a.adding && (a.task.kind == .Pair || a.task.kind == .Join || a.task.kind == .Redeem) {
         if busy && a.task.kind == .Join {
             if code := verification_digits(a.result); code != "" {
-                fill(a, {36, y, w-72, 116}, panel, true, 12)
-                text(a, {56, y+14, w-112, 32}, "Compare these digits before approving on the other computer.", muted, 0)
-                text(a, {56, y+48, w-112, 44}, code, ink, 2)
-                return y+132
+                fill(a, {36, y, w-72, 112}, panel, true, 12)
+                text(a, {56, y+14, w-112, 28}, "Match these digits on the other computer.", muted, 0)
+                text(a, {56, y+46, w-112, 44}, code, ink, 2)
+                return y+128
             }
         }
         result := a.result
@@ -840,49 +1138,51 @@ allowed_line :: proc(a: ^App, host: string, r: Allowed) -> string {
 }
 
 connect_section :: proc(a: ^App, y0: int, h: eco.Host, busy: bool) -> int {
-    y,w := section(a,y0,fmt.tprintf("Connect to %s",h.name)),a.width
-    r := remote_allowed(a,h.name)
-    y += 12+paragraph(a,36,y,w-72,allowed_line(a,h.name,r))
-    // Before an answer the buttons keep their plain names. Using one asks when needed.
+    y,w := section(a, y0, fmt.tprintf("Connect to %s", h.name)), a.width
+    r := remote_allowed(a, h.name)
+    y += 10 + paragraph(a, 36, y, w-72, allowed_line(a, h.name, r))
     ask := r.known
-    button(a,{36,y,176,42},"Ask to control" if ask && !r.full else "Control screen",{kind=.Control,key=h.name},ink,!ask || r.full)
-    button(a,{224,y,168,42},"Ask to watch" if ask && !r.view else "Watch screen",{kind=.View,key=h.name},ink,ask && r.view && !r.full)
+    icon_button(a, {36, y, 168, 40}, .Monitor, "Ask control" if ask && !r.full else "Control",
+                {kind=.Control, key=h.name}, ink, !ask || r.full)
+    icon_button(a, {216, y, 154, 40}, .Eye, "Ask watch" if ask && !r.view else "Watch",
+                {kind=.View, key=h.name}, ink, ask && r.view && !r.full)
     commands := !ask || r.full
     for folder in r.folders { commands ||= folder.name == h.share && folder.rights & eco.CAP_RUN != 0 }
-    folders := Intent{kind=.Shares,key=h.name}
-    folders_label := "Close" if a.request_host==h.name else "Ask for a folder…"
-    if commands { button(a,{404,y,144,42},"Open terminal",{kind=.Shell,key=h.name}) }
-    else { button(a,{404,y,168,42},folders_label,folders) }
-    y += 62
+    folders := Intent{kind=.Shares, key=h.name}
+    folders_label := "Close" if a.request_host==h.name else "Folders"
+    if commands {
+        icon_button(a, {382, y, 142, 40}, .Terminal, "Terminal", {kind=.Shell, key=h.name})
+        if !r.full && h.share == "" {
+            icon_button(a, {536, y, 132, 40}, .Folder, folders_label, folders, muted)
+        }
+    } else {
+        icon_button(a, {382, y, 142, 40}, .Folder, folders_label, folders)
+    }
+    y += 54
     if h.share != "" {
-        text(a,{36,y,w-270,34},fmt.tprintf("Terminal and files use only its folder %s.",h.share),muted,0)
-        button(a,{w-226,y,190,34},"Stop using folder",{kind=.Scope,key=h.name,value="clear"},accent)
-        y += 46
-    } else if commands && !r.full {
-        button(a,{w-226,y,190,34},folders_label,folders,accent)
-        y += 46
+        text(a, {36, y, w-260, 32}, fmt.tprintf("Scoped to folder %s", h.share), muted, 0)
+        button(a, {w-204, y, 168, 32}, "Clear folder", {kind=.Scope, key=h.name, value="clear"}, accent)
+        y += 40
     }
     if a.request_host==h.name && !r.full && h.share=="" {
-        field(a,{36,y,w-414,40},&a.request_name,"Name of one of its folders")
-        button(a,{w-366,y,140,40},"Use folder",{kind=.Scope,key=h.name})
-        button(a,{w-212,y,176,40},"Ask for folder",{kind=.Request,key=h.name},ink,true)
-        y += 58
+        field(a, {36, y, w-414, 40}, &a.request_name, "Remote folder name")
+        button(a, {w-366, y, 140, 40}, "Use folder", {kind=.Scope, key=h.name})
+        button(a, {w-212, y, 176, 40}, "Ask for folder", {kind=.Request, key=h.name}, ink, true)
+        y += 54
     }
     if commands {
-        text(a,{36,y,150,42},"Run an agent there")
-        segment(a,{188,y,w-406,42},{"GPT","Gemini","Claude"},int(a.cfg.agent),.Provider)
-        button(a,{w-206,y,170,42},"Open agent",{kind=.Agent,key=h.name})
-        y += 48
-        text(a,{36,y,w-242,34},fmt.tprintf("Works on the files of %s, in a terminal.",h.name),muted,0)
-        button(a,{w-206,y,170,34},"Terminal settings",{kind=.Settings},muted)
+        text(a, {36, y, 108, 40}, "Agent", muted)
+        segment(a, {148, y, w-454, 40}, {"GPT","Gemini","Claude"}, int(a.cfg.agent), .Provider)
+        button(a, {w-294, y, 134, 40}, "Open agent", {kind=.Agent, key=h.name})
+        icon_button(a, {w-150, y, 114, 40}, .Sliders, "Term", {kind=.Settings}, muted)
         if a.task.kind==.Agent && a.task.host==h.name && !busy {
             id := strings.trim_space(string(a.task.bytes[:a.task.used]))
             if hex_id(id,32) {
-                y += 40
-                button(a,{w-206,y,170,38},"Resume session",{kind=.Attach,key=h.name,value=id},accent)
+                y += 48
+                button(a, {w-196, y, 160, 36}, "Resume session", {kind=.Attach, key=h.name, value=id}, accent)
             }
         }
-        y += 52
+        y += 54
     }
     return y
 }
@@ -902,36 +1202,35 @@ provider_names :: proc(value: string) -> string {
 remote_agents :: proc(a: ^App, y0: int, host, key: string) -> int {
     y,w := y0,a.width
     fill(a,{36,y,w-72,1},line)
-    y = section(a,y+18,fmt.tprintf("Use the agents of %s in T3 Code",host))
+    y = section_icon(a, y+18, .Spark, fmt.tprintf("Agents on %s in T3 Code", host))
     pub,_ := eco.parse_peer(key)
     r := remote_allowed(a,host)
-    info := fmt.tprintf("They use the accounts of %s and work on a folder of this computer.",host)
     if r.agents != "" {
-        until := "" if r.agents_left == 0 else fmt.tprintf(" %s.",time_left(eco.unix_now()+r.agents_left,eco.unix_now()))
-        info = fmt.tprintf("%s lets you use %s on %s.%s",host,provider_names(r.agents),
-                           fmt.tprintf("your folder %s",r.agents_folder) if r.agents_folder != "" else "any folder of this computer",until)
+        until := "" if r.agents_left == 0 else fmt.tprintf(" · %s",time_left(eco.unix_now()+r.agents_left,eco.unix_now()))
+        info := fmt.tprintf("%s · %s%s", provider_names(r.agents),
+                            r.agents_folder if r.agents_folder != "" else "Any folder", until)
+        y += 10+paragraph(a,36,y,w-72,info)
     }
-    y += 12+paragraph(a,36,y,w-72,info)
     added := T3_Entry{}
     for entry in a.t3 { if entry.host == host { added = entry } }
     x := 36
     given := r.agents != "" || a.joined == host
     if !given && key != "" {
-        button(a,{x,y,176,40},"Close" if a.choosing_agent_folder else "Ask to use agents",
+        button(a,{x,y,176,38},"Close" if a.choosing_agent_folder else "Ask to use agents",
                {kind=.RequestAgents,key=host},ink,!a.choosing_agent_folder)
         x += 188
     }
     if given || !r.known {
-        button(a,{x,y,178,40},"Add to T3 Code" if added == {} else "Update T3 Code",{kind=.T3Add,key=host},ink,given && added == {})
-        x += 190
-        button(a,{x,y,178,40},"Check availability",{kind=.DiscoverAgents,key=host},muted)
+        button(a,{x,y,172,38},"Add to T3 Code" if added == {} else "Update T3 Code",{kind=.T3Add,key=host},ink,given && added == {})
+        x += 184
+        button(a,{x,y,168,38},"Check availability",{kind=.DiscoverAgents,key=host},muted)
     }
-    y += 52
+    y += 50
     if added != {} {
-        text(a,{36,y,w-272,38},fmt.tprintf("In T3 Code   ·   %s%s",fmt.tprintf("Folder %s",added.share) if added.share != "" else "Any folder",
-             "   ·   Limits shown while Eco is open" if added.usage else ""),muted,0)
-        button(a,{w-226,y,190,38},"Remove from T3 Code",{kind=.T3Remove,key=host},danger)
-        y += 46
+        text(a,{36,y,w-272,36},fmt.tprintf("In T3 Code  ·  %s%s",fmt.tprintf("Folder %s",added.share) if added.share != "" else "Any folder",
+             "  ·  Limits active" if added.usage else ""),muted,0)
+        button(a,{w-220,y,184,36},"Remove from T3",{kind=.T3Remove,key=host},danger)
+        y += 44
     }
     if a.choosing_agent_folder && r.agents == "" {
         any_folder := false
@@ -939,19 +1238,19 @@ remote_agents :: proc(a: ^App, y0: int, host, key: string) -> int {
             grant := eco.share_grant(&a.policy,pub,share.name,eco.unix_now())
             if grant.mask == 0 { continue }
             if !any_folder {
-                text(a,{36,y,w-72,28},"Which folder of this computer will they work on?",ink,0)
-                y += 30
+                text(a,{36,y,w-72,26},"Choose a local folder:",ink,0)
+                y += 28
                 any_folder = true
             }
-            row(a,y,share.name,"Included in its full access" if grant.mask == eco.SHARE_ALL else
-                fmt.tprintf("%s   ·   %s",rights_summary(grant.mask),time_left(grant.expiry,eco.unix_now())),"Send request",
+            row(a,y,share.name,"Full access" if grant.mask == eco.SHARE_ALL else
+                fmt.tprintf("%s  ·  %s",short_rights(grant.mask),time_left(grant.expiry,eco.unix_now())),"Send request",
                 {kind=.RequestAgents,key=host,value=share.name})
-            y += 76
+            y += 70
         }
         if !any_folder {
-            row(a,y,"Share a folder first",fmt.tprintf("Choose which folder %s can use.",host),"Choose folder",
+            row(a,y,"Share a folder first",fmt.tprintf("Assign a folder to %s first.",host),"Choose",
                 {kind=.NewShare} if len(a.policy.shares) == 0 else {kind=.Select,key=key})
-            y += 76
+            y += 70
         }
     }
     if agent_task(a.task.kind) && a.task.host == host && a.result != "" && !a.choosing_agent_folder {
@@ -971,9 +1270,9 @@ agent_approval :: proc(a: ^App, q: Share_Request) -> int {
     agent_choices(a,q.ticket)
     w := a.width
     fill(a,{0,74,w,242},0x112e29)
-    text(a,{28,82,w-258,26},fmt.tprintf("%s wants to use your agents on its folder %s",q.label,q.name),accent)
-    text(a,{w-220,82,192,26},fmt.tprintf("Key   %s",q.key[:12]),muted,0)
-    text(a,{28,111,w-56,24},"They use your subscriptions. Files and commands stay on the other computer.",ink,0)
+    text(a,{28,82,w-258,26},fmt.tprintf("%s wants to use your agents on %s",q.label,q.name),accent)
+    text(a,{w-220,82,192,26},fmt.tprintf("Key %s",q.key[:12]),muted,0)
+    text(a,{28,111,w-56,24},"Uses your subscriptions; files stay on the other computer.",ink,0)
     step := (w-238)/3
     for name,i in ([?]string{"Codex","Claude Code","Antigravity"}) {
         active := a.agent_mask & (u8(1)<<uint(i)) != 0
@@ -987,9 +1286,9 @@ agent_approval :: proc(a: ^App, q: Share_Request) -> int {
     if value == "" {
         text(a,{28,256,w-310,38},"Choose at least one agent.",warn,0)
     } else {
-        note := "Until this connection closes"
-        if a.agent_period == len(agent_periods)-1 { note = "Until you revoke access" }
-        else if a.agent_period != 0 { note = "Starts now and survives reconnection" }
+        note := "This connection"
+        if a.agent_period == len(agent_periods)-1 { note = "Until revoked" }
+        else if a.agent_period != 0 { note = "Survives reconnect" }
         text(a,{28,256,w-348,38},note,muted,0)
         actions := agent_actions
         button(a,{w-308,256,176,38},actions[a.agent_period],{kind=.Answer,key=value},ink,true)
@@ -1001,15 +1300,15 @@ agent_approval :: proc(a: ^App, q: Share_Request) -> int {
 access_request :: proc(a: ^App, q: Share_Request) -> int {
     w := a.width
     full, view := q.name == eco.REQUEST_PC, q.name == eco.REQUEST_VIEW
-    title, info := fmt.tprintf("%s wants to use the folder %s",q.label,q.name), q.folder
+    title, info := fmt.tprintf("%s requests folder %s",q.label,q.name), q.folder
     rights, always := rights_summary(q.mask), "Always allow"
     if full {
-        title, rights = fmt.tprintf("%s wants full access to this computer",q.label), ""
-        info = "Control the screen, use the clipboard, open your files and run commands as you."
+        title, rights = fmt.tprintf("%s requests full access",q.label), ""
+        info = "Screen control, clipboard, files and commands."
         always = "Always allow full access"
     } else if view {
-        title, rights = fmt.tprintf("%s wants to watch this screen",q.label), ""
-        info = "See and capture everything on it, without controlling it."
+        title, rights = fmt.tprintf("%s requests to watch screen",q.label), ""
+        info = "View and capture only."
         always = "Always allow watching"
     }
     note := ""
@@ -1018,14 +1317,14 @@ access_request :: proc(a: ^App, q: Share_Request) -> int {
         note = raise_note(a,len(modes)-1,q.key)
     } else if limited {
         labels := mode_labels
-        note = fmt.tprintf("This computer is limited to “%s”, so part of this will not work until you raise it.",labels[current_mode(a)])
+        note = fmt.tprintf("Limited to “%s” until raised.",labels[current_mode(a)])
     }
     extra := 0 if note == "" else paragraph_height(a,w-56,note)+4
     fill(a,{0,74,w,148+extra},0x112e29)
     text(a,{28,82,w-258,28},title,accent)
-    text(a,{w-220,82,192,26},fmt.tprintf("Key   %s",q.key[:12]),muted,0)
+    text(a,{w-220,82,192,26},fmt.tprintf("Key %s",q.key[:12]),muted,0)
     if q.mask == 0 {
-        text(a,{28,116,w-56,24},"Unknown folder. Add it in Folders or deny the request.",warn,0)
+        text(a,{28,116,w-56,24},"Unknown folder. Add it in Folders or deny.",warn,0)
     } else {
         text(a,{28,112,w-56,24},info,ink if full || view else muted,0)
         if note != "" { _ = paragraph(a,28,142,w-56,note,warn) }
@@ -1035,7 +1334,6 @@ access_request :: proc(a: ^App, q: Share_Request) -> int {
         text(a,{28,y,w-500,36},rights,warn,0)
         save := fmt.tprintf("allow-share\t%s\talways",q.ticket)
         if limited && (full || view) {
-            // The restart ends this connection, so there is no session to allow once.
             button(a,{w-346,y,226,36},always,{kind=.RaiseAnswer,key=save},ink,true)
         } else {
             button(a,{w-460,y,126,36},"Allow once",{kind=.Answer,key=fmt.tprintf("allow-share\t%s\tonce",q.ticket)},ink,true)
@@ -1069,39 +1367,49 @@ draw_frame :: proc(a: ^App) {
     logo := s.FRect{px(a,26),px(a,16),px(a,112),px(a,40)}
     _ = s.RenderTexture(a.renderer, a.icon.logo, nil, &logo)
     fill(a, {0,72,a.width,1}, line)
-    step := min(106,(a.width-352)/4)
-    for name, i in ([]string{"This PC", "Folders", "Devices"}) {
-        r := Box{152+i*step,8,step,56}
-        append(&a.hits, Hit{r, {kind=.Page,index=i}})
+
+    nav_labels := [3]string{"This PC", "Folders", "Devices"}
+    nav_glyphs := [3]Glyph{.Monitor, .Folder, .Devices}
+    step := min(124, (a.width - 260) / 3)
+    for i in 0..<3 {
+        r := Box{156 + i*step, 8, step, 56}
+        append(&a.hits, Hit{r, {kind=.Page, index=i}})
         selected := int(a.page) == i
-        color: u32 = ink if inside(r,a.mx,a.my) else muted
-        text(a, r, name, accent if selected else color, 1, true)
-        if selected { fill(a, {r.x+12,70,r.w-24,3}, accent) }
+        hover := inside(r, a.mx, a.my)
+        fg: u32 = accent if selected else (ink if hover else muted)
+        tw := text_width(a, nav_labels[i], 1)
+        total := 15 + 7 + tw
+        sx := r.x + max(8, (r.w - total)/2)
+        draw_glyph(a, nav_glyphs[i], sx, r.y + (r.h-15)/2, 15, fg)
+        text(a, {sx+22, r.y, r.x+r.w-sx-24, r.h}, nav_labels[i], fg, 1)
+        if selected { fill(a, {r.x+14, 70, r.w-28, 3}, accent) }
     }
-    state := "Off"
-    if a.status.mode != "" { state = "On" }
-    else if a.server != nil { state = "Starting…" }
-    running := a.status.mode != ""
-    width := 92 if running || a.server == nil else 114
-    x := a.width-28-width
-    fill(a, {x,19,width,34}, 0x10392f if running else panel, true, 17)
-    fill(a, {x+15,32,8,8}, a.icon.color, true)
-    text(a, {x+26,19,width-36,34}, state, accent if running else muted, 0, true)
+
+    // Serving is always on while Eco runs; only surface abnormal state in the header.
+    if a.status.mode == "" {
+        label := "Starting…" if a.server != nil else "Offline"
+        bw := text_width(a, label, 0) + 34
+        x := a.width - 28 - bw
+        fill(a, {x, 21, bw, 30}, panel, true, 15)
+        draw_dot(a, x+14, 36, 4, warn if a.server != nil else danger)
+        text(a, {x+24, 21, bw-32, 30}, label, muted, 0)
+    }
+
     top := 74
     if p := a.status.pending; p.code != "" {
-        fill(a, {0,74,a.width,110}, 0x322a20)
+        fill(a, {0,74,a.width,110}, warn_bg)
         both := eco.return_port(p.label) != 0
         name := strings.split_n(p.label,":",3,context.temp_allocator)[2] if both else p.label
-        text(a, {28,78,a.width-230,23}, fmt.tprintf("Verify   %s",name), warn)
+        text(a, {28,78,a.width-230,23}, fmt.tprintf("Verify  %s",name), warn)
         text(a, {28,101,a.width-230,21}, p.address, ink, 0)
         text(a, {a.width-190,80,162,40}, p.code, warn, 2, true)
         if both {
             button(a,{28,128,184,38},"Pair both ways",{kind=.Answer,key=decision(p,"both")},ink,true)
             button(a,{224,128,92,38},"Deny",{kind=.Answer,key=decision(p,"deny")},danger)
-            text(a,{338,128,a.width-360,38},"Pairing gives no access. You choose that next.",muted,0)
+            text(a,{338,128,a.width-360,38},"No access until you grant it.",muted,0)
         } else {
             for role, i in ([]string{"guest","trusted","deny"}) {
-                labels := [?]string{"Pair, no access yet","Pair with full access","Deny"}
+                labels := [?]string{"Pair (no access)","Pair (full access)","Deny"}
                 button(a, {28+i*212,128,202,38}, labels[i], {kind=.Answer,key=decision(p,role)}, danger if i==2 else ink, i==0)
             }
         }

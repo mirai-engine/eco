@@ -13,7 +13,7 @@ typedef struct {
     GDBusConnection *bus;
     guint registration, watch;
     DbusmenuServer *menu;
-    DbusmenuMenuitem *toggle, *server, *desktop;
+    DbusmenuMenuitem *toggle, *desktop;
     guint8 pixels[32*32*4];
     gint action;
     gboolean present;
@@ -102,7 +102,7 @@ static DbusmenuMenuitem *add(Indicator *s, DbusmenuMenuitem *parent, const char 
     return item;
 }
 
-void eco_sni_update(Indicator *s, const guint32 *pixels, const char *toggle, const char *server,
+void eco_sni_update(Indicator *s, const guint32 *pixels, const char *toggle,
                     const char **hosts, int count, int hosts_changed) {
     if (!s) return;
     for (int i = 0; i < 1024; i++) {
@@ -114,14 +114,12 @@ void eco_sni_update(Indicator *s, const guint32 *pixels, const char *toggle, con
     if (!s->desktop) {
         DbusmenuMenuitem *root = dbusmenu_menuitem_new();
         s->toggle = add(s, root, toggle, 1);
-        s->server = add(s, root, server, 2);
         s->desktop = add(s, root, "Control Desktop", 0);
         add(s, root, "Quit", 3);
         dbusmenu_server_set_root(s->menu, root);
         g_object_unref(root);
     } else {
         dbusmenu_menuitem_property_set(s->toggle, DBUSMENU_MENUITEM_PROP_LABEL, toggle);
-        dbusmenu_menuitem_property_set(s->server, DBUSMENU_MENUITEM_PROP_LABEL, server);
         if (!hosts_changed) return;
         g_list_free_full(dbusmenu_menuitem_take_children(s->desktop), g_object_unref);
     }

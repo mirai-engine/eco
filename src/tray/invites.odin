@@ -163,9 +163,9 @@ invite_page :: proc(a: ^App, y0: int) -> int {
     text(a, {36, y, 132, 42}, "For")
     field(a, {176, y, w-212, 42}, &o.name, "Optional name, to recognize this device")
     y += 60
-    if a.status.mode == "" { y += 8+paragraph(a, 36, y, w-72, "This computer does not accept connections now. Turn them on in This PC, or nobody can use the invite.", warn) }
+    if a.status.mode == "" { y += 8+paragraph(a, 36, y, w-72, "Server is offline. Check This PC > Advanced.", warn) }
     if a.relay.address == "" {
-        y += 8+paragraph(a, 36, y, w-72, "Without a coordinator the invite only works on this network. Set one in This PC > Advanced to reach friends elsewhere.", warn)
+        y += 8+paragraph(a, 36, y, w-72, "LAN only without a coordinator (set one in This PC > Advanced).", warn)
     }
     grant, ready := offer_grant(o)
     if limited_rights(a, offer_mask(grant)) != 0 {
@@ -240,11 +240,12 @@ save_relay :: proc(a: ^App) -> bool {
     return true
 }
 
-relay_section :: proc(a: ^App, y0: int) -> int {
-    y, w := section(a, y0, "Coordinator"), a.width
-    y += 10+paragraph(a, 36, y, w-72, "Finds your devices on other networks. An invite brings it along, so your friends set nothing up.")
-    if eco.env("ECO_RELAY") != "" { text(a, {36, y, w-72, 30}, "Set by ECO_RELAY.", muted, 0); return y+46 }
-    field(a, {36, y, w-72, 40}, &a.draft_relay, "IP:port and its public key. Empty for none")
-    button(a, {w-236, y+50, 200, 38}, "Save and restart" if a.server != nil else "Save coordinator", {kind = .SaveRelay})
-    return y+104
+relay_section :: proc(a: ^App, x, y0, w: int) -> int {
+    y := y0
+    text(a, {x, y, w, 22}, "Coordinator", accent, 0)
+    y += 26
+    if eco.env("ECO_RELAY") != "" { text(a, {x, y, w, 26}, "Set by ECO_RELAY", muted, 0); return y+30 }
+    field(a, {x, y, w-172, 36}, &a.draft_relay, "IP:port public_key (optional)")
+    button(a, {x+w-160, y, 160, 36}, "Save" if a.server == nil else "Save & restart", {kind = .SaveRelay})
+    return y+42
 }

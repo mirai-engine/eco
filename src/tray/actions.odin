@@ -7,8 +7,8 @@ import s "vendor:sdl3"
 import eco ".."
 
 Action :: enum {
-    Page, Edit, Hide, Quit, Server, Login, Mode, Save,
-    Answer, Browse, Add, Remove, Select, Forget, Right, TTL, Grant, Revoke,
+    Page, Edit, Hide, Quit, Login, Mode, Save,
+    Answer, Browse, Add, Remove, Select, Forget, Right, TTL, Grant, QuickGrant, Revoke,
     Inspect, Kill, Pair, Default, Control, View, Agent, Shell, Shares, Cancel, Attach,
     Provider, Preset, Request, Scope, New, Settings, Host, Access, PC,
     DiscoverAgents, ConfirmAgents, AllowAgents, RevokeAgents,
@@ -66,12 +66,6 @@ forget :: proc(a: ^App, key: string) -> bool {
         eco.forget_agent_sessions(pub)
     }
     return true
-}
-
-toggle_server :: proc(a: ^App) {
-    if a.server != nil { stop_server(a); notice(a, "Server stopped") }
-    else if a.control.last == "" { start_server(a) }
-    else { notice(a, "Managed by another process") }
 }
 
 save :: proc(a: ^App, restart: bool) -> bool {
@@ -165,7 +159,8 @@ dispatch :: proc(a: ^App, i: Intent) {
         a.scroll, a.ask_next = 0, 0
         return
     case .Settings:
-        a.settings, a.scroll = !a.settings, 0
+        a.settings = !a.settings
+        if !a.settings || a.page != .Server { a.scroll = 0 }
         if a.settings {
             replace(&a.draft_address, a.cfg.address)
             replace(&a.draft_path, a.cfg.root if a.page == .Server else a.cfg.terminal)
@@ -175,7 +170,6 @@ dispatch :: proc(a: ^App, i: Intent) {
     case .Edit: a.focus = i.field; return
     case .Hide: show(a, false); return
     case .Quit: a.quit = true; return
-    case .Server: toggle_server(a); return
     case .Login:
         enabling := !a.login
         a.login, ok = eco.autostart("enable" if enabling else "disable")
@@ -274,6 +268,18 @@ dispatch :: proc(a: ^App, i: Intent) {
     case .Grant:
         args := grant_args(i.key, i.value, a.rights, a.ttl)
         ok = len(args) > 0 && eco.policy_cli(args) == 0
+    case .QuickGrant:
+        mask: u8 = eco.CAP_READ
+        ttl: u64 = 0
+        if share := eco.find_share(&a.policy, i.value); share != nil {
+            if share.mask != 0 { mask = share.mask }
+            ttl = share.ttl
+        }
+        if ttl == 0 {
+            ok = eco.policy_cli({"access", "grant", i.key, i.value, eco.rights_text(mask)}) == 0
+        } else {
+            ok = eco.policy_cli({"access", "grant", i.key, i.value, eco.rights_text(mask), fmt.tprintf("%d", ttl)}) == 0
+        }
     case .Revoke: ok = eco.policy_cli({"access", "revoke", i.key, i.value}) == 0
     case .Inspect: replace(&a.inspected, "" if a.inspected == i.key else i.key); return
     case .Kill:
@@ -348,9 +354,10 @@ dispatch :: proc(a: ^App, i: Intent) {
     if ok {
         #partial switch i.kind {
         case .Preset, .Grant, .Remove, .Revoke, .Forget:
+            was_editor := a.grant != ""
             replace(&a.grant, "")
             if i.kind == .Forget { replace(&a.peer, "") }
-            a.scroll = 0
+            if was_editor || i.kind != .Revoke { a.scroll = 0 }
         }
     }
     a.refresh = 0

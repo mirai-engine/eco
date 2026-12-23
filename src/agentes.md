@@ -133,9 +133,9 @@ Este paso no hace falta si el dueño de la otra PC ya usó `agents allow` sin `-
 2. **En la Mac**, elegí **Devices → casa → Ask to use agents → mirai**.
    Solo aparecen carpetas locales con permiso vigente para esa PC. También podés ejecutar
    `eco --host casa --share mirai agents request`. Podés cancelar mientras esperás.
-3. **En la otra PC**, dejá activado **Allow connections to this computer**. El ícono cambia a
-   amarillo. Abrí Eco, verificá el dispositivo y la carpeta y elegí **Codex**, **Claude
-   Code** o **Antigravity** en cualquier combinación. **Share limits** permite mostrar
+3. **En la otra PC**, con Eco abierto el ícono cambia a amarillo. Abrí Eco, verificá el
+   dispositivo y la carpeta y elegí **Codex**, **Claude Code** o **Antigravity** en cualquier
+   combinación. **Share limits** permite mostrar
    las cuotas. Incluso con esa opción apagada, los prompts pueden consumir la suscripción.
    Elegí la duración y confirmá con **Allow** o rechazá con **Deny**. Si nadie responde
    en cinco minutos, la solicitud vence y tenés que enviarla otra vez.

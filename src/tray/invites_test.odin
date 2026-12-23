@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:net"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:testing"
 import "core:time"
 import s "vendor:sdl3"
@@ -147,8 +148,12 @@ close_bench :: proc(b: ^Bench) {
     s.DestroyWindow(b.app.window)
 }
 
+@(private = "file")
+bench_mu: sync.Mutex
+
 @(test)
 a_friend_joins_with_one_paste :: proc(t_: ^testing.T) {
+    sync.mutex_guard(&bench_mu)
     if !os.exists(eco.sibling("eco")) { fmt.println("bin/eco is missing, so this ran no invite"); return }
     base, e := os.make_directory_temp("/tmp" when ODIN_OS != .Windows else "", "eco-ui-*", context.allocator)
     testing.expect(t_, e == nil)
@@ -256,4 +261,116 @@ a_friend_joins_with_one_paste :: proc(t_: ^testing.T) {
     press(&owner, .SaveRelay)
     step(&owner)
     testing.expect_value(t_, relay_text(owner.app.relay), fmt.tprintf("127.0.0.1:9 %s", key))
+}
+
+@(test)
+ui_cleanup_and_folder_assignment :: proc(t_: ^testing.T) {
+    sync.mutex_guard(&bench_mu)
+    if !os.exists(eco.sibling("eco")) { return }
+    base, e := os.make_directory_temp("/tmp" when ODIN_OS != .Windows else "", "eco-ui-clean-*", context.allocator)
+    testing.expect(t_, e == nil)
+    if e != nil { return }
+    defer _ = os.remove_all(base)
+    for name in ([]string{"ECO_KEY", "ECO_POLICY", "ECO_RELAY", "ECO_RELAY_PEER", "ECO_CONTROL_SOCKET", "ECO_PEER"}) { _ = os.unset_env(name) }
+    _ = s.SetHint(s.HINT_VIDEO_DRIVER, "dummy")
+    _ = s.SetHint(s.HINT_RENDER_DRIVER, "software")
+    testing.expect(t_, s.Init({.VIDEO}) && t.Init(), string(s.GetError()))
+    b: Bench
+    defer { close_bench(&b); t.Quit(); s.Quit() }
+    if !testing.expect(t_, open_bench(&b, t_, base, "host"), string(s.GetError())) { return }
+
+    // Seed realistic folders and devices in this isolated ECO_HOME.
+    mirai_dir := fmt.tprintf("%s/mirai", base)
+    docs_dir  := fmt.tprintf("%s/docs", base)
+    assets_dir := fmt.tprintf("%s/assets", base)
+    for d in ([]string{mirai_dir, docs_dir, assets_dir}) {
+        _ = os.make_directory(d, {.Read_User, .Write_User, .Execute_User})
+    }
+    start_server(b.app)
+    if !settle(&b, proc(a: ^App) -> bool { return a.status.mode != "" }) { return }
+    // Raise limit to Everything so permissions render cleanly without forced warnings, then test UI.
+    b.app.cfg.mode = "run"
+    _ = save_config(b.app.config_path, b.app.cfg)
+    stop_server(b.app)
+    start_server(b.app)
+    if !settle(&b, proc(a: ^App) -> bool { return a.status.mode == "Run" }) { return }
+
+    k_studio := "1111111111111111111111111111111111111111111111111111111111111111"
+    k_mac    := "2222222222222222222222222222222222222222222222222222222222222222"
+    k_guest  := "3333333333333333333333333333333333333333333333333333333333333333"
+
+    testing.expect(t_, eco.trust_cli({"add", b.app.clients, k_studio, "studio"}) == 0)
+    testing.expect(t_, eco.trust_cli({"add", b.app.clients, k_mac, "macbook"}) == 0)
+    testing.expect(t_, eco.trust_cli({"add", b.app.clients, k_guest, "guest-laptop"}) == 0)
+    testing.expect(t_, eco.trust_cli({"add", eco.servers_path(), k_studio, "192.168.1.20:8443"}) == 0)
+    testing.expect(t_, eco.trust_cli({"add", eco.servers_path(), k_mac, "192.168.1.42:8443"}) == 0)
+    testing.expect(t_, eco.host_cli({"add", "studio", "192.168.1.20:8443"}) == 0)
+    testing.expect(t_, eco.host_cli({"add", "macbook", "192.168.1.42:8443"}) == 0)
+    testing.expect(t_, eco.use_cli({"--default", "studio"}) == 0)
+
+    testing.expect(t_, eco.policy_cli({"share", "add", "mirai", mirai_dir}) == 0)
+    testing.expect(t_, eco.policy_cli({"share", "preset", "mirai", "rw", "0"}) == 0)
+    testing.expect(t_, eco.policy_cli({"share", "add", "docs", docs_dir}) == 0)
+    testing.expect(t_, eco.policy_cli({"share", "add", "assets", assets_dir}) == 0)
+
+    testing.expect(t_, eco.policy_cli({"access", "set", k_studio, "trusted"}) == 0)
+    testing.expect(t_, eco.policy_cli({"access", "set", k_mac, "guest"}) == 0)
+    testing.expect(t_, eco.policy_cli({"access", "view", k_mac, "allow"}) == 0)
+    testing.expect(t_, eco.policy_cli({"access", "grant", k_mac, "mirai", "rw"}) == 0)
+    testing.expect(t_, eco.agent_admin("macbook", {"allow", "--for", "always"}, k_mac, "") == 0)
+    testing.expect(t_, eco.policy_cli({"access", "set", k_guest, "guest"}) == 0)
+    testing.expect(t_, eco.policy_cli({"access", "grant", k_guest, "docs", "r"}) == 0)
+
+    // 1 & 2 & 3: This PC has no Allow connections toggle, no duplicate device list, and Advanced starts collapsed.
+    press(&b, .Page, int(Page.Server))
+    step(&b)
+    testing.expect(t_, !b.app.settings, "Advanced starts collapsed")
+    testing.expect(t_, !shown(b.app, .Select), "This PC must not duplicate device list")
+    testing.expect(t_, shown(b.app, .Settings), "Advanced header is shown")
+    testing.expect(t_, !shown(b.app, .Mode) && !shown(b.app, .SaveRelay), "Advanced body hidden when collapsed")
+    shoot(&b, "this-pc-collapsed")
+
+    // Expand Advanced cleanly inline.
+    press(&b, .Settings)
+    step(&b)
+    testing.expect(t_, b.app.settings, "Advanced expands")
+    testing.expect(t_, shown(b.app, .Save) && shown(b.app, .Mode) && shown(b.app, .SaveRelay), "Advanced controls visible")
+    shoot(&b, "this-pc-expanded")
+
+    // Collapse Advanced cleanly again.
+    press(&b, .Settings)
+    step(&b)
+    testing.expect(t_, !b.app.settings && !shown(b.app, .Mode), "Advanced collapses cleanly")
+
+    // Folders tab.
+    press(&b, .Page, int(Page.Shares))
+    step(&b)
+    shoot(&b, "folders")
+
+    // Devices tab.
+    press(&b, .Page, int(Page.Devices))
+    step(&b)
+    shoot(&b, "devices-list")
+
+    // Host overview view (two-way device).
+    press(&b, .Host, key = "macbook")
+    step(&b)
+    shoot(&b, "device-host-overview")
+
+    // Device permissions & folder assignment view.
+    press(&b, .Select, key = k_mac)
+    step(&b)
+    testing.expect(t_, shown(b.app, .QuickGrant), "Unassigned folders have quick-assign toggle")
+    testing.expect(t_, shown(b.app, .Revoke), "Assigned folders have quick-unassign toggle")
+    shoot(&b, "device-detail-folders")
+
+    // Toggle docs ON via QuickGrant, verify assigned, then toggle OFF via Revoke.
+    mac_pub, _ := eco.parse_peer(k_mac)
+    testing.expect(t_, eco.rule_index(&b.app.policy, mac_pub, "docs") < 0)
+    dispatch(b.app, {kind = .QuickGrant, key = k_mac, value = "docs"})
+    step(&b)
+    testing.expect(t_, eco.rule_index(&b.app.policy, mac_pub, "docs") >= 0, "QuickGrant assigned docs")
+    dispatch(b.app, {kind = .Revoke, key = k_mac, value = "docs"})
+    step(&b)
+    testing.expect(t_, eco.rule_index(&b.app.policy, mac_pub, "docs") < 0, "Revoke unassigned docs")
 }
