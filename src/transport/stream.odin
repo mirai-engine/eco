@@ -98,6 +98,7 @@ Stream_State :: struct {
     into_limit, into_end: u64, // max(u64) until the end is known
     received: Ranges,
     window_due, end_read: bool,
+    window_time: f64,
     // A reset leaves nothing but its code, until the other end has it.
     reset, reset_due: bool,
     code: u32,
@@ -152,6 +153,14 @@ stream_find :: proc(e: ^Endpoint, stream: Stream) -> (p: ^Peer, s: ^Stream_State
     return
 }
 
+// Why there is nothing to read: what a connection brought is dropped when nobody reads it.
+@(private)
+stream_gone :: proc(e: ^Endpoint, stream: Stream) -> Error {
+    index := int(u32(stream.connection))
+    if index < len(e.slots) && e.slots[index].expired == u32(stream.connection >> 32) && stream.connection != 0 { return .Expired }
+    return .Gone
+}
+
 // Takes what fits of bytes and says how much. When that is not all, a Stream event tells when there
 // is room again.
 stream_write :: proc(e: ^Endpoint, stream: Stream, bytes: []u8) -> (count: int, err: Error) {
@@ -168,7 +177,7 @@ stream_write :: proc(e: ^Endpoint, stream: Stream, bytes: []u8) -> (count: int, 
 // Nothing more will be written. The other end reads the end after the last byte.
 stream_finish :: proc(e: ^Endpoint, stream: Stream) -> Error {
     p, s := stream_find(e, stream)
-    if s == nil { return .Gone }
+    if s == nil || p.closed { return .Gone }
     s.finished = true
     stream_ready(p, s)
     return nil
@@ -178,7 +187,7 @@ stream_finish :: proc(e: ^Endpoint, stream: Stream) -> Error {
 // without end: a Stream event tells when there is more.
 stream_read :: proc(e: ^Endpoint, stream: Stream, buffer: []u8) -> (count: int, end: bool, err: Error) {
     p, s := stream_find(e, stream)
-    if s == nil || s.end_read { return 0, false, .Gone }
+    if s == nil || s.end_read { return 0, false, stream_gone(e, stream) }
     count = min(len(buffer), stream_readable_bytes(s))
     if count > 0 {
         parts := ring_parts(&s.into, s.into.from, count)
@@ -195,7 +204,7 @@ stream_read :: proc(e: ^Endpoint, stream: Stream, buffer: []u8) -> (count: int, 
 // Aborts both directions. What waits to go is dropped and the other end gets a Reset event.
 stream_reset :: proc(e: ^Endpoint, stream: Stream, code: u32 = 0) -> Error {
     p, s := stream_find(e, stream)
-    if s == nil { return .Gone }
+    if s == nil || p.state == .Ended { return .Gone }
     stream_drop_data(e, s)
     s.reset, s.reset_due, s.code = true, true, code
     stream_ready(p, s)
@@ -221,7 +230,7 @@ stream_send_message :: proc(e: ^Endpoint, stream: Stream, bytes: []u8) -> Error 
 // the other end finished after the last message.
 stream_read_message :: proc(e: ^Endpoint, stream: Stream, buffer: []u8) -> (message: []u8, ok, end: bool, err: Error) {
     p, s := stream_find(e, stream)
-    if s == nil || s.end_read { return nil, false, false, .Gone }
+    if s == nil || s.end_read { return nil, false, false, stream_gone(e, stream) }
     ready := stream_readable_bytes(s)
     if ready == 0 {
         _, end, err = stream_read(e, stream, nil)
@@ -248,12 +257,15 @@ stream_readable_bytes :: proc(s: ^Stream_State) -> int {
 
 @(private)
 stream_consume :: proc(e: ^Endpoint, p: ^Peer, s: ^Stream_State, count: int) {
+    p.read_time = e.now
     s.into.from += u64(count)
     s.received[0].from = s.into.from
     if s.received[0].from == s.received[0].to { ordered_remove(&s.received, 0) }
-    // The window goes in quarters: a datagram for each read would tell little.
+    // The window goes in quarters, as a datagram for each read would tell little, and to a slow reader
+    // each second: the writer has to see that somebody reads.
     window := u64(e.desc.stream_bytes)
-    if s.into_end == max(u64) && s.into.from+window-s.into_limit >= window/4 {
+    freed := s.into.from+window-s.into_limit
+    if s.into_end == max(u64) && p.state != .Ended && (freed >= window/4 || e.now-s.window_time >= 1) {
         s.window_due = true
         stream_ready(p, s)
     }
@@ -331,7 +343,7 @@ stream_write_frames :: proc(p: ^Peer, s: ^Stream_State, w: ^Writer) -> (wrote: b
     }
     if s.window_due {
         s.into_limit = s.into.from+u64(p.endpoint.desc.stream_bytes)
-        s.window_due = false
+        s.window_due, s.window_time = false, p.endpoint.now
         put_u8(w, u8(Frame.Window))
         put_number(w, u64(s.id))
         put_number(w, s.into_limit)
@@ -385,7 +397,7 @@ stream_resolve :: proc(e: ^Endpoint, p: ^Peer, r: Record, received: bool) {
             break
         }
         s.end_acked ||= r.end
-        if !p.leaving { p.progress = e.now }
+        if !p.closed { p.progress = e.now }
         if r.size > 0 { ranges_add(&s.acked, r.offset, to) }
         if len(s.acked) > 0 && s.acked[0].from == s.out.from {
             s.out.from = s.acked[0].to
@@ -416,7 +428,7 @@ stream_named :: proc(e: ^Endpoint, p: ^Peer, number: u64) -> (s: ^Stream_State, 
     id := u32(number)
     s = p.streams[id]
     if s != nil { return s, false, true }
-    if p.state == .Closing { return nil, true, true }
+    if p.state == .Ended { return nil, true, true }
     if id & 1 == stream_side(p, true) { return nil, true, id >> 1 < p.streams_opened }
     if id >> 1 < p.streams_heard { return nil, true, true }
     if id >> 1 >= p.streams_allowed { return }
@@ -447,6 +459,7 @@ stream_chunk_read :: proc(e: ^Endpoint, p: ^Peer, r: ^Reader, end: bool) -> bool
         from := max(offset, s.into.from)
         if !ring_write(&s.into, from, bytes[from-offset:], e.allocator) { return false }
         ranges_add(&s.received, from, to)
+        if p.closed { p.progress = e.now }
         // An honest sender leaves a gap for each datagram lost.
         if len(s.received) > SENT_WINDOW { return false }
     }

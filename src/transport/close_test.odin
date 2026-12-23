@@ -1,0 +1,252 @@
+package transport
+
+import "core:math/rand"
+import "core:testing"
+
+// Reads all that is there now.
+@(private)
+read_all :: proc(e: ^Endpoint, s: Stream, into: []u8) -> (count: int, end: bool, err: Error) {
+    for !end && err == nil {
+        n: int
+        n, end, err = stream_read(e, s, into[count:])
+        count += n
+        if n == 0 { break }
+    }
+    return
+}
+
+// What was written before leaving arrives over a bad link, and each end hears once that it did.
+@(test)
+what_was_written_before_leaving_arrives :: proc(t: ^testing.T) {
+    for round in 0..<30 {
+        w: World
+        world_init(&w, 2, seed = u64(round)+1)
+        defer world_destroy(&w)
+        a, b, _ := world_connect(t, &w)
+        world_conditions(&w, {latency = 0.02, jitter = 0.01, loss = 0.25})
+        client, server := w.endpoints[1], w.endpoints[0]
+        s, _ := stream_open(client, a)
+        data, buffer: [50_000]u8
+        for &byte, i in data { byte = pattern(0, i) }
+        stream_write(client, s, data[:])
+        // Without its end one time in two: the reader has the bytes and no end.
+        finished := round%2 == 0
+        if finished { stream_finish(client, s) }
+        testing.expect_value(t, endpoint_disconnect(client, a, 9), Error.None)
+        _, err := stream_write(client, s, data[:1])
+        testing.expect_value(t, err, Error.Gone)
+        outcomes: [2]int
+        got, ended := 0, false
+        for start := w.sim.now; w.sim.now-start < 20; {
+            world_step(&w)
+            for e, i in w.endpoints {
+                for event in e.events {
+                    if event.kind != .Disconnected { continue }
+                    testing.expect(t, event.reason == .Closed && event.delivered && event.code == (9 if i == 0 else 0))
+                    outcomes[i] += 1
+                }
+            }
+            // Slowly, and long after the connection ended.
+            if int(w.sim.now*1000)%40 == 0 && !ended && got < len(data)+1 {
+                n: int
+                n, ended, err = stream_read(server, {b, s.id}, buffer[got:][:min(1000, len(data)-got)])
+                got += n
+                if err != nil { break }
+            }
+        }
+        testing.expect_value(t, outcomes, [2]int{1, 1})
+        testing.expectf(t, got == len(data) && ended == finished && buffer == data, "%d bytes, end %v", got, ended)
+        for e in w.endpoints { testing.expect(t, e.slots[0].peer == nil && e.stats.connections == 0) }
+    }
+}
+
+// Whoever leaves, what the other end had accepted to send still arrives and can be read.
+@(test)
+what_the_other_end_had_accepted_arrives_too :: proc(t: ^testing.T) {
+    w: World
+    world_init(&w, 2)
+    defer world_destroy(&w)
+    a, b, _ := world_connect(t, &w)
+    client, server := w.endpoints[1], w.endpoints[0]
+    s, _ := stream_open(server, b)
+    data, buffer: [100_000]u8
+    for &byte, i in data { byte = pattern(1, i) }
+    stream_write(server, s, data[:])
+    endpoint_disconnect(client, a)
+    event, found := world_wait(&w, 0, .Disconnected)
+    testing.expect(t, found && event.reason == .Closed && event.delivered)
+    n, _, _ := read_all(client, {a, s.id}, buffer[:])
+    testing.expect(t, n == len(data) && buffer == data)
+}
+
+// The other application does not read: closing ends in a failure at both ends, never as if all had arrived.
+@(test)
+closing_without_a_reader_is_a_failure_at_both_ends :: proc(t: ^testing.T) {
+    w: World
+    world_init(&w, 2, {timeout = 2, stream_bytes = 16 << 10})
+    defer world_destroy(&w)
+    a, b, _ := world_connect(t, &w)
+    client, server := w.endpoints[1], w.endpoints[0]
+    s, _ := stream_open(client, a)
+    data, buffer: [16 << 10]u8
+    written := 0
+    for _ in 0..<2 {
+        n, _ := stream_write(client, s, data[:])
+        written += n
+        for _ in 0..<100 { world_step(&w) }
+    }
+    endpoint_disconnect(client, a)
+    outcomes: [2]Event
+    for end := w.sim.now+3; w.sim.now < end; {
+        world_step(&w)
+        for e, i in w.endpoints { if event, found := event_find(e, .Disconnected); found { outcomes[i] = event } }
+    }
+    for event in outcomes { testing.expect_value(t, event.reason, Disconnect_Reason.Incomplete) }
+    testing.expect(t, !outcomes[1].delivered)
+    n, _, _ := read_all(server, {b, s.id}, buffer[:])
+    testing.expectf(t, n < written, "%d of %d", n, written)
+}
+
+@(test)
+an_endpoint_destroyed_says_that_it_gave_up :: proc(t: ^testing.T) {
+    for gives_up in 0..<2 {
+        w: World
+        world_init(&w, 2)
+        defer world_destroy(&w)
+        a, _, _ := world_connect(t, &w)
+        s, _ := stream_open(w.endpoints[1], a)
+        stream_write(w.endpoints[1], s, []u8{42})
+        if gives_up == 0 {
+            endpoint_destroy(w.endpoints[1])
+            world_endpoint(&w, 1)
+        } else {
+            testing.expect_value(t, endpoint_abort(w.endpoints[1], a, 7), Error.None)
+            testing.expect_value(t, endpoint_abort(w.endpoints[1], a), Error.Gone)
+        }
+        event, found := world_wait(&w, 0, .Disconnected)
+        testing.expect(t, found && event.reason == .Aborted && event.code == u32(7*gives_up))
+        testing.expect(t, len(w.endpoints[1].events) == 0)
+    }
+}
+
+// What arrived stays while somebody reads it, however slowly. When nobody does it goes, and that does
+// not look like the end of the stream.
+@(test)
+what_arrived_stays_while_it_is_read :: proc(t: ^testing.T) {
+    w: World
+    world_init(&w, 2, {timeout = 2})
+    defer world_destroy(&w)
+    a, b, _ := world_connect(t, &w)
+    server := w.endpoints[0]
+    s, _ := stream_open(w.endpoints[1], a)
+    stream_write(w.endpoints[1], s, []u8{40, 41, 42, 43, 44, 45})
+    endpoint_disconnect(w.endpoints[1], a)
+    event, found := world_wait(&w, 0, .Disconnected)
+    testing.expect(t, found && event.reason == .Closed)
+    buffer: [1]u8
+    for i in 0..<5 {
+        for _ in 0..<1500 { world_step(&w) }
+        n, _, err := stream_read(server, {b, s.id}, buffer[:])
+        testing.expectf(t, n == 1 && err == nil && buffer[0] == u8(40+i), "read %d: %d %v", i, n, err)
+    }
+    for _ in 0..<2100 { world_step(&w) }
+    n, end, err := stream_read(server, {b, s.id}, buffer[:])
+    testing.expect(t, n == 0 && !end && err == .Expired)
+    testing.expect(t, server.slots[0].peer == nil)
+}
+
+// A program that sleeps until an update is due sends the Close at once.
+@(test)
+a_disconnect_is_due_at_once :: proc(t: ^testing.T) {
+    w: World
+    world_init(&w, 2)
+    defer world_destroy(&w)
+    a, _, _ := world_connect(t, &w)
+    for _ in 0..<100 { world_step(&w) }
+    endpoint_disconnect(w.endpoints[1], a)
+    testing.expect_value(t, endpoint_due(w.endpoints[1]), 0.0)
+}
+
+// Either end or both leave at any moment, with bytes on their way in both directions on several
+// streams, losses, and readers that are slow, pause, or stop for good. An end hears that all it had
+// accepted was delivered exactly when the other application can read exactly those bytes, and an
+// orderly end means that for both.
+@(test)
+the_outcome_is_what_the_other_end_can_read :: proc(t: ^testing.T) {
+    STREAMS :: 3
+    Side :: struct {
+        accepted, got: [2*STREAMS]int, // by stream id
+        read_at: f64,
+        leaves: f64,
+        stops: bool,
+        outcome: Event,
+        over: bool,
+    }
+    delivered, failed := 0, 0
+    data: [40_000]u8
+    buffer: [5000]u8
+    for round in 0..<300 {
+        w: World
+        world_init(&w, 2, {timeout = 1.5, stream_bytes = 16 << 10}, seed = rand.uint64())
+        defer world_destroy(&w)
+        connections: [2]Connection
+        connections[1], connections[0], _ = world_connect(t, &w)
+        world_conditions(&w, {latency = 0.01, jitter = 0.005, loss = rand.choice([]f32{0, 0.05, 0.2}), bandwidth = rand.choice([]f64{0, 200e3})})
+        sides: [2]Side
+        start := w.sim.now
+        for &side in sides {
+            side.leaves = start+rand.float64_range(0, 0.6)
+            side.stops = rand.int_max(5) == 0
+        }
+        if rand.int_max(2) == 0 { sides[rand.int_max(2)].leaves = max(f64) }
+        for e, i in w.endpoints { for _ in 0..<STREAMS { stream_open(e, connections[i]) } }
+        left := false
+        for w.sim.now-start < 60 && !(sides[0].over && sides[1].over) {
+            for &side, i in sides {
+                e, c := w.endpoints[i], connections[i]
+                if !left || side.outcome.kind != .Disconnected {
+                    id := u32(rand.int_max(2*STREAMS))
+                    for &byte, k in data[:3000] { byte = pattern(id, side.accepted[id]+k) }
+                    n, _ := stream_write(e, {c, id}, data[:rand.int_max(3000)])
+                    side.accepted[id] += n
+                }
+                if w.sim.now >= side.leaves { endpoint_disconnect(e, c); side.leaves = max(f64); left = true }
+                if side.stops || w.sim.now < side.read_at || side.over { continue }
+                side.read_at = w.sim.now+rand.choice([]f64{0, 0.005, 0.05, 0.4})
+                gone := 0
+                for id in u32(0)..<2*STREAMS {
+                    n, _, err := stream_read(e, {c, id}, buffer[:rand.int_max(len(buffer))+1])
+                    for byte, k in buffer[:n] { if byte != pattern(id, side.got[id]+k) { testing.fail_now(t, "every byte in its place") } }
+                    side.got[id] += n
+                    if err != nil { gone += 1 }
+                }
+                side.over = side.outcome.kind == .Disconnected && side.outcome.connection != 0 && gone == 2*STREAMS
+            }
+            world_step(&w)
+            for &side, i in sides {
+                for event in w.endpoints[i].events {
+                    if event.kind != .Disconnected { continue }
+                    testing.expect(t, side.outcome.connection == 0, "one outcome")
+                    side.outcome = event
+                }
+                if side.stops && side.outcome.connection != 0 { side.over = true }
+            }
+        }
+        for side, i in sides {
+            other := sides[1-i]
+            testing.expectf(t, side.over, "round %d: it ends", round)
+            // One that stopped reading could have read what its connection holds.
+            readable := other.got
+            if other.stops {
+                p := peer_from(w.endpoints[1-i], connections[1-i])
+                if p == nil { continue }
+                for id, s in p.streams { readable[id] += stream_readable_bytes(s) }
+            }
+            testing.expectf(t, side.outcome.delivered == (readable == side.accepted), "round %d side %d: %v delivered %v, accepted %v, readable %v",
+                round, i, side.outcome.reason, side.outcome.delivered, side.accepted, readable)
+            testing.expect(t, side.outcome.reason != .Closed || side.outcome.delivered && other.outcome.delivered)
+            if side.outcome.delivered { delivered += 1 } else { failed += 1 }
+        }
+    }
+    testing.expectf(t, delivered > 200 && failed > 20, "%d delivered, %d not", delivered, failed)
+}

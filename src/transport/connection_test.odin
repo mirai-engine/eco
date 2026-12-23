@@ -131,7 +131,9 @@ both_ends_hear_how_a_connection_ends :: proc(t: ^testing.T) {
     testing.expect_value(t, endpoint_disconnect(w.endpoints[1], a, 42), Error.None)
     testing.expect_value(t, message_send(w.endpoints[1], a, 0, nil), Error.Gone)
     event, found := world_wait(&w, 0, .Disconnected, 0.1)
-    testing.expect(t, found && event.connection == b && event.reason == .Closed && event.code == 42)
+    testing.expect(t, found && event.connection == b && event.reason == .Closed && event.code == 42 && event.delivered)
+    event, found = world_wait(&w, 1, .Disconnected, 0.1)
+    testing.expect(t, found && event.connection == a && event.reason == .Closed && event.code == 0 && event.delivered)
 
     // The slot is taken again: the old handle does not name the new connection.
     a2, b2, _ := world_connect(t, &w)
@@ -366,76 +368,6 @@ hostile_bytes_end_a_connection_at_worst :: proc(t: ^testing.T) {
         world_step(&w)
     }
     testing.expect(t, ended > 100)
-}
-
-// Everything written before leaving arrives over a bad link, to an application that reads slowly and
-// long after the connection ended. It always hears that the other left, with the code, and never
-// takes it for a failure. Then both ends have given everything back.
-@(test)
-what_was_written_before_leaving_arrives :: proc(t: ^testing.T) {
-    for round in 0..<30 {
-        w: World
-        world_init(&w, 2, {timeout = 5}, seed = u64(round)+1)
-        defer world_destroy(&w)
-        a, b, _ := world_connect(t, &w)
-        world_conditions(&w, {latency = 0.02, jitter = 0.01, loss = 0.25})
-        client, server := w.endpoints[1], w.endpoints[0]
-        s, _ := stream_open(client, a)
-        data, buffer: [50_000]u8
-        for &byte, i in data { byte = pattern(0, i) }
-        stream_write(client, s, data[:])
-        // Without its end one time in two: the reader has the bytes and no end.
-        finished := round%2 == 0
-        if finished { stream_finish(client, s) }
-        message_send(client, a, 0, []u8{1})
-        testing.expect_value(t, endpoint_disconnect(client, a, 9), Error.None)
-        _, err := stream_write(client, s, data[:1])
-        testing.expect_value(t, err, Error.Gone)
-        ended_at := 0.0
-        for start := w.sim.now; w.sim.now-start < 20 && ended_at == 0; {
-            world_step(&w)
-            testing.expect(t, len(client.events) == 0, "who left hears nothing more")
-            for event in server.events {
-                if event.kind != .Disconnected { continue }
-                testing.expect(t, event.reason == .Closed && event.code == 9)
-                ended_at = w.sim.now
-            }
-        }
-        testing.expect(t, ended_at > 0)
-        got, ended := 0, false
-        there := Stream{b, s.id}
-        for got < len(data) || finished && !ended {
-            n: int
-            n, ended, err = stream_read(server, there, buffer[got:][:min(1000, len(data)-got)])
-            if err != nil { break }
-            got += n
-            _, err = stream_write(server, there, data[:1])
-            testing.expect_value(t, err, Error.Gone)
-            for _ in 0..<20 { world_step(&w) }
-        }
-        testing.expectf(t, got == len(data) && ended == finished && buffer == data, "%d bytes, end %v", got, ended)
-        for _ in 0..<3500 { world_step(&w) }
-        for e in w.endpoints { testing.expect(t, e.slots[0].peer == nil && e.stats.connections == 0) }
-    }
-}
-
-// Nobody reads, on either side of a connection that ends: it is given back all the same.
-@(test)
-a_connection_nobody_reads_is_given_back :: proc(t: ^testing.T) {
-    w: World
-    world_init(&w, 2, {timeout = 2, stream_bytes = 10_000})
-    defer world_destroy(&w)
-    a, _, _ := world_connect(t, &w)
-    s, _ := stream_open(w.endpoints[1], a)
-    data: [10_000]u8
-    stream_write(w.endpoints[1], s, data[:])
-    for _ in 0..<100 { world_step(&w) }
-    stream_write(w.endpoints[1], s, data[:]) // this waits for the reader
-    endpoint_disconnect(w.endpoints[1], a)
-    event, found := world_wait(&w, 0, .Disconnected, 3)
-    testing.expect(t, found && event.reason == .Closed)
-    for _ in 0..<2500 { world_step(&w) }
-    for e in w.endpoints { testing.expect(t, e.slots[0].peer == nil) }
 }
 
 // The accepting end crashes and comes back. An end that only waits for a stream learns it in little

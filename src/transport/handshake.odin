@@ -364,8 +364,8 @@ check_receive :: proc(e: ^Endpoint, packet: Packet, bytes: []u8, from: Address) 
         return
     }
     #partial switch named.state {
-    case .Closing: peer_free(named)
-    case .Connected:
+    case .Ended: named.lingers = false
+    case .Connected, .Closing:
         if named.forgotten <= named.last_receive { named.forgotten, named.ping = e.now, true }
     }
 }

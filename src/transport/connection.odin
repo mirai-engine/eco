@@ -26,7 +26,8 @@ import "core:encoding/endian"
 MESSAGE_BYTES :: 1024 // the largest message outside a stream
 CHANNELS :: 16
 
-// Closing: the application left and what it wrote still goes. Ended: it may read what arrived.
+// Closing: nothing more is accepted to send, and what was still goes. Ended: the application has the
+// outcome and may read what arrived.
 @(private) Peer_State :: enum u8 { Connecting, Confirming, Connected, Closing, Ended }
 @(private) Record_Kind :: enum u8 { Chunk, Window, Reset, Streams, Addresses, Close }
 
@@ -118,10 +119,13 @@ Peer :: struct {
     streams_opened, streams_heard, streams_allowed, streams_released: u32,
     streams_due: bool,
 
-    code: u32, // with which this end leaves
-    leaving, close_due, close_acked: bool, // leaving: only the Close is left to go
-    progress: f64, // since when nothing written before was acknowledged
-    ended: f64,
+    // Of this end, and _there of the other.
+    closed, closed_there: bool,
+    code, code_there: u32,
+    close_due, close_acked: bool,
+    progress: f64, // when a byte of this end was last acknowledged, and once it closed, when one arrived
+    lingers: bool, // ended, and the Close still goes until it is acknowledged
+    ended, read_time: f64,
 
     advertised, announced: Address_List, // of this end, and of the other
     addresses_due: bool,
@@ -141,10 +145,8 @@ peer_free :: proc(p: ^Peer) {
     free(p, e.allocator)
 }
 
-// The application hears nothing of a connection it has left.
 @(private)
 event_push :: proc(p: ^Peer, event: Event) {
-    if p.state == .Closing { return }
     event := event
     event.connection = peer_handle(p)
     append(&p.endpoint.events, event)
@@ -153,45 +155,59 @@ event_push :: proc(p: ^Peer, event: Event) {
 @(private)
 record_push :: proc(p: ^Peer, record: Record) { queue.append(&p.records, record) }
 
-// The connection is over. The application may still read what arrived.
+// A connection ends in order when both ends have closed. An end closes when its application leaves or
+// when the other end has closed: it accepts nothing more to send, and once all it had accepted is
+// acknowledged it sends its Close. So who has the Close of the other end has all of its bytes, and with
+// both the outcome is Closed. Anything else is a failure, which the other end hears as an Abort.
 @(private)
-peer_drop :: proc(p: ^Peer, reason: Disconnect_Reason, code: u32 = 0) {
-    event_push(p, {kind = .Disconnected, reason = reason, code = code})
-    if p.state != .Connected { peer_free(p); return }
-    p.state, p.ended = .Ended, p.endpoint.now
-}
-
-// Says so to the other end without waiting for its answer, twice as nothing repeats it.
-@(private)
-peer_goodbye :: proc(p: ^Peer, reason: Disconnect_Reason) {
-    for _ in 0..<2 {
-        if p.counter-p.tail >= SENT_WINDOW-1 { break }
-        w := datagram_begin(p)
-        close_write(&w, reason, p.code)
-        datagram_send(p, &w, true)
-    }
+peer_leave :: proc(p: ^Peer) {
+    if p.state != .Connected { return }
+    p.state, p.progress, p.extension_due = .Closing, p.endpoint.now, false
+    peer_close_when_drained(p)
 }
 
 @(private)
-close_write :: proc(w: ^Writer, reason: Disconnect_Reason, code: u32) {
-    put_u8(w, u8(Frame.Close))
-    put_u8(w, u8(reason))
-    put_number(w, u64(code))
+peer_close_when_drained :: proc(p: ^Peer) {
+    if p.closed || !peer_drained(p) || len(p.messages) > 0 { return }
+    p.closed, p.close_due, p.progress = true, true, p.endpoint.now
 }
 
-// The application leaves: what it wrote still goes, then the Close, until it is acknowledged.
-@(private)
-peer_leave :: proc(p: ^Peer, code: u32) {
-    p.state, p.code = .Closing, code
-    p.progress = p.endpoint.now
-}
-
+// All that the application wrote is acknowledged.
 @(private)
 peer_drained :: proc(p: ^Peer) -> bool {
     for _, s in p.streams {
         if s.reset || s.out.from != s.out.to || s.finished && !s.end_acked { return false }
     }
-    return len(p.messages) == 0
+    return true
+}
+
+// The connection is over, and this is its outcome. The application may still read what arrived.
+@(private)
+peer_drop :: proc(p: ^Peer, reason: Disconnect_Reason, code: u32 = 0) {
+    connected := p.state == .Connected || p.state == .Closing
+    event_push(p, {kind = .Disconnected, reason = reason, code = code, delivered = connected && peer_drained(p)})
+    if !connected { peer_free(p); return }
+    // The other end may still wait for this Close or for its acknowledgement.
+    p.state, p.lingers, p.ended, p.read_time = .Ended, reason == .Closed, p.endpoint.now, p.endpoint.now
+}
+
+// Ends the connection and tells the other end, twice as nothing repeats it.
+@(private)
+peer_fail :: proc(p: ^Peer, reason: Disconnect_Reason) {
+    abort_send(p, reason, 0)
+    peer_drop(p, reason)
+}
+
+@(private)
+abort_send :: proc(p: ^Peer, reason: Disconnect_Reason, code: u32) {
+    for _ in 0..<2 {
+        if p.counter-p.tail >= SENT_WINDOW-1 { break }
+        w := datagram_begin(p)
+        put_u8(&w, u8(Frame.Abort))
+        put_u8(&w, u8(reason))
+        put_number(&w, u64(code))
+        datagram_send(p, &w, true)
+    }
 }
 
 // Whether the application can still read something of a connection that ended.
@@ -203,34 +219,33 @@ peer_unread :: proc(p: ^Peer) -> bool {
     return false
 }
 
-// Everything that waits on the clock. False when the connection ended.
+// Everything that waits on the clock. False when there is nothing more to send for this peer.
 @(private)
 peer_service :: proc(p: ^Peer) -> bool {
     e := p.endpoint
     now := e.now
     switch p.state {
     case .Connecting, .Confirming: return handshake_service(p)
-    case .Ended:
-        if !peer_unread(p) || now-p.ended > e.desc.timeout { peer_free(p) }
-        return false
+    case .Connected:
     case .Closing:
-        if !p.leaving {
-            p.leaving = peer_drained(p)
-            p.close_due = p.leaving
-            if p.leaving { p.progress = now }
-        }
-        limit := CLOSE_SECONDS if p.leaving else e.desc.timeout
-        if p.close_acked || now-p.progress >= limit {
-            if !p.leaving { peer_goodbye(p, .Closed) } // the other application stopped reading
+        peer_close_when_drained(p)
+        if p.closed && p.closed_there { peer_drop(p, .Closed, p.code_there); return true }
+        if now-p.progress >= e.desc.timeout { peer_fail(p, .Incomplete); return false }
+    case .Ended:
+        p.lingers &&= !p.close_acked && now-p.ended < CLOSE_SECONDS
+        if !p.lingers {
+            unread := peer_unread(p)
+            if unread && now-p.read_time < e.desc.timeout { return false }
+            if unread { e.slots[p.index].expired = p.generation }
             peer_free(p)
             return false
         }
-    case .Connected:
     }
-    if p.forgotten > p.last_receive && now-p.forgotten >= FORGOTTEN_SECONDS { peer_drop(p, .Forgotten); return false }
-    if peer_waits(p) && now-p.asked_since >= e.desc.timeout {
-        peer_goodbye(p, .Timeout)
-        peer_drop(p, .Timeout)
+    failure := Disconnect_Reason.None
+    if p.forgotten > p.last_receive && now-p.forgotten >= FORGOTTEN_SECONDS { failure = .Forgotten }
+    if peer_waits(p) && now-p.asked_since >= e.desc.timeout { failure = .Timeout }
+    if failure != .None {
+        if p.state == .Ended { p.lingers = false } else { peer_fail(p, failure) }
         return false
     }
     settle(p)
@@ -257,8 +272,10 @@ peer_due :: proc(p: ^Peer) -> f64 {
     due: f64
     switch p.state {
     case .Connecting, .Confirming: return handshake_due(p)
-    case .Ended: return p.ended+e.desc.timeout if peer_unread(p) else 0
-    case .Closing: due = p.progress+(CLOSE_SECONDS if p.leaving else e.desc.timeout)
+    case .Ended:
+        if !p.lingers { return p.read_time+e.desc.timeout if peer_unread(p) else 0 }
+        due = p.ended+CLOSE_SECONDS
+    case .Closing: due = min(p.progress+e.desc.timeout, quiet_due(p)) if !p.closed || !p.closed_there else 0
     case .Connected: due = quiet_due(p)
     }
     if p.ack_count > 0 { due = min(due, p.ack_since+ACK_DELAY) }
@@ -296,7 +313,7 @@ probe_due :: proc(p: ^Peer) -> f64 {
 peer_send :: proc(p: ^Peer) {
     e := p.endpoint
     now := e.now
-    if p.state != .Connected && p.state != .Closing { return }
+    if p.state == .Connecting || p.state == .Confirming { return }
     p.tokens = min(p.tokens+(now-p.token_time)*p.congestion.rate, max(p.congestion.rate*PACE_BURST, 2*PACKET_BYTES))
     p.token_time = now
     if p.in_flight > 0 && now >= probe_due(p) {
@@ -389,11 +406,6 @@ datagram_send :: proc(p: ^Peer, w: ^Writer, quiet: bool) {
 @(private)
 frames_write :: proc(p: ^Peer, w: ^Writer, small: bool) -> (extension: bool) {
     e := p.endpoint
-    if p.close_due && room(w) >= 7 {
-        p.close_due = false
-        close_write(w, .Closed, p.code)
-        record_push(p, {kind = .Close})
-    }
     if p.streams_due && room(w) >= 6 {
         p.streams_due = false
         p.streams_allowed = u32(e.desc.max_streams)+p.streams_released
@@ -419,6 +431,12 @@ frames_write :: proc(p: ^Peer, w: ^Writer, small: bool) -> (extension: bool) {
         }
     }
     streams_write(p, w, small)
+    if p.close_due && room(w) >= 6 {
+        p.close_due = false
+        put_u8(w, u8(Frame.Close))
+        put_number(w, u64(p.code))
+        record_push(p, {kind = .Close})
+    }
     return
 }
 
@@ -427,7 +445,7 @@ data_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     if len(bytes) < DATA_HEADER+1+TAG_BYTES { e.stats.invalid += 1; return }
     index := int(bytes[3]) | int(bytes[4]) << 8
     p := e.slots[index].peer if index < len(e.slots) else nil
-    if p == nil || p.state == .Connecting || p.state == .Ended { e.stats.invalid += 1; return }
+    if p == nil || p.state == .Connecting || p.state == .Ended && !p.lingers { e.stats.invalid += 1; return }
     // The counter nearest to the newest that has these low bits.
     counter := p.newest+u64(i64(i16(u16(bytes[1]) | u16(bytes[2]) << 8-u16(p.newest))))
     end := len(bytes)-TAG_BYTES
@@ -443,10 +461,7 @@ data_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     if p.state == .Confirming { handshake_confirm(p) }
     p.stats.packets_received += 1
     p.stats.bytes_received += u64(len(bytes))
-    if !body_receive(p, body, counter) {
-        peer_goodbye(p, .Protocol_Error)
-        peer_drop(p, .Protocol_Error)
-    }
+    if !body_receive(p, body, counter) && p.state != .Ended { peer_fail(p, .Protocol_Error) }
 }
 
 // False: it cannot be parsed. The connection may have ended when it returns true.
@@ -475,7 +490,7 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
     }
     p.last_receive = now
     if take_u8(&r) != 0 && !ack_receive(p, &r) { return false }
-    asks, skipped, closed := len(r.rest) > 0, false, false
+    asks, skipped, aborted := len(r.rest) > 0, false, false
     if len(r.rest) > 1 { p.quiet = QUIET }
     reason: u8
     code: u64
@@ -508,7 +523,6 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
             // not acknowledged.
             if counter+1 < p.extended { skipped = true; continue }
             p.extended = counter+1
-            if p.state == .Closing { continue }
             if !x.read(x.data, peer_handle(p), counter, bytes) { return false }
         case .Addresses:
             take_addresses(&r, &p.announced) or_return
@@ -520,9 +534,14 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
         case .Introduced:
             introduced(p, &r) or_return
         case .Close:
+            code = take_number(&r)
+            if r.failed || code > u64(max(u32)) { return false }
+            p.closed_there, p.code_there, p.ack_now = true, u32(code), true
+            peer_leave(p)
+        case .Abort:
             reason, code = take_u8(&r), take_number(&r)
-            if r.failed || reason > u8(max(Disconnect_Reason)) || code > u64(max(u32)) { return false }
-            closed = true
+            if r.failed || reason <= u8(Disconnect_Reason.Closed) || reason > u8(max(Disconnect_Reason)) || code > u64(max(u32)) { return false }
+            aborted = true
         case: return false
         }
     }
@@ -545,13 +564,7 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
         }
         p.ack_now = true
     }
-    if closed {
-        if p.counter-p.tail < SENT_WINDOW-1 {
-            w := datagram_begin(p)
-            datagram_send(p, &w, true)
-        }
-        peer_drop(p, Disconnect_Reason(reason), u32(code))
-    }
+    if aborted && p.state != .Ended { peer_drop(p, Disconnect_Reason(reason), u32(code)) }
     return true
 }
 

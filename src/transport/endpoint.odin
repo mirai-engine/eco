@@ -11,7 +11,8 @@ Connection :: distinct u64
 Error :: enum u8 {
     None,
     Invalid,   // an argument out of range
-    Gone,      // the connection or stream ended, or is not connected yet
+    Gone,      // the connection or stream ended or is closing, or is not connected yet
+    Expired,   // the connection ended and nobody read what it had brought for Endpoint_Desc.timeout
     Full,      // no room now
     Too_Large,
     Out_Of_Memory,
@@ -19,9 +20,12 @@ Error :: enum u8 {
 
 Disconnect_Reason :: enum u8 {
     None,
-    Closed,          // the other application left with endpoint_disconnect, after all it wrote arrived
+    Closed,          // both ends closed: every byte that either accepted arrived
+    // Failures. Event.delivered says whether all this end accepted was acknowledged before.
     Timeout,         // the other end stopped answering
     Forgotten,       // the other end is there and does not know the connection: it restarted
+    Incomplete,      // while closing, what one end had accepted found no reader for too long
+    Aborted,         // the other end gave up the connection with endpoint_abort or endpoint_destroy
     Protocol_Error,  // the other end sent what cannot be parsed
     // Of an attempt to connect:
     Connect_Timeout, // nobody answered, which is all that a wrong key or secret gets
@@ -34,7 +38,7 @@ Disconnect_Reason :: enum u8 {
 
 Event_Kind :: enum u8 {
     Connected,    // peer; at the accepting end, data is the claim
-    Disconnected, // reason, code; what its streams brought can still be read
+    Disconnected, // reason, code, delivered; what its streams brought can still be read
     Message,      // channel, data
     Opened,       // stream: the other end opened it
     Stream,       // stream: there is more to read, its end, or room to write
@@ -45,6 +49,7 @@ Event :: struct {
     kind: Event_Kind,
     channel: u8,
     reason: Disconnect_Reason,
+    delivered: bool, // the other application could read all that this end accepted
     code: u32,
     connection: Connection,
     stream: Stream,
@@ -74,7 +79,7 @@ Endpoint_Desc :: struct {
     max_connections: int, // 64
     max_streams: int,     // that the other end of a connection may have open; 64
     stream_bytes: int,    // a stream holds each way at most, and so how much is in flight; 8 MiB
-    timeout: f64,         // seconds without an answer that end a connection; 12
+    timeout: f64,         // seconds without an answer, or closing without progress, that end a connection; 12
     connect_timeout: f64, // 5
     keepalive: f64,       // seconds of silence after which a connection without streams asks for an answer; 20
     allocator: runtime.Allocator,
@@ -102,6 +107,7 @@ Connection_Stats :: struct {
 Slot :: struct {
     peer: ^Peer,
     generation: u32,
+    expired: u32, // the last generation of which something was not read in time
 }
 
 Endpoint :: struct {
@@ -151,12 +157,12 @@ endpoint_init :: proc(e: ^Endpoint, desc: Endpoint_Desc) -> bool {
     return true
 }
 
-// Ends every connection at once, telling the other ends. For what was written to arrive, disconnect them
-// and update until stats.connections is 0.
+// Gives up every connection at once: the other ends hear Aborted. To end in order, disconnect them and
+// update until their Disconnected events.
 endpoint_destroy :: proc(e: ^Endpoint) {
     for slot in e.slots {
         if slot.peer == nil { continue }
-        if slot.peer.state == .Connected || slot.peer.state == .Closing { peer_goodbye(slot.peer, .Closed) }
+        if slot.peer.state == .Connected || slot.peer.state == .Closing { abort_send(slot.peer, .Aborted, 0) }
         peer_free(slot.peer)
     }
     transport_flush(e)
@@ -214,13 +220,24 @@ endpoint_due :: proc(e: ^Endpoint) -> f64 {
     return max(due-e.now, 0)
 }
 
-// Leaves a connection or an attempt, or gives back one that ended. The handle is void at once and
-// there is no event. What was written to its streams and its messages still go, and then the other end
-// hears of it: it can read everything before. Reset a stream first to drop what waits in it.
+// Closes a connection in order. No more can be written from now on; what was still goes, and so does
+// what the other end had accepted, which can be read as before. A Disconnected event brings the outcome.
+// Reset the streams that nobody will read: what arrives on them has to go somewhere.
 endpoint_disconnect :: proc(e: ^Endpoint, c: Connection, code: u32 = 0) -> Error {
     p := peer_from(e, c)
+    if p == nil || p.state != .Connected { return .Gone }
+    p.code = code
+    peer_leave(p)
+    return nil
+}
+
+// Gives up a connection or an attempt at once, or what is left to read of one that ended. The handle is
+// void and there is no event.
+endpoint_abort :: proc(e: ^Endpoint, c: Connection, code: u32 = 0) -> Error {
+    p := peer_from(e, c)
     if p == nil { return .Gone }
-    if p.state == .Connected { peer_leave(p, code) } else { peer_free(p) }
+    if p.state == .Connected || p.state == .Closing { abort_send(p, .Aborted, code) }
+    if p.lingers { for _, s in p.streams { s.reset = true } } else { peer_free(p) }
     return nil
 }
 
@@ -249,7 +266,7 @@ peer_from :: proc(e: ^Endpoint, c: Connection) -> ^Peer {
     index := int(u32(c))
     if index >= len(e.slots) { return nil }
     p := e.slots[index].peer
-    return p if p != nil && peer_handle(p) == c && p.state != .Confirming && p.state != .Closing else nil
+    return p if p != nil && peer_handle(p) == c && p.state != .Confirming else nil
 }
 
 // A peer with a handshake in a free slot. One that waits to be confirmed gives way when none is

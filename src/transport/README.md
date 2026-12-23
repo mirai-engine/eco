@@ -12,7 +12,8 @@ events := endpoint_update(&e, now)                // receives, sends; valid unti
 wait := endpoint_due(&e)                          // seconds until update is needed: poll udp.socket
                                                   // with your other handles, or udp_wait / udp_wake
 c, err := endpoint_connect(&e, {peer = key, claim = bytes, addresses = list})
-endpoint_disconnect(&e, c, code)                  // after what was written to it arrives
+endpoint_disconnect(&e, c, code)                  // in order; a Disconnected event brings the outcome
+endpoint_abort(&e, c, code)                       // at once, without an event
 message_send(&e, c, channel, bytes, .Unreliable)  // or .Sequenced: only the newest matters
 s, err := stream_open(&e, c)                      // either end, at any time
 n, err := stream_write(&e, s, bytes)              // takes what fits; a .Stream event says there is room
@@ -21,10 +22,14 @@ stream_finish(&e, s); stream_reset(&e, s, code)   // half-close; abort both dire
 stream_send_message(&e, s, bytes); stream_read_message(&e, s, buffer)
 ```
 
-- **Events:** `Connected` (peer key, claim), `Disconnected` (reason, code), `Message`, `Opened`,
-  `Stream` (read or write again) and `Reset`. After `Disconnected` what arrived can still be read.
-- **Reasons:** `Closed` means the other application left and all it wrote arrived. `Timeout` (12 s
-  without an answer) and `Forgotten` (it restarted, noticed in about a second) are failures. An
+- **Events:** `Connected` (peer key, claim), `Disconnected` (reason, code, delivered), `Message`,
+  `Opened`, `Stream` (read or write again) and `Reset`.
+- **Closing:** when either end disconnects, neither accepts more to write, and what both had accepted
+  still goes and can be read. `Closed` means that every byte of both arrived. Any other reason is a
+  failure, and `delivered` says whether this end's bytes did: `Timeout` (12 s without an answer),
+  `Forgotten` (it restarted, noticed in about a second), `Incomplete` (nobody read for 12 s),
+  `Aborted`. What arrived can be read afterwards, until nobody reads for 12 s: then `Expired`.
+- **Connecting:** an
   attempt ends in `Connect_Timeout`, `Unauthorized`, `Protocol`, `Full`, `Absent` or `No_Path`.
   A listener is silent to who lacks its public key, so a caller's text for `Connect_Timeout` should
   name both causes: it is not running or not reachable, or its key changed.

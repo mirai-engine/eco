@@ -113,7 +113,7 @@ initiate_of :: proc(w: ^World, buffer: []u8, desc: Connect_Desc) -> []u8 {
     c, _ := endpoint_connect(w.endpoints[1], desc)
     h := peer_from(w.endpoints[1], c).handshake
     size := copy(buffer, h.message[:h.size])
-    endpoint_disconnect(w.endpoints[1], c)
+    endpoint_abort(w.endpoints[1], c)
     return buffer[:size]
 }
 

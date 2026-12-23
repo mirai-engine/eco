@@ -26,7 +26,8 @@ Frame :: enum u8 {
     Addresses,        // this end's own addresses, for a coordinator
     Introduce,        // key: asks a coordinator to introduce the peer of that key
     Introduced,       // key, its addresses; none when it is not there
-    Close,            // reason, code
+    Close,            // code: all that this end accepted has arrived, and it accepts no more
+    Abort,            // reason, code: the connection failed or was given up
 }
 
 @(private) DATA_HEADER :: 5
