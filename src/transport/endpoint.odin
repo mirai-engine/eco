@@ -23,10 +23,9 @@ Disconnect_Reason :: enum u8 {
     Timeout,         // the other end stopped answering
     Forgotten,       // the other end is there and does not know the connection: it restarted
     Protocol_Error,  // the other end sent what cannot be parsed
-    Unauthorized,    // it refused the key, invitation or claim of this end
     // Of an attempt to connect:
-    Connect_Timeout, // nobody answered: also a wrong secret, which gets no answer
-    Wrong_Key,       // who answered has another key
+    Connect_Timeout, // nobody answered, which is all that a wrong key or secret gets
+    Unauthorized,    // the other end refused the key or claim of this one
     Protocol,        // it is another version of the application or of this package
     Full,
     Absent,          // the coordinator knows nobody with that key
@@ -221,7 +220,7 @@ endpoint_due :: proc(e: ^Endpoint) -> f64 {
 endpoint_disconnect :: proc(e: ^Endpoint, c: Connection, code: u32 = 0) -> Error {
     p := peer_from(e, c)
     if p == nil { return .Gone }
-    if p.state == .Connected { peer_leave(p, .Closed, code) } else { peer_free(p) }
+    if p.state == .Connected { peer_leave(p, code) } else { peer_free(p) }
     return nil
 }
 

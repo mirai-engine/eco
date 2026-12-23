@@ -188,10 +188,14 @@ response_receive :: proc(p: ^Peer, bytes: []u8, from: Address) {
     // A failed read spoils the state, and another Response may be the real one.
     state := h.noise
     defer noise.handshake_reset(&state)
-    payload: [SETUP_BYTES+ADDRESS_BYTES]u8
+    payload: [1+SETUP_BYTES+ADDRESS_BYTES]u8
     _, status := noise.handshake_read_message(&state, bytes[9:], payload[:])
     if status != .Handshake_Complete || !noise_keys(&state, &p.secure, true) { e.stats.invalid += 1; return }
     r := Reader{rest = payload[:]}
+    if verdict := take_u8(&r); verdict != 0 {
+        peer_drop(p, .Full if Disconnect_Reason(verdict) == .Full else .Unauthorized)
+        return
+    }
     take_setup(&r, p)
     p.observed = take_address(&r)
     p.address = from
@@ -233,13 +237,8 @@ initiate_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     mac := mac_of(&g.mac, body)
     r := Reader{rest = bytes[1:]}
     salt, protocol, stamp, cookie := take_u64(&r), take_u64(&r), take_u64(&r), take_u64(&r)
-    if crypto.compare_constant_time(mac[:], bytes[len(body):]) != 1 {
-        e.stats.invalid += 1
-        // Another end of this application was meant. Nothing is said while an invitation is open:
-        // its address is all that a guesser may have.
-        if protocol == e.protocol && e.secret == {} { denied_send(e, from, salt, .Wrong_Key) }
-        return
-    }
+    // Who does not know the public key of this end does not learn that it is here.
+    if crypto.compare_constant_time(mac[:], bytes[len(body):]) != 1 { e.stats.invalid += 1; return }
     if protocol != e.protocol { denied_send(e, from, salt, .Protocol); return }
     ephemeral := (^Key)(&bytes[INITIATE_HEADER])^
     for slot in e.slots {
@@ -266,49 +265,54 @@ initiate_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
         e.stats.invalid += 1
         return
     }
-    p := peer_make(e)
-    if p == nil { denied_send(e, from, salt, .Full); return }
-    h := p.handshake
-    p.state, p.address, p.salt = .Confirming, from, salt
-    if !invited { noise_peer(&state, &p.key) }
-    r = {rest = plain}
-    take_setup(&r, p)
-    h.started, h.ephemeral = e.now, ephemeral
-    h.claim_size = copy(h.claim[:], r.rest)
+    peer: Key
+    if !invited { noise_peer(&state, &peer) }
+    setup := Reader{rest = plain}
+    claim := plain[SETUP_BYTES:]
+    verdict := Disconnect_Reason.None
+    p: ^Peer
+    if a := e.desc.authorize; !a.check(a.data, peer, claim) {
+        verdict = .Unauthorized
+    } else {
+        p = peer_make(e)
+        if p == nil { verdict = .Full }
+    }
 
-    answer: [SETUP_BYTES+ADDRESS_BYTES]u8
+    answer: [1+SETUP_BYTES+ADDRESS_BYTES]u8
     w := Writer{buffer = answer[:]}
-    put_setup(&w, p)
-    put_address(&w, from)
-    w = {buffer = h.message[:]}
+    put_u8(&w, u8(verdict))
+    if p != nil {
+        put_setup(&w, p)
+        put_address(&w, from)
+    }
+    message: [RESPONSE_BYTES]u8
+    w = {buffer = message[:]}
     put_u8(&w, u8(Packet.Response))
     put_u64(&w, salt)
-    _, status = noise.handshake_write_message(&state, answer[:], h.message[9:RESPONSE_BYTES])
-    h.size = RESPONSE_BYTES
-    if status != .Handshake_Complete || !noise_keys(&state, &p.secure, false) {
-        peer_free(p)
+    _, status = noise.handshake_write_message(&state, answer[:], message[w.used:])
+    if status != .Handshake_Complete || p != nil && !noise_keys(&state, &p.secure, false) {
+        if p != nil { peer_free(p) }
         return
     }
-    send_copy(e, from, h.message[:h.size])
+    if p != nil {
+        h := p.handshake
+        p.state, p.address, p.salt, p.key = .Confirming, from, salt, peer
+        take_setup(&setup, p)
+        h.started, h.ephemeral = e.now, ephemeral
+        h.claim_size = copy(h.claim[:], claim)
+        h.size = copy(h.message[:], message[:])
+    }
+    send_copy(e, from, message[:])
 }
 
-// The other end holds the keys, so it is who its handshake says. False when it is not admitted.
+// The other end holds the keys: it is who its handshake says, and not a copy of it.
 @(private)
-handshake_confirm :: proc(p: ^Peer) -> bool {
+handshake_confirm :: proc(p: ^Peer) {
     e, h := p.endpoint, p.handshake
-    claim := h.claim[:h.claim_size]
-    a := e.desc.authorize
-    if !a.check(a.data, p.key, claim) {
-        handshake_free(p)
-        peer_begin(p)
-        peer_leave(p, .Unauthorized)
-        return false
-    }
-    copied, _ := slice.clone(claim, e.allocator)
-    append(&e.claims, copied)
+    claim, _ := slice.clone(h.claim[:h.claim_size], e.allocator)
+    append(&e.claims, claim)
     handshake_free(p)
-    peer_connected(p, copied)
-    return true
+    peer_connected(p, claim)
 }
 
 @(private)

@@ -25,12 +25,14 @@ stream_send_message(&e, s, bytes); stream_read_message(&e, s, buffer)
   `Stream` (read or write again) and `Reset`. After `Disconnected` what arrived can still be read.
 - **Reasons:** `Closed` means the other application left and all it wrote arrived. `Timeout` (12 s
   without an answer) and `Forgotten` (it restarted, noticed in about a second) are failures. An
-  attempt ends in `Connect_Timeout`, `Wrong_Key`, `Protocol`, `Full`, `Absent` or `No_Path`. A
-  refused key is told once it is proven, so the opener hears `Connected` and then `Unauthorized`.
+  attempt ends in `Connect_Timeout`, `Unauthorized`, `Protocol`, `Full`, `Absent` or `No_Path`.
+  A listener is silent to who lacks its public key, so a caller's text for `Connect_Timeout` should
+  name both causes: it is not running or not reachable, or its key changed.
 - **Handshakes:** Noise IK against a pinned key. With `endpoint_invite(&e, secret)` on one end and
-  `secret` in the connect, Noise NKpsk0. `check(peer, claim)` runs once the client proved it holds
-  its keys, and no application data is taken before it accepts. A claim is up to 512 bytes. While an
-  invitation is open, who lacks the key hears nothing; otherwise it hears `Wrong_Key`.
+  `secret` in the connect, Noise NKpsk0. `check(peer, claim)` judges a key the handshake proved, and
+  its verdict comes back sealed in the one answer: `Connected` always means accepted. It must only
+  decide, as a copied handshake can call it again. The accepting end hears `Connected`, and takes
+  data, once the client proved it is no copy. A claim is up to 512 bytes.
 - **Flow control** is per stream: a reader that stops holds back its stream only.
 - **Introduction:** a coordinator is an endpoint with `coordinator = true` that both peers connect to.
   `connection_advertise` gives it the LAN, mapped (`mapping_start`) and IPv6 addresses. Naming its

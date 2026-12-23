@@ -118,8 +118,7 @@ Peer :: struct {
     streams_opened, streams_heard, streams_allowed, streams_released: u32,
     streams_due: bool,
 
-    reason: Disconnect_Reason, // why this end leaves
-    code: u32,
+    code: u32, // with which this end leaves
     leaving, close_due, close_acked: bool, // leaving: only the Close is left to go
     progress: f64, // since when nothing written before was acknowledged
     ended: f64,
@@ -182,8 +181,8 @@ close_write :: proc(w: ^Writer, reason: Disconnect_Reason, code: u32) {
 
 // The application leaves: what it wrote still goes, then the Close, until it is acknowledged.
 @(private)
-peer_leave :: proc(p: ^Peer, reason: Disconnect_Reason, code: u32 = 0) {
-    p.state, p.reason, p.code = .Closing, reason, code
+peer_leave :: proc(p: ^Peer, code: u32) {
+    p.state, p.code = .Closing, code
     p.progress = p.endpoint.now
 }
 
@@ -222,7 +221,7 @@ peer_service :: proc(p: ^Peer) -> bool {
         }
         limit := CLOSE_SECONDS if p.leaving else e.desc.timeout
         if p.close_acked || now-p.progress >= limit {
-            if !p.leaving { peer_goodbye(p, p.reason) } // the other application stopped reading
+            if !p.leaving { peer_goodbye(p, .Closed) } // the other application stopped reading
             peer_free(p)
             return false
         }
@@ -392,7 +391,7 @@ frames_write :: proc(p: ^Peer, w: ^Writer, small: bool) -> (extension: bool) {
     e := p.endpoint
     if p.close_due && room(w) >= 7 {
         p.close_due = false
-        close_write(w, p.reason, p.code)
+        close_write(w, .Closed, p.code)
         record_push(p, {kind = .Close})
     }
     if p.streams_due && room(w) >= 6 {
@@ -441,7 +440,7 @@ data_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
         if p.heard && counter <= p.newest { e.stats.invalid += 1; return }
         p.address = from
     }
-    if p.state == .Confirming && !handshake_confirm(p) { return }
+    if p.state == .Confirming { handshake_confirm(p) }
     p.stats.packets_received += 1
     p.stats.bytes_received += u64(len(bytes))
     if !body_receive(p, body, counter) {

@@ -103,7 +103,7 @@ only_a_chosen_coordinator_introduces :: proc(t: ^testing.T) {
     }
     // Endpoint 0 is not a coordinator: it introduces nobody.
     world_connect(t, &w, 2, 0)
-    testing.expect_value(t, try_connect(&w, {peer = w.keys[2].public, coordinator = a, addresses = {address_memory(0)}}, 1), Disconnect_Reason.Wrong_Key)
+    testing.expect_value(t, try_connect(&w, {peer = w.keys[2].public, coordinator = a, addresses = {address_memory(0)}}, 1), Disconnect_Reason.Connect_Timeout)
 }
 
 @(test)

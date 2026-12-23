@@ -16,9 +16,11 @@ import "core:encoding/endian"
 //     IK       -> e, es, s, ss      <- e, ee, se    the opener proves its own key
 //     NKpsk0   -> psk, e, es        <- e, ee        the opener proves it has the invitation
 //
-// The first message carries a claim for the application to judge. It can be recorded and sent
-// again, so nothing comes of it but the answer until a datagram under the keys of the connection
-// shows that its sender holds them: only then is the claim judged and the connection reported.
+// The first message proves the opener's key or that it has the invitation, and carries a claim. The
+// application judges them and the answer, which only that opener can read, brings the verdict: who is
+// told of a connection has been accepted. The message can be recorded and sent again, so the
+// accepting end reports nothing and takes no data until a datagram under the keys of the connection
+// shows that its sender holds them.
 //
 // Every datagram is then sealed with AEGIS-128L, on the AES instructions of the processor. There is
 // a key per direction and the counter of the datagram is the nonce. The key of a direction is the
@@ -32,7 +34,8 @@ Key_Pair :: struct { private, public: Key }
 CLAIM_BYTES :: 512
 
 // Decides who connects: peer is the key the other end proved, zero for one that came with the
-// invitation. It runs inside endpoint_update.
+// invitation. It runs inside endpoint_update, more than once for a repeated or copied handshake: it
+// decides and changes nothing. What a claim can do once is spent at the Connected event.
 Authorize :: struct {
     data: rawptr,
     check: proc(data: rawptr, peer: Key, claim: []u8) -> bool,
@@ -45,7 +48,7 @@ Authorize :: struct {
 @(private) MAC_BYTES :: 16
 @(private) INITIATE_HEADER :: 33 // type, salt, protocol, and the stamp and cookie of a Retry
 @(private) SETUP_BYTES :: 10 // the slot of an end, and what it takes: bytes ahead in a stream and open streams
-@(private) RESPONSE_BYTES :: 9+KEY_BYTES+SETUP_BYTES+ADDRESS_BYTES+TAG_BYTES
+@(private) RESPONSE_BYTES :: 9+KEY_BYTES+1+SETUP_BYTES+ADDRESS_BYTES+TAG_BYTES
 @(private) INITIATE_LEAST :: INITIATE_HEADER+KEY_BYTES+SETUP_BYTES+TAG_BYTES+MAC_BYTES
 #assert(RESPONSE_BYTES <= INITIATE_LEAST) // a made-up sender gains nothing
 @(private) COOKIE_SECONDS :: 10

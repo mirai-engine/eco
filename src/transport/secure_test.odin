@@ -15,37 +15,36 @@ the_accepting_end_judges_a_proven_key_and_its_claim_before_it_takes_anything :: 
     _, err := endpoint_connect(client, desc)
     testing.expect_value(t, err, Error.Invalid)
 
-    // Refused: the opener believes it is connected and sends at once. None of it is reported.
+    // Refused: the opener is never told of a connection, and hears it after one round trip.
     w.admitted = false
     desc.claim = claim[:CLAIM_BYTES]
+    start := w.sim.now
     a: Connection
     a, err = endpoint_connect(client, desc)
     testing.expect_value(t, err, Error.None)
     testing.expect_value(t, message_send(client, a, 0, []u8{1}), Error.Gone)
-    reason: Disconnect_Reason
-    for w.sim.now < 1 && reason == .None {
+    event, found := world_wait(&w, 1, .Disconnected)
+    testing.expect(t, found && event.reason == .Unauthorized && w.sim.now-start < 0.045)
+    for _ in 0..<500 {
         world_step(&w)
-        testing.expect(t, len(server.events) == 0, "the application hears nothing of it")
-        for event in client.events {
-            if event.kind == .Connected {
-                testing.expect_value(t, event.peer, w.keys[0].public)
-                message_send(client, a, 0, []u8{1})
-                s, _ := stream_open(client, a)
-                stream_write(client, s, []u8{2})
-            }
-            if event.kind == .Disconnected { reason = event.reason }
-        }
+        testing.expect(t, len(server.events) == 0 && len(client.events) == 0, "nothing was connected")
     }
-    testing.expect_value(t, reason, Disconnect_Reason.Unauthorized)
     testing.expect_value(t, w.asked, 1)
     testing.expect_value(t, w.peer, w.keys[1].public)
     testing.expect_value(t, w.claim, string(claim[:CLAIM_BYTES]))
 
+    // Accepted: the opener hears it after one round trip too, and what it sends then is taken.
     w.admitted = true
-    _, err = endpoint_connect(client, desc)
+    start = w.sim.now
+    a, err = endpoint_connect(client, desc)
     testing.expect_value(t, err, Error.None)
-    event, found := world_wait(&w, 0, .Connected)
+    event, found = world_wait(&w, 1, .Connected)
+    testing.expect(t, found && event.peer == w.keys[0].public && w.sim.now-start < 0.045)
+    testing.expect_value(t, message_send(client, a, 0, []u8{1}), Error.None)
+    event, found = world_wait(&w, 0, .Connected)
     testing.expect(t, found && event.peer == w.keys[1].public && string(event.data) == string(claim[:CLAIM_BYTES]))
+    event, found = world_wait(&w, 0, .Message)
+    testing.expect(t, found && w.sim.now-start < 0.066, "half a round trip after the opener knew")
 }
 
 // Whether a connect ends in a connection, and why not.
@@ -73,7 +72,8 @@ only_the_right_key_and_a_live_invitation_connect :: proc(t: ^testing.T) {
     world_conditions(&w, {latency = 0.01})
     secret, wrong := key_pair().private, key_pair().private
     server := w.keys[0].public
-    testing.expect_value(t, try_connect(&w, {peer = w.keys[2].public}), Disconnect_Reason.Wrong_Key)
+    testing.expect_value(t, try_connect(&w, {peer = w.keys[2].public}), Disconnect_Reason.Connect_Timeout)
+    testing.expect_value(t, w.sim.endpoints[0].line.stats.sent, 0)
     testing.expect_value(t, try_connect(&w, {peer = w.keys[2].public, addresses = {address_memory(2)}}), Disconnect_Reason.None)
     testing.expect_value(t, try_connect(&w, {peer = server, addresses = {address_memory(9)}}), Disconnect_Reason.Connect_Timeout)
     w.asked = 0
@@ -146,7 +146,6 @@ replayed_initiates_connect_nobody_and_keep_no_slot :: proc(t: ^testing.T) {
         testing.expect(t, count.bytes <= sent, "it gets no more than it brings")
     }
     testing.expect(t, count.bytes > 0)
-    testing.expect_value(t, w.asked, 0)
     testing.expect_value(t, try_connect(&w, {peer = w.keys[0].public}), Disconnect_Reason.None)
 }
 
