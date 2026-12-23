@@ -63,6 +63,13 @@ stream_send_message(&e, s, bytes); stream_read_message(&e, s, buffer)
   that peer is found so, also one made without the coordinator, as long as each end has a connection to
   it: the opener names its own with `coordinator` in the connect or later with `connection_coordinator`,
   the other with `connection_advertise`.
+- **Relay:** with `relay = {enabled = true}` a coordinator also passes on the datagrams of two peers it
+  introduced, when nothing gets through between them. An attempt goes by it after 0.6 s, a connection with
+  its third unanswered probe. `stats.relayed` says so, and `stats.address` is then the coordinator's. Every
+  5 s the two look for a direct path, which takes over as soon as it is proven. The datagrams stay sealed
+  between the two and have 9 bytes more, 1209 at most. `rate` (64 KiB/s for a pair, each way), `burst`
+  (256 KiB) and `total` (512 KiB/s) are limits of the coordinator; the peers hear the rate and send at
+  85% of it, so nothing waits in a queue. What is worth sending that way is for the application to say.
 - **A change of network:** `endpoint_network_changed(&e, &mapping)` asks on every connection at once, tells
   the coordinators the addresses again and has the router map the port anew. An application calls it when
   the address of the machine changes or it wakes up. A silent connection otherwise notices with its next
@@ -91,6 +98,9 @@ stream_send_message(&e, s, bytes); stream_read_message(&e, s, buffer)
   a new one would take a clock that both ends agree on, or a memory of all that ever came.
 - **Bytes are wiped** from streams, waiting messages and claims when their memory is given back. What a
   datagram brought stays in the receive buffers until others come, or `endpoint_destroy`.
+- **A relayed connection moves to any direct address that proves itself,** also when the relay has brought newer
+  datagrams. So somebody on the path who copies them, arrives first and passes the proof on becomes that
+  path. They still read and change nothing, and when they drop what comes the relay takes over again.
 - Somebody who can hold back datagrams on the path can end a connection. So can one who copies them from
   the first of the handshake on, always arrives first and passes the answer on: the connection then ends,
   and nothing else happens. Who only adds datagrams later ends nothing.

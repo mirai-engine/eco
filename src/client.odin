@@ -34,6 +34,7 @@ Local_Call :: struct {
     input, output: [FRAME_MAX]byte,
     used, out_len, out_pos: int,
     complete, batch, repeated, video: bool,
+    refused: bool, // it needs a direct path
     frame_left: int, // of the video frame that is passing
     route_started, opened: time.Tick,
 }
@@ -229,6 +230,8 @@ bridge_event :: proc(b: ^Bridge, event: tp.Event) {
         }
     // This end serves nobody, whoever asks.
     case .Opened: _ = tp.stream_reset(e, event.stream)
+    case .Reset:
+        for call in b.calls { if call != nil && call.stream != nil && call.stream.id == event.stream { call.refused = event.code == RELAY_CODE } }
     }
 }
 
@@ -248,7 +251,7 @@ lose_link :: proc(b: ^Bridge, reason: tp.Disconnect_Reason) {
             local_failure(call, text)
         }
     }
-    b.last = tp.address_from_endpoint(link_remote(&b.link))
+    b.last = {} if link_relayed(&b.link) else tp.address_from_endpoint(link_remote(&b.link))
     b.link = {}
     drop_hub(b)
 }
@@ -302,7 +305,7 @@ relay_reply :: proc(call: ^Local_Call, message: []byte) {
     call.complete = op == .Done || op == .Failure
     call.waiting = 0
     if call.route_started != {} && op == .Done {
-        text := fmt.tprintf("udp\t%s\t%d us\n", net.endpoint_to_string(link_remote(call.stream.link), context.temp_allocator),
+        text := fmt.tprintf("%s\t%s\t%d us\n", "relay" if link_relayed(call.stream.link) else "udp", net.endpoint_to_string(link_remote(call.stream.link), context.temp_allocator),
                             i64(time.tick_since(call.route_started)/time.Microsecond))
         line := make([]byte, 1+len(text), context.temp_allocator)
         line[0] = byte(Op.Stdout)
@@ -385,7 +388,7 @@ forward_local :: proc(bridge: ^Bridge, call: ^Local_Call) -> bool {
         relay_reply(call, message)
     }
     if call.stream.ended && !call.complete && bridge.link.id != 0 && call.out_pos == call.out_len {
-        local_failure(call, "the other computer ended this request; its outcome may be unknown")
+        local_failure(call, RELAY_REFUSED if call.refused else "the other computer ended this request; its outcome may be unknown")
     }
     return true
 }

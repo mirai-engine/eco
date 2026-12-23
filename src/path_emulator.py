@@ -195,6 +195,17 @@ class Nats:
                        for side in (0, 1)]
         self.ports = [port.number for port in self.inside]
 
+    def punch(self):
+        """From now on every destination sees one public port, so that a hole can be punched."""
+        self.symmetric = False
+
+    def block(self):
+        """The routers start over, and a hole can no longer be punched."""
+        self.symmetric = True
+        self.mapped.clear()
+        for port in self.public.values():
+            port.allowed.clear()
+
     def outbound(self, side, private, destination, data):
         self.side[private] = side
         key = private, destination if self.symmetric else None

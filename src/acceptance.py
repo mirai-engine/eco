@@ -429,8 +429,11 @@ def nat(symmetric):
             result = cli("run", "--sh", "--", "printf ran | tee executed", env=env, check=False, timeout=30)
             took, message = time.monotonic()-start, result.stderr.decode().strip()
             if symmetric:
-                row("two symmetric NATs", result.returncode != 0 and took <= 10 and not (world.root/"executed").exists()
-                    and bool(re.search("direct|NAT|path|reach", message)), f"{took:.1f} s: {message}", "clear error, <= 10 s")
+                whole = result.stdout == b"ran" and (world.root/"executed").read_bytes() == b"ran"
+                row("two symmetric NATs, relayed", whole and took <= 6, f"{took:.1f} s {message}", "a command, <= 6 s")
+                transfer = Transfer(world, env, "get", 4*MB)
+                whole = transfer.finish(20)
+                row("two symmetric NATs, large file", not whole and "no direct path" in transfer.error, transfer.error, "clear error")
                 return
             assert result.stdout == b"ran", message
             transfer = Transfer(world, env, "put", 4*MB)

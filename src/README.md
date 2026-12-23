@@ -253,8 +253,9 @@ Set `ECO_LAN=0` to disable it. Pairing by IP, explicit numeric targets without a
 An optional [self-hosted coordinator](relay.md) can introduce admitted IPv4 peers for first-time
 pairing by invitation and for UDP hole punching after pairing. Use `eco relay set UDP RELAY_PUB --map` to also request a temporary UDP port from
 the local gateway via PCP or NAT-PMP. Use `eco relay status` to inspect the configuration
-and `eco --host studio route` to check the actual direct connection. If direct UDP fails,
-the coordinator does not forward session traffic, even for terminals.
+and `eco --host studio route` to check the actual connection. If direct UDP fails, the coordinator
+passes on commands, terminals, jobs and small files, sealed end to end and slowly, until a direct path
+is found. It refuses desktop images, files over 256 KiB and tunnels.
 
 ### Remote shells
 
@@ -961,6 +962,9 @@ respect the grant expiry. The job namespace binds to the client identity and gra
 - When either computer gets another address, a call goes on over it. Behind NATs the coordinator that
   introduced the two says where the other is, within about a second. A link made without it asks after three
   silent seconds, if one is configured. A change of the network of the computer itself is noticed at once.
+- Without a direct path the coordinator passes on what the two send, up to 64 KiB/s each way. A call that is
+  not for it, such as the desktop or a large file, waits three seconds for a direct path when it was there
+  before, and ends with the reason. The connection tries every five seconds to get direct again.
 - Canceling a call resets its stream: what still waited to go is dropped and the remote process ends.
 
 The current implementation uses bounded copies in the framing and retransmission paths.

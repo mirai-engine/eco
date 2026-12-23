@@ -2,12 +2,12 @@ package transport
 
 import "core:net"
 
-// Largest datagram sent or accepted: under the IPv6 minimum MTU once the IP and UDP headers are
+// Largest datagram sent to a peer, or accepted from it: under the IPv6 minimum MTU once the IP and UDP headers are
 // added, so no hop fragments it.
 PACKET_BYTES :: 1200
 
-// To send: bytes go to address. To receive: bytes is the buffer to fill, and comes back cut to what
-// arrived from address.
+// To send: bytes go to address. To receive: bytes is the buffer to fill, of DATAGRAM_BYTES, and comes back cut
+// to what arrived from address.
 Datagram :: struct {
     address: Address,
     bytes: []u8,

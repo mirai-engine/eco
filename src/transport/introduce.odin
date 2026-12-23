@@ -13,7 +13,7 @@ package transport
 @(private) ADDRESSES :: 6
 @(private) INTRODUCTIONS :: 8 // different ones that a peer may ask for in INTRODUCTION_INTERVAL
 @(private) INTRODUCTION_INTERVAL :: 0.2
-@(private) INTRODUCTION_BYTES :: 1+KEY_BYTES+ADDRESS_BYTES+1+ADDRESSES*ADDRESS_BYTES
+@(private) INTRODUCTION_BYTES :: 1+KEY_BYTES+ADDRESS_BYTES+1+ADDRESSES*ADDRESS_BYTES+8+4
 @(private) RECONNECT_PADDING :: INTRODUCTION_BYTES/3
 
 @(private)
@@ -158,7 +158,7 @@ agreed :: proc(p: ^Peer, key: Key) {
         for &asked in q.introductions {
             if !asked.waits || asked.key != p.key || !asked.again && !p.announces { continue }
             asked.waits = false
-            introduction_send(q, p, to = asked.from)
+            introduction_send(q, p, relay = relay_pair(p.endpoint, q, p), to = asked.from)
         }
     }
 }
@@ -166,7 +166,7 @@ agreed :: proc(p: ^Peer, key: Key) {
 // Tells p where q is, which just said something, or that nobody with this key is here. If q moved, that is where
 // it says to be now: the proof is for p to ask, as for those that it advertises.
 @(private)
-introduction_send :: proc(p, q: ^Peer, absent := Key{}, to := Address{}) {
+introduction_send :: proc(p, q: ^Peer, absent := Key{}, relay: u64 = 0, to := Address{}) {
     if p.counter-p.tail >= RECORD_WINDOW { return }
     w := datagram_begin(p)
     if room(&w) < INTRODUCTION_BYTES { return }
@@ -176,6 +176,8 @@ introduction_send :: proc(p, q: ^Peer, absent := Key{}, to := Address{}) {
     put_bytes(&w, key[:])
     put_address(&w, address)
     put_addresses(&w, &others)
+    put_u64(&w, relay)
+    put_u32(&w, u32(p.endpoint.desc.relay.rate))
     datagram_send(p, &w, false, to)
 }
 
@@ -188,11 +190,15 @@ introduced :: proc(p: ^Peer, r: ^Reader) -> bool {
     seen := take_address(r)
     list: Address_List
     take_addresses(r, &list) or_return
+    token, rate := take_u64(r), f64(take_u32(r))
     if r.failed { return false }
+    relay := relay_address(p, token) if token != 0 && rate > 0 else Address{}
+    if p.introduces { p.relay_rate = rate }
     for slot in e.slots {
         q := slot.peer
         if q == nil || q.state != .Connecting || q.key != key || q.coordinator != peer_handle(p) { continue }
         h := q.handshake
+        p.relay_rate = rate
         if seen.kind == .None {
             if !h.introduced { h.denied = .Absent }
             continue
@@ -205,6 +211,8 @@ introduced :: proc(p: ^Peer, r: ^Reader) -> bool {
         h.candidate_count = h.given
         candidate_add(h, seen)
         for address in list.items[:list.count] { candidate_add(h, address) }
+        if first { h.relay_at = e.now+RELAY_AFTER }
+        candidate_add(h, relay)
         for &old in h.candidates[h.candidate_count:] { old = {} }
         if first && h.candidates != before { h.next = e.now } // later ones wait their turn
     }
@@ -216,6 +224,8 @@ introduced :: proc(p: ^Peer, r: ^Reader) -> bool {
         if !p.introduces && q.coordinator != peer_handle(p) { continue }
         seek(q, seen)
         for address in list.items[:list.count] { seek(q, address) }
+        p.relay_rate = rate
+        if q.probes >= RELAY_PROBES { seek(q, relay) }
         q.ping ||= peer_waits(q) // the other NAT may be open now
         connected = true
     }

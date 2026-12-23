@@ -68,6 +68,8 @@ Server_Call :: struct {
     done, committed, connecting, input_end, output_end: bool,
     deadline, poll_at: time.Tick,
     size, stamp: u64,
+    moved: u64, // bytes of the file that went
+    relayed: time.Tick, // since when the link has no direct path
     kind: u8,
     exit_code: u32,
     command_data: []byte,
@@ -331,6 +333,10 @@ allow_command :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call) -> b
 }
 
 open_operation :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body: []byte) {
+    if link_relayed(stream.link) {
+        if !relay_allows(call.op) { fail_call(stream, call, RELAY_REFUSED); return }
+        call.relayed = time.tick_add(time.tick_now(), -RELAY_GRACE) // it began so
+    }
     if call.op == .Agent { open_agent(server, stream, call, body); return }
     if call.op == .Request_Agents { request_agents(server, stream, call, string(body)); return }
     if call.op == .Shares { list_shares(server, stream, call, body); return }
@@ -397,6 +403,12 @@ open_operation :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, bod
         call.file = eco_open(call.parent, leaf, 0)
         if call.file < 0 {
             fail_call(stream, call, path_error(call.file, "cannot open regular file"))
+            return
+        }
+        size, stamp: u64
+        kind: u8
+        if call.op == .Read && call.relayed != {} && eco_stat(call.parent, leaf, &size, &kind, &stamp) == 0 && !relay_allows(.Read, size) {
+            fail_call(stream, call, RELAY_REFUSED)
             return
         }
         blake3.init(&call.hashing)
@@ -511,6 +523,7 @@ receive_call :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, messa
             return
         }
         blake3.update(&call.hashing, body)
+        call.moved += u64(len(body))
     case .Commit:
         digest := blake3.final(&call.hashing)
         if len(body) != len(digest) || string(body) != string(digest[:]) {
@@ -583,7 +596,7 @@ pump_call :: proc(stream: ^Stream, call: ^Server_Call, buffer: []byte) -> bool {
             return false
         }
         blake3.update(&call.hashing, buffer[:n])
-        if call.op == .Read { reply(stream, .Stdout, buffer[:n]) }
+        if call.op == .Read { reply(stream, .Stdout, buffer[:n]); call.moved += u64(n) }
         return true
     case .List:
         n := eco_dir_next(call.directory, raw_data(buffer), c.int(len(buffer)))
@@ -621,6 +634,10 @@ process_stream :: proc(server: ^Server, slot: ^^Stream) -> bool {
     }
 
     progressed := false
+    if call != nil && !call.done && !relay_permits(stream, call) {
+        if stream.ended { close_server_stream(slot) }
+        return false
+    }
     if call != nil {
         if (call.op == .Run || call.op == .Tty) && !call.done &&
            call.deadline != {} && time.tick_since(call.deadline) >= 0 {

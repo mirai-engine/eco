@@ -23,6 +23,22 @@ relay_destinations :: proc(t: ^testing.T) {
     }
 }
 
+// A new operation is refused until somebody decides that a coordinator should carry it.
+@(test)
+relay_carries_what_is_small :: proc(t: ^testing.T) {
+    refused := bit_set[Op; u64]{.Tcp, .Udp, .Desktop_Stream, .Desktop_Capture}
+    inner := bit_set[Op; u64]{.Upload, .Commit, .Cancel, .Touch, .Input, .Input_End, .Resize, .Session, .Command_Spec, .Arguments, .Stdout,
+        .Stderr, .Entry, .Info, .Digest, .Done, .Failure, .Ready, .Output_End, .Route}
+    for op in Op { if op not_in inner { testing.expectf(t, relay_allows(op) == (op not_in refused), "%v", op) } }
+    for op in ([]Op{.Read, .Write}) { testing.expect(t, relay_allows(op, RELAY_FILE_MAX) && !relay_allows(op, RELAY_FILE_MAX+1)) }
+    for text in ([]string{"-1", "x", "1.5", "9999999999"}) { _, ok := relay_limits(text); testing.expect(t, !ok, text) }
+    usual, _ := relay_limits("")
+    none, _ := relay_limits("0")
+    some, ok := relay_limits("64")
+    testing.expect(t, usual.enabled && usual.rate == 0 && !none.enabled && ok)
+    testing.expect_value(t, some, tp.Relay_Desc{true, 64 << 10, 256 << 10, 512 << 10})
+}
+
 @(test)
 relay_forgets_who_is_revoked :: proc(t: ^testing.T) {
     dir, err := os.make_directory_temp("", "eco-hub-*", context.temp_allocator)

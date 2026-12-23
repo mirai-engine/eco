@@ -9,8 +9,10 @@ import socket
 import subprocess
 import tempfile
 from threading import Event, Thread
+import time
 
 from extended_test import endpoint, port_for, wait_ready
+from path_emulator import Emulator
 from shares_test import output, rejected, selection
 from smoke import BINARY, background
 
@@ -65,6 +67,70 @@ def route(env, expected, address):
     assert (mode, remote) == (expected, address), (mode, remote, delay)
     assert delay.endswith(" us") and int(delay[:-3]) >= 0
     assert output(env, *HOST, "ping") == "pong\n"
+
+
+def relayed(server, client, stale, hub_port, work):
+    """Nothing gets through between two NATs until it does, and no longer: what the coordinator carries."""
+    big, small = os.urandom(8 << 20), os.urandom(200 << 10)
+    (work / "big").write_bytes(big)
+    (work / "small").write_bytes(small)
+    refusal = b"no direct path to that computer: through the coordinator Eco carries commands"
+    with Emulator(hub_port, "nat", ("symmetric",), rate=20, delay=10) as nats, \
+            server(endpoint(nats.ports[1])), client(stale, ECO_RELAY=endpoint(nats.ports[0])) as env:
+        here = Path(env["ECO_HOME"])
+        (here / "big").write_bytes(big)
+
+        def mode():
+            return output(env, *HOST, "route").split("\t")[:2]
+
+        def until(expected):
+            start = time.monotonic()
+            while mode()[0] != expected:
+                assert time.monotonic() - start < 12, mode()
+                time.sleep(0.2)
+
+        # Commands, terminals, jobs and small files go.
+        assert output(env, *HOST, "-c", "printf relayed") == "relayed"
+        assert mode() == ["relay", endpoint(nats.ports[0])]
+        output(env, *HOST, "get", "small", here / "small")
+        assert (here / "small").read_bytes() == small
+        output(env, *HOST, "put", here / "small", "small2")
+        assert (work / "small2").read_bytes() == small
+        # What is large does not, and says why.
+        for command in (("get", "big", here / "copy"), ("put", here / "big", "copy"), ("read", "big"),
+                        ("desktop", "stream"), ("desktop", "capture")):
+            start = time.monotonic()
+            error = rejected(env, *HOST, *command)
+            assert refusal in error and time.monotonic() - start < 9, (command, error)
+        assert not (here / "copy").exists() and not (work / "copy").exists()
+        assert not list(work.glob(".eco-part-*"))
+        assert nats.stats()["direct"] == 0
+
+        # The relay is left as soon as there is another way, and then all of it goes.
+        with subprocess.Popen([BINARY, *HOST, "-c", 'while read line; do echo "$line"; done'], env=env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as command:
+            def echo(text):
+                command.stdin.write(text + b"\n")
+                command.stdin.flush()
+                assert command.stdout.readline() == text + b"\n"
+            echo(b"by the relay")
+            nats.punch()
+            until("udp")
+            echo(b"direct")
+            output(env, *HOST, "get", "big", here / "copy")
+            assert (here / "copy").read_bytes() == big
+
+            # The way closes in the middle of a transfer. It ends with the reason, and the command goes on.
+            with subprocess.Popen([BINARY, *HOST, "get", "big", here / "again"], env=env, stderr=subprocess.PIPE) as get:
+                time.sleep(1)
+                assert get.poll() is None
+                nats.block()
+                error = get.communicate(timeout=15)[1]
+                assert get.returncode and refusal in error, error
+            echo(b"by the relay again")
+            command.stdin.close()
+            assert command.wait(5) == 0
+        assert mode()[0] == "relay" and not (here / "again").exists()
 
 
 def main():
@@ -170,7 +236,10 @@ def main():
                 with client(address, "server_only") as env:
                     route(env, "udp", address)
 
-        with listening(admin, *hub), filtered_nat(relay_port) as (left, inbound), \
+        with listening(dict(admin, ECO_RELAY_RATE="256"), *hub):
+            relayed(lambda address: server(dict(owner, ECO_RELAY=address)), client, stale, relay_port, work)
+
+        with listening(dict(admin, ECO_RELAY_RATE="0"), *hub), filtered_nat(relay_port) as (left, inbound), \
                 filtered_nat(relay_port) as (right, outbound), \
                 server(dict(owner, ECO_RELAY=left)), client(stale, ECO_RELAY=right) as env:
             error = rejected(env, *HOST, "-c", "echo unexpected > marker")
@@ -191,7 +260,7 @@ def main():
                 out, err = proc.communicate(b"resumed\n", timeout=11)
                 assert (proc.returncode, out, err) == (0, b"resumed\nonce\n", b""), (out, err)
             assert output(env, *HOST, "route").split("\t")[1] != direct
-    print("Introductions, peer trust, blocked NAT and recovery of a cut path passed")
+    print("Introductions, peer trust, blocked NAT, relay and recovery of a cut path passed")
 
 
 if __name__ == "__main__":

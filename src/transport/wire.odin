@@ -12,7 +12,7 @@ import "core:encoding/varint"
 // and which of those before the newest arrived, back to the oldest the other end may still wait
 // for. That goes as the lengths of the runs of arrived and missing ones in turn, so a long transfer
 // with few losses costs a few bytes.
-Packet :: enum u8 { Initiate = 1, Invited, Response, Retry, Denied, Data, Punch, Check, Unknown, Kem }
+Packet :: enum u8 { Initiate = 1, Invited, Response, Retry, Denied, Data, Punch, Check, Unknown, Kem, Relay }
 
 @(private)
 Frame :: enum u8 {
@@ -25,7 +25,7 @@ Frame :: enum u8 {
     Extension,        // size, bytes
     Addresses,        // this end's own addresses, for a coordinator
     Introduce,        // key: asks a coordinator to introduce the peer of that key
-    Introduced,       // key, its addresses; none when it is not there, or not yet
+    Introduced,       // key, its addresses, none when it is not there or not yet; the token of a relay to it and the rate
     Agree,            // key: a coordinator may tell the peer of that key where this end is
     Reconnect,        // key: as Introduce, for a connection there is with that peer and that went silent
     Challenge,        // a stamp and a cookie, for an address that may be the other end's; whether it is another host
@@ -147,6 +147,7 @@ take_address :: proc(r: ^Reader) -> Address {
     copy(ip[:], take_bytes(r, 16))
     port := take_u16(r)
     if kind > u8(max(Address_Kind)) { r.failed = true; return {} }
+    if Address_Kind(kind) == .Relay { return {} } // it means something only where it was made
     if Address_Kind(kind) == .Memory { return address_memory(int(port)) }
     return address_normalize(address_unmap(ip, port))
 }

@@ -24,7 +24,7 @@ Held :: struct {
     order: u64,
     address: Address,
     size: int,
-    bytes: [PACKET_BYTES]u8,
+    bytes: [DATAGRAM_BYTES]u8,
 }
 
 // One direction of a link: the datagrams on their way, by when they arrive.
@@ -216,7 +216,7 @@ conditioner_receive :: proc(data: rawptr, batch: []Datagram) -> int {
     c := (^Conditioner)(data)
     now := time.duration_seconds(time.tick_since(c.start))
     conditioner_flush(c, now)
-    buffer: [PACKET_BYTES]u8
+    buffer: [DATAGRAM_BYTES]u8
     for {
         one := [1]Datagram{{bytes = buffer[:]}}
         if c.inner.receive(c.inner.data, one[:]) == 0 { break }

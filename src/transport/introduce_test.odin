@@ -91,6 +91,7 @@ only_a_chosen_coordinator_introduces :: proc(t: ^testing.T) {
         put_bytes(&datagram, w.keys[2].public[:])
         put_address(&datagram, address_memory(2))
         put_u8(&datagram, 0)
+        put_bytes(&datagram, make([]u8, 12, context.temp_allocator)) // no relay
         datagram_send(p, &datagram, false)
         spent := Spent{to = address_memory(2)}
         tap: Tap
@@ -106,6 +107,7 @@ only_a_chosen_coordinator_introduces :: proc(t: ^testing.T) {
         put_bytes(&datagram, w.keys[2].public[:])
         put_address(&datagram, address_memory(2))
         put_u8(&datagram, 0)
+        put_bytes(&datagram, make([]u8, 12, context.temp_allocator)) // no relay
         datagram_send(p, &datagram, false)
         for _ in 0..<5 { world_step(&w) }
         testing.expect_value(t, spent.there, 1)
@@ -174,6 +176,7 @@ a_coordinator_sends_little_for_who_asks_much :: proc(t: ^testing.T) {
         put_bytes(&writer, attempt.key[:])
         put_address(&writer, address_memory(99))
         put_addresses(&writer, &list)
+        writer.used += 12 // no relay
         r := Reader{rest = buffer[:writer.used]}
         testing.expect(t, introduced(p, &r))
         h := attempt.handshake

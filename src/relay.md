@@ -1,9 +1,9 @@
-# Self-hosted UDP rendezvous
+# Self-hosted UDP rendezvous and relay
 
 Eco can connect directly with no coordinator. For paired computers on separate IPv4 networks,
 the `eco relay` command runs a coordinator that introduces peers for UDP hole punching.
-All sessions require a direct path. If no path works, Eco reports a
-connection failure. The coordinator never carries terminal, file or desktop traffic.
+When no direct path works, the coordinator passes on what the two send each other: see
+[Relay](#relay).
 
 ## Setup
 
@@ -42,7 +42,8 @@ connection failure. The coordinator never carries terminal, file or desktop traf
    eco --host mac route
    ```
 
-The route reports `udp`, the authenticated endpoint and ping time in microseconds.
+The route reports `udp`, the authenticated endpoint and ping time in microseconds, or `relay` and
+the address of the coordinator.
 `eco relay clear` removes the saved setting in `ECO_HOME/relay.conf`. To override the saved
 configuration, set both `ECO_RELAY` and `ECO_RELAY_PEER`. A partial override or
 `ECO_RELAY_ONLY=1` is rejected. Restart listeners and manually launched client daemons after
@@ -79,6 +80,30 @@ A missing mapping leaves hole punching available. If the path of a call goes sil
 changes networks, they are introduced again and the call goes on over the new one. Double NAT, restrictive firewalls and UDP
 blocking can prevent a direct connection. IPv6 targets use direct connections independently.
 
+## Relay
+
+Two symmetric NATs, or a firewall, can leave no way between two computers that the coordinator
+introduced. After about 600 ms of trying they connect by way of it. It forwards their datagrams as they
+are: they are sealed with keys that only the two have, and the coordinator learns what anybody on the
+path does, which is who talks when and how much. A connection whose direct path closes goes on the same
+way, and every five seconds the two try to get direct again. A direct path always takes over.
+
+| By the relay | |
+| --- | --- |
+| Commands, shells, jobs, agents, `stat`, `list`, `hash`, `watch` | yes |
+| `get`, `put`, `read`, `write` | up to 256 KiB |
+| Desktop input, clipboard and `desktop info` | yes |
+| Desktop video and captures, `forward` and `forward-udp` | no |
+
+The serving computer decides this. What is refused says that there is no direct path. A transfer or
+desktop session that was running when the direct path closed stands still for three seconds and
+then ends with the same reason.
+
+Two devices get 64 KiB/s each way, with bursts of 256 KiB, and all devices together 512 KiB/s. The
+computers know the rate and keep to it, so terminals stay quick. Set `ECO_RELAY_RATE` for the
+coordinator to other KiB/s, with four times that as burst and eight times that for all, or to 0 to
+relay nothing. Only devices in its trust store that both agreed to the introduction are relayed.
+
 ## macOS local network access
 
 In System Settings, open Privacy & Security → Local Network. Allow the copy of Eco you use.
@@ -93,7 +118,7 @@ idle for two minutes and check the route again.
 ## Trust and limits
 
 The coordinator uses separate Noise IK control sessions. It sees public identities, addresses,
-and the timing of introductions. It tells a device where a listener is only when that listener agrees,
+the timing of introductions, and how much it relays when. It tells a device where a listener is only when that listener agrees,
 which it does for the devices in its own trust store. Both endpoints still enforce pairing and grants.
 Use `eco trust revoke peers "$MAC_PUB"` on the coordinator to remove admission. Manage device
 trust and folder permissions on the host separately. Address-based pairing is disabled on the WAN

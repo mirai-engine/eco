@@ -9,14 +9,59 @@ import "core:strings"
 import "core:time"
 import tp "transport"
 
-// A coordinator introduces the devices that its trust store names, so that they connect directly. It
-// carries none of their traffic. A listener stays connected to it, and a client connects while it looks
-// for one.
+// A coordinator introduces the devices that its trust store names, so that they connect directly. A listener
+// stays connected to it, and a client as long as it looks for one or needs it for the way to it. When nothing
+// gets through between two of them it passes on what they send, sealed as it is and slowly: relay_allows says
+// what for.
 
 Relay_Config :: struct {
     address: tp.Address,
     key: tp.Key,
     mapped: bool, // ask the router for a port and name it too
+}
+
+RELAY_FILE_MAX :: 256 << 10
+RELAY_GRACE :: 3*time.Second // for a direct path to come back before a call is refused that was there before
+RELAY_CODE :: 1 // of a stream that ended for this
+RELAY_REFUSED :: "no direct path to that computer: through the coordinator Eco carries commands, terminals, jobs and files up to 256 KiB, " +
+                 "and no desktop images, larger files or tunnels"
+
+// Whether a call may go by way of the coordinator, whose bandwidth is somebody's and shared: what is small or that
+// a person reads. moved is what it has carried of a file.
+relay_allows :: proc(op: Op, moved: u64 = 0) -> bool {
+    #partial switch op {
+    case .Ping, .Stat, .List, .Hash, .Watch, .Run, .Tty, .Start, .Attach, .Jobs, .Kill, .Snapshot, .Job_Send, .Job_Wait,
+         .Shares, .Request_Share, .Agent, .Request_Agents, .Desktop_Input, .Desktop_Query, .Desktop_Control: return true
+    case .Read, .Write: return moved <= RELAY_FILE_MAX
+    }
+    return false
+}
+
+link_relayed :: proc(link: ^Link) -> bool {
+    if link.net == nil { return false }
+    stats, _ := tp.connection_stats(&link.net.endpoint, link.id)
+    return stats.relayed
+}
+
+// Whether a call goes on now. One that may not waits for a direct path, and is over when none comes. What of it
+// waits to go is dropped, so the reason goes with the reset.
+relay_permits :: proc(stream: ^Stream, call: ^Server_Call) -> bool {
+    if !link_relayed(stream.link) { call.relayed = {}; return true }
+    if call.relayed == {} { call.relayed = time.tick_now() }
+    if relay_allows(call.op, call.moved) { return true }
+    if time.tick_since(call.relayed) >= RELAY_GRACE {
+        _ = tp.stream_reset(&stream.link.net.endpoint, stream.id, RELAY_CODE)
+        stream.ended = true
+    }
+    return false
+}
+
+// What the coordinator carries for two devices each way, from ECO_RELAY_RATE in KiB per second; 0 for nothing.
+relay_limits :: proc(text: string) -> (limits: tp.Relay_Desc, ok: bool) {
+    if text == "" { return {enabled = true}, true }
+    rate, valid := decimal_seconds(text)
+    if !valid || rate > 1 << 20 { return {}, false }
+    return {enabled = rate > 0, rate = int(rate) << 10, burst = max(int(rate) << 12, 64 << 10), total = int(rate) << 13}, true
 }
 
 relay_config :: proc() -> (Relay_Config, bool) {
@@ -32,7 +77,7 @@ relay_for_endpoint :: proc(ep: net.Endpoint) -> (Relay_Config, bool) {
 }
 
 parse_relay :: proc(address, pin, mode: string) -> (cfg: Relay_Config, ok: bool) {
-    if mode != "" && mode != "0" { return {}, false } // a coordinator carries nothing
+    if mode != "" && mode != "0" { return {}, false } // a direct path always comes first
     if address == "" && pin == "" { return {}, true }
     ep, parsed := net.parse_endpoint(address)
     if !parsed || !relay_unicast(ep) || !decode_key(pin, cfg.key[:]) || cfg.key == {} { return {}, false }
@@ -236,7 +281,9 @@ relay_cli :: proc(args: []string) -> int {
     if _, valid := trust_load(hub.clients); !valid {
         return error_exit("invalid relay trust store")
     }
-    desc := tp.Endpoint_Desc{identity = own, coordinator = true, max_connections = HUB_PEERS, max_per_key = HUB_PEERS}
+    limits, valid_rate := relay_limits(env("ECO_RELAY_RATE"))
+    if !valid_rate { return error_exit("ECO_RELAY_RATE: expected KiB per second, or 0") }
+    desc := tp.Endpoint_Desc{identity = own, coordinator = true, relay = limits, max_connections = HUB_PEERS, max_per_key = HUB_PEERS}
     desc.authorize = {hub, proc(data: rawptr, peer: tp.Key, claim: []u8) -> bool {
         peer := peer
         return trust_permits((cast(^Relay_Hub)data).clients, peer[:])

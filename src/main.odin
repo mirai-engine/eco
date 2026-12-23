@@ -44,7 +44,7 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   issuer-keygen KEY
   grant ISSUER_KEY SERVER_KEY CLIENT_KEY RWXT TTL_SECONDS PATH
   client SOCKET UDP KEY PEER         keep a client daemon in the foreground
-  relay UDP KEY CLIENTS              coordinate paired devices for direct UDP
+  relay UDP KEY CLIENTS              coordinate paired devices for direct UDP, or relay small calls
   relay set UDP RELAY_PUB [--map] | relay status | relay clear
   --map                              request temporary UDP mapping via PCP or NAT-PMP
   agents [--json]                    discover allowed agents on --host NAME
@@ -718,7 +718,14 @@ command_cli :: proc(args: []string, agent_share := "") -> int {
             if op == .Attach && interactive {
                 return run_interactive(fd, true, term_rows, term_cols, args[1])
             }
-            if op != .Write || !perform_upload(fd, input) { return error_exit("upload stopped") }
+            if op != .Write || !perform_upload(fd, input) {
+                // The reason came while this end was writing.
+                mask := c.int(POLL_READ)
+                if eco_poll(&fd, &mask, 1, 0) > 0 {
+                    if last := read_local(fd, buffer[:]); last != nil && Op(last[0]) == .Failure { return error_exit(string(last[1:])) }
+                }
+                return error_exit("upload stopped")
+            }
         case:
             return error_exit("unexpected response")
         }

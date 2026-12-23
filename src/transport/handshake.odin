@@ -34,6 +34,7 @@ Handshake :: struct {
     invited: bool,
     noise: noise.Handshake_State,
     seed: [mlkem.DECAPSULATION_KEY_SEED_SIZE]u8,
+    relay_at: f64, // when it may go by the relay
     unasked: bool, // the Response came from an address that has yet to be proven
     candidates: [CANDIDATES]Address,
     candidate_count: int,
@@ -159,7 +160,9 @@ take_setup :: proc(r: ^Reader, p: ^Peer) {
 @(private)
 initiate_send :: proc(p: ^Peer) {
     h := p.handshake
-    for address in h.candidates[:h.candidate_count] { send_copy(p.endpoint, address, h.message[:h.size]) }
+    for address in h.candidates[:h.candidate_count] {
+        if address.kind != .Relay || p.endpoint.now >= h.relay_at { send_copy(p.endpoint, address, h.message[:h.size]) }
+    }
 }
 
 @(private)
@@ -504,7 +507,7 @@ peer_begin :: proc(p: ^Peer) {
 @(private)
 peer_connected :: proc(p: ^Peer, claim: []u8) {
     event_push(p, {kind = .Connected, peer = p.key, data = claim})
-    p.state, p.quiet = .Connected, QUIET
+    p.state, p.quiet, p.upgrade_at = .Connected, QUIET, p.endpoint.now+RELAY_FIRST_UPGRADE
     handshake_free(p)
 }
 

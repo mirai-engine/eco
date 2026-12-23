@@ -74,6 +74,7 @@ Endpoint_Desc :: struct {
     identity: Key_Pair,   // needed to accept, and to connect without an invitation
     authorize: Authorize, // who may connect; without it nobody
     coordinator: bool,    // introduces the peers connected to it to each other
+    relay: Relay_Desc,    // and carries what they send when nothing gets through between them
     extension: Extension,
     max_connections: int, // 64
     max_per_key: int,     // of those, how many who connects may have with the same key; 8
@@ -94,10 +95,13 @@ Endpoint_Stats :: struct {
     connections: int,
     invalid: u64,  // datagrams that were not authentic or made no sense
     deferred: u64, // handshakes put off for coming too fast
+    relayed: u64,  // bytes passed on between peers
+    relay_dropped: u64, // datagrams between peers over their limit
 }
 
 Connection_Stats :: struct {
-    address, observed: Address, // the other end's; this one's as the other saw it when it connected
+    address, observed: Address, // the other end's, or the coordinator's when relayed; this one's as the other saw it when it connected
+    relayed: bool, // it goes by way of the coordinator, slowly, until a direct path is found
     rtt: f64,  // seconds
     rate: f64, // bytes per second the connection may send
     unacknowledged: int, // bytes written to streams that the other end has not confirmed
@@ -130,13 +134,15 @@ Endpoint :: struct {
     protocol: u64,
     invitation: Invitation,
     guard: Guard,
+    relays: []Relay_Pair,
+    relay_total: Bucket,
     slots: []Slot,
     events: [dynamic]Event,
     claims: [dynamic][]u8, // of the events
     stats: Endpoint_Stats,
     received: int, // datagrams, by the last update
-    incoming: [][PACKET_BYTES]u8,
-    outgoing: [][PACKET_BYTES]u8,
+    incoming: [][DATAGRAM_BYTES]u8,
+    outgoing: [][DATAGRAM_BYTES]u8,
     batch: [BATCH]Datagram,
     batch_count: int,
 }
@@ -157,7 +163,7 @@ endpoint_init :: proc(e: ^Endpoint, desc: Endpoint_Desc) -> bool {
        d.max_streams < 0 || d.max_streams > 1 << 16 || d.stream_bytes < 4 << 10 || d.stream_bytes > 1 << 28 ||
        !math.is_power_of_two(d.stream_bytes) || peer_pool(d) < 0 ||
        !(d.timeout > 0) || !(d.connect_timeout > 0) || !(d.keepalive > 0) ||
-       d.authorize.check != nil && d.identity == {} { return false }
+       d.authorize.check != nil && d.identity == {} || !relay_init(e) { return false }
     e.memory = d.allocator if d.allocator.procedure != nil else context.allocator
     e.allocator = {ending_allocator, &e.memory}
     e.protocol = protocol_hash(d.protocol)
@@ -165,8 +171,9 @@ endpoint_init :: proc(e: ^Endpoint, desc: Endpoint_Desc) -> bool {
     e.guard.mac = mac_key(d.identity.public)
     e.guard.tokens = HANDSHAKE_BURST
     e.slots = make([]Slot, d.max_connections, e.allocator)
-    e.incoming = make([][PACKET_BYTES]u8, RECEIVE_LIMIT, e.allocator)
-    e.outgoing = make([][PACKET_BYTES]u8, BATCH, e.allocator)
+    if d.relay.enabled { e.relays = make([]Relay_Pair, RELAY_PAIRS, e.allocator) }
+    e.incoming = make([][DATAGRAM_BYTES]u8, RECEIVE_LIMIT, e.allocator)
+    e.outgoing = make([][DATAGRAM_BYTES]u8, BATCH, e.allocator)
     e.events.allocator, e.claims.allocator = e.allocator, e.allocator
     return true
 }
@@ -194,6 +201,7 @@ endpoint_destroy :: proc(e: ^Endpoint) {
     delete(e.events)
     delete(e.claims)
     delete(e.slots, e.allocator)
+    delete(e.relays, e.allocator)
     wipe(slice.to_bytes(e.incoming), e.allocator)
     wipe(slice.to_bytes(e.outgoing), e.allocator)
     crypto.zero_explicit(e, size_of(Endpoint))
@@ -316,7 +324,9 @@ connection_stats :: proc(e: ^Endpoint, c: Connection) -> (stats: Connection_Stat
     p := peer_from(e, c)
     if p == nil { return }
     stats = p.stats
-    stats.address, stats.observed, stats.rtt, stats.rate = p.address, p.observed, p.rtt, p.congestion.rate
+    stats.address, stats.observed, stats.rtt, stats.rate = p.address, p.observed, p.rtt, pace(p)
+    stats.relayed = p.address.kind == .Relay
+    if stats.relayed { c := relay_coordinator(e, p.address); stats.address = c.address if c != nil else {} }
     for _, s in p.streams { stats.unacknowledged += int(s.out.to-s.out.from) }
     return stats, true
 }
@@ -363,11 +373,13 @@ peer_make :: proc(e: ^Endpoint) -> ^Peer {
 @(private)
 packet_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     if len(bytes) == 0 { return }
+    if len(bytes) > PACKET_BYTES && Packet(bytes[0]) != .Relay { e.stats.invalid += 1; return }
     switch packet := Packet(bytes[0]); packet {
     case .Data: data_receive(e, bytes, from)
     case .Initiate, .Invited, .Response, .Retry, .Denied: handshake_receive(e, packet, bytes, from)
     case .Check, .Unknown: check_receive(e, packet, bytes, from)
     case .Kem: kem_receive(e, bytes, from)
+    case .Relay: relay_receive(e, bytes, from)
     case .Punch:
     case: e.stats.invalid += 1
     }
@@ -379,6 +391,9 @@ outgoing :: proc(e: ^Endpoint) -> []u8 { return e.outgoing[e.batch_count][:] }
 
 @(private)
 transport_send :: proc(e: ^Endpoint, to: Address, size: int) {
+    to, size := to, size
+    if to.kind == .Relay { to, size = relay_wrap(e, to, size) }
+    if size == 0 { return }
     e.batch[e.batch_count] = {to, outgoing(e)[:size]}
     e.batch_count += 1
     if e.batch_count == BATCH { transport_flush(e) }

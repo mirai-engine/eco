@@ -2,9 +2,9 @@ package transport
 
 import "core:net"
 
-Address_Kind :: enum u8 { None, IP4, IP6, Memory }
+Address_Kind :: enum u8 { None, IP4, IP6, Memory, Relay }
 
-// A Memory address names an endpoint of a Sim_Network by its index in port. zone is the interface
+// A Relay address is by way of a coordinator: see relay.odin. Only this package makes them. A Memory address names an endpoint of a Sim_Network by its index in port. zone is the interface
 // of a link-local or multicast IPv6 address, zero for any other.
 Address :: struct {
     kind: Address_Kind,
@@ -73,6 +73,7 @@ address_normalize :: proc "contextless" (address: Address) -> Address {
     a := address
     #partial switch a.kind {
     case .Memory: return address_memory(int(a.port))
+    case .Relay: return a
     case .IP4: a = address_ip4(a.ip[0], a.ip[1], a.ip[2], a.ip[3], int(a.port))
     case .IP6:
         a = address_unmap(a.ip, a.port)

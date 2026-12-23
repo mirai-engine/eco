@@ -10,7 +10,8 @@ import "core:encoding/endian"
 // Challenge, a stamp and a cookie of that address, which takes less than three times its bytes, and all
 // else goes on to the old address. The Echo with both moves the connection, unless the old address has
 // brought as new a datagram as the one that was answered: then the other end is still there, and what
-// came from elsewhere was a copy. See RFC 9000, 8.2 and 9.3.
+// came from elsewhere was a copy. See RFC 9000, 8.2 and 9.3. Of a relay the old address is worth less than any
+// direct one: see relay.odin.
 //
 // An end that acknowledges what it never saw would make the other send ever faster, to wherever that
 // goes. So now and then a counter is skipped, and who acknowledges it ends the connection: RFC 9000, 21.4.
@@ -157,6 +158,8 @@ Peer :: struct {
     advertised, announced: Address_List, // of this end, and of the other
     addresses_due: bool,
     coordinator: Connection, // that introduced the two, should there be one
+    relay_rate: f64, // that this one, a coordinator, allows a pair each way; zero: it relays nothing
+    moved_at, upgrade_at: f64, // the last move, and the next try to leave the relay
     introduces: bool, // the application chose it as a coordinator
     announces: bool,  // it chose this end as one
     introductions: [INTRODUCTIONS]Introduction, // that it asked for last
@@ -331,6 +334,7 @@ peer_due :: proc(p: ^Peer) -> f64 {
         due = p.progress+(CLOSE_SECONDS if p.deaf else e.desc.timeout)
     case .Connected: due = max(f64)
     }
+    due = min(due, upgrade_due(p))
     if p.ack_count > 0 { due = min(due, p.ack_since+ACK_DELAY) }
     if p.in_flight > 0 {
         due = min(due, probe_due(p))
@@ -342,7 +346,7 @@ peer_due :: proc(p: ^Peer) -> f64 {
     if p.forgotten > p.last_receive && !p.deaf { due = min(due, p.forgotten+FORGOTTEN_SECONDS) }
     if p.ping && p.counter-p.tail < SENT_WINDOW-1 { return 0 }
     if peer_wants(p, window_full(p)) && p.counter-p.tail < RECORD_WINDOW {
-        due = min(due, p.token_time+max(0, -p.tokens)/p.congestion.rate)
+        due = min(due, p.token_time+max(0, -p.tokens)/pace(p))
     }
     return due
 }
@@ -372,7 +376,8 @@ peer_send :: proc(p: ^Peer) {
     e := p.endpoint
     now := e.now
     if p.state == .Connecting || p.state == .Confirming || p.state == .Ended && p.deaf { return }
-    p.tokens = min(p.tokens+(now-p.token_time)*p.congestion.rate, max(p.congestion.rate*PACE_BURST, 2*PACKET_BYTES))
+    rate := pace(p)
+    p.tokens = min(p.tokens+(now-p.token_time)*rate, max(rate*PACE_BURST, 2*PACKET_BYTES))
     p.token_time = now
     if p.in_flight > 0 && now >= probe_due(p) {
         p.ping, p.last_probe = true, now
@@ -387,6 +392,7 @@ peer_send :: proc(p: ^Peer) {
         p.ping = true
         p.quiet = min(p.quiet*QUIET_GROWTH, e.desc.keepalive)
     }
+    if now >= upgrade_due(p) { p.upgrade_at = now+RELAY_UPGRADE; reconnect_ask(p) }
     // The other end answers nothing but an Abort any more.
     if p.deaf { p.abort_due, p.ping = p.abort_due || p.ping, false }
     for p.counter-p.tail < SENT_WINDOW-1 {
@@ -521,12 +527,16 @@ echo_proves :: proc(p: ^Peer, proof: []u8, address: Address) -> bool {
 
 @(private)
 echo_receive :: proc(p: ^Peer, proof: []u8) {
-    if p.elsewhere.kind == .None || !echo_proves(p, proof, p.elsewhere) { return }
+    // Of two addresses that were challenged, elsewhere has the last.
+    address := p.from if echo_proves(p, proof, p.from) else p.elsewhere
+    if address.kind == .None || address == p.address || relay_held(p, address) || !echo_proves(p, proof, address) { return }
+    upgrades := p.address.kind == .Relay && address.kind != .Relay
     counter := p.newest-u64(u32(p.newest)-endian.unchecked_get_u32le(proof))
-    if p.here >= counter { return }
-    if path_differs(p.address, p.elsewhere) { congestion_restart(p) }
-    p.address, p.here, p.elsewhere = p.elsewhere, counter, {}
-    flight_lost(p) // what went to the old address
+    if p.here >= counter && !upgrades { return }
+    if path_differs(p.address, address) { congestion_restart(p) }
+    p.address, p.here, p.elsewhere = address, counter, {}
+    p.moved_at, p.upgrade_at = p.endpoint.now, p.endpoint.now+RELAY_FIRST_UPGRADE
+    if !upgrades { flight_lost(p) } // what went to the old address
 }
 
 // Fills the datagram. True when the extension put something in it.
@@ -613,7 +623,7 @@ data_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     // The other end asks from an address that is new here too, as both moved: the old one leads nowhere.
     if p.echo_due { echo_send(p, from) }
     // Not for what proves an address, or two that moved would ask each other without end.
-    if newest && !p.proves { challenge_send(p, from, counter) }
+    if newest && !p.proves && !relay_held(p, from) { challenge_send(p, from, counter) }
 }
 
 // False: it cannot be parsed. The connection may have ended when it returns true.
