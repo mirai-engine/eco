@@ -90,14 +90,13 @@ send :: proc(udp: ^tp.Udp, e: ^tp.Endpoint, key: tp.Key, address: tp.Address, le
                 bulk, _ = tp.stream_open(e, c)
                 first, next = seconds(), seconds()
             case .Disconnected:
+                if event.reason == .Closed { return }
                 fmt.eprintln(event.reason)
                 os.exit(1)
             }
         }
         wait := tp.endpoint_due(e)
-        if left {
-            if e.stats.connections == 0 { return }
-        } else if first > 0 {
+        if !left && first > 0 {
             for { if n, _ := tp.stream_write(e, bulk, chunk); n < len(chunk) { break } }
             now := seconds()
             if now >= next {

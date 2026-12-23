@@ -29,16 +29,18 @@ stream_send_message(&e, s, bytes); stream_read_message(&e, s, buffer)
   failure, and `delivered` says whether this end's bytes did: `Timeout` (12 s without an answer),
   `Forgotten` (it restarted, noticed in about a second), `Incomplete` (nobody read for 12 s),
   `Aborted`. What arrived can be read afterwards, until nobody reads for 12 s: then `Expired`.
-- **Connecting:** an
-  attempt ends in `Connect_Timeout`, `Unauthorized`, `Protocol`, `Full`, `Absent` or `No_Path`.
-  A listener is silent to who lacks its public key, so a caller's text for `Connect_Timeout` should
-  name both causes: it is not running or not reachable, or its key changed.
+- **Connecting:** an attempt ends in `Connect_Timeout`, `Unauthorized`, `Protocol`, `Full`, `Absent`
+  or `No_Path`. A listener is silent to who lacks its public key, so a caller's text for
+  `Connect_Timeout` should name both causes: it is not running or not reachable, or its key changed.
 - **Handshakes:** Noise IK against a pinned key. With `endpoint_invite(&e, secret)` on one end and
   `secret` in the connect, Noise NKpsk0. `check(peer, claim)` judges a key the handshake proved, and
   its verdict comes back sealed in the one answer: `Connected` always means accepted. It must only
   decide, as a copied handshake can call it again. The accepting end hears `Connected`, and takes
   data, once the client proved it is no copy. A claim is up to 512 bytes.
-- **Flow control** is per stream: a reader that stops holds back its stream only.
+- **Flow control and memory:** a reader that stops holds back its stream only. Each stream can always
+  hold `stream_bytes` (32 KiB) each way. Those read as fast as the path brings them grow into the rest
+  of `peer_bytes` (20 MiB), the most that one peer can make this end hold in all. A caller that has not
+  proved its key costs nothing, and a copied handshake 7 KiB for 5 s.
 - **Introduction:** a coordinator is an endpoint with `coordinator = true` that both peers connect to.
   `connection_advertise` gives it the LAN, mapped (`mapping_start`) and IPv6 addresses. Naming its
   connection in a connect makes it send each peer the other's addresses, and both open their NAT.

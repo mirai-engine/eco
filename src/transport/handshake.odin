@@ -132,6 +132,8 @@ handshake_service :: proc(p: ^Peer) -> bool {
     e, h := p.endpoint, p.handshake
     if h.started < 0 { h.started, h.next = e.now, e.now }
     if e.now-h.started >= e.desc.connect_timeout {
+        // The application never heard of one that did not prove itself.
+        if p.state == .Confirming { peer_free(p); return false }
         peer_drop(p, h.denied if h.denied != .None else .No_Path if h.introduced else .Connect_Timeout)
         return false
     }
@@ -200,7 +202,7 @@ response_receive :: proc(p: ^Peer, bytes: []u8, from: Address) {
     p.observed = take_address(&r)
     p.address = from
     handshake_free(p)
-    peer_connected(p, nil)
+    if !peer_connected(p, nil) { return }
     p.ping = true // the other end waits for a datagram under the keys
 }
 
@@ -305,30 +307,28 @@ initiate_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     send_copy(e, from, message[:])
 }
 
-// The other end holds the keys: it is who its handshake says, and not a copy of it.
+// The other end holds the keys: it is who its handshake says, and not a copy of it. False without
+// memory for it.
 @(private)
-handshake_confirm :: proc(p: ^Peer) {
+handshake_confirm :: proc(p: ^Peer) -> bool {
     e, h := p.endpoint, p.handshake
     claim, _ := slice.clone(h.claim[:h.claim_size], e.allocator)
     append(&e.claims, claim)
     handshake_free(p)
-    peer_connected(p, claim)
+    return peer_connected(p, claim)
 }
 
 @(private)
-peer_connected :: proc(p: ^Peer, claim: []u8) {
-    peer_begin(p)
-    p.state = .Connected
-    event_push(p, {kind = .Connected, peer = p.key, data = claim})
-}
-
-@(private)
-peer_begin :: proc(p: ^Peer) {
+peer_connected :: proc(p: ^Peer, claim: []u8) -> bool {
     e := p.endpoint
-    p.quiet = QUIET
+    p.sent = new([SENT_WINDOW]Sent, e.allocator)
+    if p.sent == nil { peer_free(p); return false }
+    p.state, p.quiet = .Connected, QUIET
     p.last_receive, p.last_send, p.last_asked, p.token_time = e.now, e.now, e.now, e.now
     p.streams_allowed = u32(e.desc.max_streams)
     congestion_init(p)
+    event_push(p, {kind = .Connected, peer = p.key, data = claim})
+    return true
 }
 
 // An end that restarted has forgotten its connections, and it says nothing about a datagram it cannot

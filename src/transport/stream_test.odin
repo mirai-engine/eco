@@ -88,7 +88,7 @@ many_streams_arrive_whole_over_a_bad_link :: proc(t: ^testing.T) {
 a_slow_reader_holds_back_only_its_stream :: proc(t: ^testing.T) {
     w: World
     WINDOW :: 64 << 10
-    world_init(&w, 3, {stream_bytes = WINDOW})
+    world_init(&w, 3, without_growth({stream_bytes = WINDOW}))
     defer world_destroy(&w)
     world_conditions(&w, {latency = 0.005})
     server := w.endpoints[0]
@@ -132,7 +132,7 @@ a_slow_reader_holds_back_only_its_stream :: proc(t: ^testing.T) {
 @(test)
 a_writer_is_told_when_there_is_room :: proc(t: ^testing.T) {
     w: World
-    world_init(&w, 2, {stream_bytes = 16 << 10})
+    world_init(&w, 2, without_growth({stream_bytes = 16 << 10}))
     defer world_destroy(&w)
     world_conditions(&w, {latency = 0.01})
     c, _, _ := world_connect(t, &w)

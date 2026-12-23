@@ -2,6 +2,7 @@ package transport
 
 import "base:runtime"
 import "core:crypto"
+import "core:math"
 import "core:mem"
 import "core:slice"
 
@@ -77,8 +78,13 @@ Endpoint_Desc :: struct {
     coordinator: bool,    // introduces the peers connected to it to each other
     extension: Extension,
     max_connections: int, // 64
-    max_streams: int,     // that the other end of a connection may have open; 64
-    stream_bytes: int,    // a stream holds each way at most, and so how much is in flight; 8 MiB
+    max_streams: int,     // that each end of a connection may have open; 32
+    // What a stream may always hold each way, whatever others do, and so the largest message with the
+    // four bytes of its size. A power of two from 4 KiB; 32 KiB.
+    stream_bytes: int,
+    // The most that one peer can make this end hold, all told. Streams that are read as fast as the path
+    // brings them grow into what the others are not promised; 20 MiB, with which one alone reaches 8.
+    peer_bytes: int,
     timeout: f64,         // seconds without an answer, or closing without progress, that end a connection; 12
     connect_timeout: f64, // 5
     keepalive: f64,       // seconds of silence after which a connection without streams asks for an answer; 20
@@ -134,13 +140,15 @@ endpoint_init :: proc(e: ^Endpoint, desc: Endpoint_Desc) -> bool {
     e^ = {desc = desc}
     d := &e.desc
     if d.max_connections == 0 { d.max_connections = 64 }
-    if d.max_streams == 0 { d.max_streams = 64 }
-    if d.stream_bytes == 0 { d.stream_bytes = 8 << 20 }
+    if d.max_streams == 0 { d.max_streams = 32 }
+    if d.stream_bytes == 0 { d.stream_bytes = 32 << 10 }
+    if d.peer_bytes == 0 { d.peer_bytes = 20 << 20 }
     if d.timeout == 0 { d.timeout = 12 }
     if d.connect_timeout == 0 { d.connect_timeout = 5 }
     if d.keepalive == 0 { d.keepalive = 20 }
     if d.transport.send == nil || d.max_connections < 0 || d.max_connections > 1 << 16 ||
-       d.max_streams < 0 || d.max_streams > 1 << 20 || d.stream_bytes < PACKET_BYTES || d.stream_bytes > 1 << 30 ||
+       d.max_streams < 0 || d.max_streams > 1 << 16 || d.stream_bytes < 4 << 10 || d.stream_bytes > 1 << 28 ||
+       !math.is_power_of_two(d.stream_bytes) || peer_pool(d) < 0 ||
        !(d.timeout > 0) || !(d.connect_timeout > 0) || !(d.keepalive > 0) ||
        d.authorize.check != nil && d.identity == {} { return false }
     e.allocator = d.allocator if d.allocator.procedure != nil else context.allocator
@@ -173,6 +181,14 @@ endpoint_destroy :: proc(e: ^Endpoint) {
     delete(e.incoming, e.allocator)
     delete(e.outgoing, e.allocator)
     crypto.zero_explicit(e, size_of(Endpoint))
+}
+
+// What the streams of a peer may grow into, after what each is promised both ways and the rest: about
+// 270 KiB of what is in flight, messages that wait, and the bookkeeping of gaps and losses.
+@(private)
+peer_pool :: proc(d: ^Endpoint_Desc) -> int {
+    OTHER :: 1 << 20
+    return d.peer_bytes-OTHER-4*d.max_streams*d.stream_bytes
 }
 
 @(private)
@@ -284,13 +300,16 @@ peer_make :: proc(e: ^Endpoint) -> ^Peer {
     }
     slot := &e.slots[index]
     p := new(Peer, e.allocator)
+    if p == nil { return nil }
     slot.generation += 1
     slot.peer = p
     p.endpoint, p.index, p.generation = e, u32(index), slot.generation
     p.late_oldest, p.late_next = NOTHING, NOTHING
     p.records.data.allocator, p.messages.allocator, p.ready.allocator, p.streams.allocator = e.allocator, e.allocator, e.allocator, e.allocator
     p.handshake = new(Handshake, e.allocator)
+    if p.handshake == nil { peer_free(p); return nil }
     p.handshake.started = -1
+    p.pool = peer_pool(&e.desc)
     return p
 }
 

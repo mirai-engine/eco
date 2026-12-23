@@ -28,6 +28,16 @@ world_init :: proc(w: ^World, count: int, desc := Endpoint_Desc{}, seed: u64 = 1
     }
 }
 
+// A budget with which every stream keeps the allowance it is promised and none grows.
+@(private)
+without_growth :: proc(desc: Endpoint_Desc) -> Endpoint_Desc {
+    d := desc
+    if d.max_streams == 0 { d.max_streams = 32 }
+    d.peer_bytes = 0
+    d.peer_bytes = -peer_pool(&d)
+    return d
+}
+
 // Starts endpoint i, or starts it over.
 @(private)
 world_endpoint :: proc(w: ^World, i: int, desc := Endpoint_Desc{}) {

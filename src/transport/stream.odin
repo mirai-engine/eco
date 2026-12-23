@@ -16,6 +16,7 @@ Stream :: struct {
 
 @(private) CHUNK_LEAST :: 64 // a shorter piece of a longer stretch waits for a datagram with room
 @(private) RING_LEAST :: 4 << 10
+@(private) GAPS_MOST :: 4*SENT_WINDOW // of all streams of a connection
 
 @(private)
 Range :: struct { from, to: u64 }
@@ -97,11 +98,13 @@ Stream_State :: struct {
     queued: bool, // in the ready queue of the peer
     // Sending. out holds what is not acknowledged up to its start; next was never sent.
     out: Ring,
+    out_size: int, // how much out may hold
     next, limit: u64,
     resend, acked: Ranges,
     finished, end_sent, end_acked, wants_room: bool,
     // Receiving. received: what is in into, which starts where the application reads.
     into: Ring,
+    window: int, // how much of it may be promised to the other end
     into_limit, into_end: u64, // max(u64) until the end is known
     received: Ranges,
     window_due, end_read: bool,
@@ -131,8 +134,9 @@ stream_drop_data :: proc(e: ^Endpoint, s: ^Stream_State) {
 @(private)
 stream_make :: proc(e: ^Endpoint, p: ^Peer, id: u32) -> ^Stream_State {
     s := new(Stream_State, e.allocator)
-    s.id, s.limit = id, p.limits.window
-    s.into_limit, s.into_end, s.window_time = u64(e.desc.stream_bytes), max(u64), e.now
+    if s == nil { return nil }
+    s.id, s.limit, s.window, s.out_size = id, p.limits.window, e.desc.stream_bytes, e.desc.stream_bytes
+    s.into_limit, s.into_end, s.window_time = u64(s.window), max(u64), e.now
     s.resend.allocator, s.acked.allocator, s.received.allocator = e.allocator, e.allocator, e.allocator
     p.streams[id] = s
     return s
@@ -144,10 +148,11 @@ stream_side :: #force_inline proc(p: ^Peer, ours: bool) -> u32 { return 0 if p.o
 stream_open :: proc(e: ^Endpoint, c: Connection) -> (Stream, Error) {
     p := peer_from(e, c)
     if p == nil || p.state != .Connected { return {}, .Gone }
-    if p.streams_opened >= p.limits.streams { return {}, .Full }
+    if p.streams_opened >= p.limits.streams || p.ours >= e.desc.max_streams { return {}, .Full }
     id := p.streams_opened << 1 | stream_side(p, true)
+    if stream_make(e, p, id) == nil { return {}, .Out_Of_Memory }
     p.streams_opened += 1
-    _ = stream_make(e, p, id)
+    p.ours += 1
     return {c, id}, nil
 }
 
@@ -168,12 +173,31 @@ stream_gone :: proc(e: ^Endpoint, stream: Stream) -> Error {
     return .Gone
 }
 
+// Doubles what a stream may hold, if as much as it takes now stays free: one stream never takes all,
+// however long nobody reads it.
+@(private)
+stream_grow :: proc(p: ^Peer, size: ^int) -> bool {
+    if p.pool-size^ < size^ { return false }
+    p.pool -= size^
+    size^ *= 2
+    return true
+}
+
+// Room for `wanted` bytes more to send, or what there is. More than the path takes in some round trips
+// would only wait here.
+@(private)
+stream_room :: proc(p: ^Peer, s: ^Stream_State, wanted: int) -> int {
+    held := int(s.out.to-s.out.from)
+    for s.out_size-held < wanted && f64(s.out_size) < 2*p.congestion.window && stream_grow(p, &s.out_size) {}
+    return s.out_size-held
+}
+
 // Takes what fits of bytes and says how much. When that is not all, a Stream event tells when there
 // is room again.
 stream_write :: proc(e: ^Endpoint, stream: Stream, bytes: []u8) -> (count: int, err: Error) {
     p, s := stream_find(e, stream)
     if s == nil || s.finished || p.state != .Connected { return 0, .Gone }
-    count = min(len(bytes), e.desc.stream_bytes-int(s.out.to-s.out.from))
+    count = min(len(bytes), stream_room(p, s, len(bytes)))
     s.wants_room ||= count < len(bytes)
     if count == 0 { return }
     if !ring_write(&s.out, s.out.to, bytes[:count], e.allocator) { return 0, .Out_Of_Memory }
@@ -212,6 +236,7 @@ stream_read :: proc(e: ^Endpoint, stream: Stream, buffer: []u8) -> (count: int, 
 stream_reset :: proc(e: ^Endpoint, stream: Stream, code: u32 = 0) -> Error {
     p, s := stream_find(e, stream)
     if s == nil || p.state == .Ended { return .Gone }
+    p.gaps -= len(s.received)
     stream_drop_data(e, s)
     s.reset, s.reset_due, s.code = true, true, code
     stream_ready(p, s)
@@ -225,7 +250,7 @@ stream_send_message :: proc(e: ^Endpoint, stream: Stream, bytes: []u8) -> Error 
     if s == nil || s.finished || p.state != .Connected { return .Gone }
     // The other end reads it once it holds it whole.
     if len(bytes)+4 > min(e.desc.stream_bytes, int(p.limits.window)) { return .Too_Large }
-    if len(bytes)+4 > e.desc.stream_bytes-int(s.out.to-s.out.from) { s.wants_room = true; return .Full }
+    if len(bytes)+4 > stream_room(p, s, len(bytes)+4) { s.wants_room = true; return .Full }
     // The size and the bytes go in one step or not at all.
     end := s.out.to+4+u64(len(bytes))
     if !ring_reserve(&s.out, end, e.allocator) { return .Out_Of_Memory }
@@ -276,12 +301,14 @@ stream_consume :: proc(e: ^Endpoint, p: ^Peer, s: ^Stream_State, count: int) {
     p.read_time = e.now
     s.into.from += u64(count)
     s.received[0].from = s.into.from
-    if s.received[0].from == s.received[0].to { ordered_remove(&s.received, 0) }
+    if s.received[0].from == s.received[0].to { ordered_remove(&s.received, 0); p.gaps -= 1 }
     // The window goes in quarters, as a datagram for each read would tell little, and to a slow reader
     // each second: the writer has to see that somebody reads.
-    window := u64(e.desc.stream_bytes)
-    freed := s.into.from+window-s.into_limit
-    if s.into_end == max(u64) && p.state != .Ended && (freed >= window/4 || e.now-s.window_time >= 1) {
+    freed := int(s.into.from+u64(s.window)-s.into_limit)
+    if s.into_end == max(u64) && p.state != .Ended && (freed >= s.window/4 || e.now-s.window_time >= 1) {
+        // Read at more than a quarter of it a round trip, the window may be what holds the writer back:
+        // a loss alone keeps what follows it here for more than one.
+        if f64(freed)*p.rtt >= f64(s.window/4)*(e.now-s.window_time) { _ = stream_grow(p, &s.window) }
         s.window_due = true
         stream_ready(p, s)
     }
@@ -295,7 +322,10 @@ stream_release :: proc(e: ^Endpoint, p: ^Peer, s: ^Stream_State) {
     if s.id & 1 == stream_side(p, false) {
         p.streams_released += 1
         p.streams_due = true
+    } else {
+        p.ours -= 1
     }
+    p.pool += s.window+s.out_size-2*e.desc.stream_bytes
     if s.queued {
         i, _ := slice.linear_search(p.ready[:], s)
         ordered_remove(&p.ready, i)
@@ -328,7 +358,7 @@ stream_ready :: proc(p: ^Peer, s: ^Stream_State) {
 // the streams that may pass a full window.
 @(private)
 streams_write :: proc(p: ^Peer, w: ^Writer, small: bool) -> (wrote: bool) {
-    for turns := len(p.ready); turns > 0; turns -= 1 {
+    for turns := min(len(p.ready), CHUNKS_MOST); turns > 0; turns -= 1 {
         s := p.ready[0]
         if !stream_wants(s) {
             ordered_remove(&p.ready, 0)
@@ -358,7 +388,7 @@ stream_write_frames :: proc(p: ^Peer, s: ^Stream_State, w: ^Writer) -> (wrote: b
         return true
     }
     if s.window_due {
-        s.into_limit = s.into.from+u64(p.endpoint.desc.stream_bytes)
+        s.into_limit = s.into.from+u64(s.window)
         s.window_due, s.window_time = false, p.endpoint.now
         put_u8(w, u8(Frame.Window))
         put_number(w, u64(s.id))
@@ -419,7 +449,14 @@ stream_resolve :: proc(e: ^Endpoint, p: ^Peer, r: Record, received: bool) {
             s.out.from = s.acked[0].to
             ordered_remove(&s.acked, 0)
         }
-        if s.wants_room && e.desc.stream_bytes-int(s.out.to-s.out.from) >= e.desc.stream_bytes/4 {
+        if s.out.from == s.out.to && s.out_size > e.desc.stream_bytes {
+            // Nothing waits: what it had grown is free for others.
+            delete(s.out.data, e.allocator)
+            s.out.data = nil
+            p.pool += s.out_size-e.desc.stream_bytes
+            s.out_size = e.desc.stream_bytes
+        }
+        if s.wants_room && s.out_size-int(s.out.to-s.out.from) >= s.out_size/4 {
             s.wants_room = false
             stream_event(e, p, s)
         }
@@ -450,6 +487,7 @@ stream_named :: proc(e: ^Endpoint, p: ^Peer, number: u64) -> (s: ^Stream_State, 
     if id >> 1 >= p.streams_allowed { return }
     for p.streams_heard <= id >> 1 {
         s = stream_make(e, p, p.streams_heard << 1 | id & 1)
+        if s == nil { return }
         p.streams_heard += 1
         event_push(p, {kind = .Opened, stream = {peer_handle(p), s.id}})
     }
@@ -474,10 +512,13 @@ stream_chunk_read :: proc(e: ^Endpoint, p: ^Peer, r: ^Reader, end: bool) -> bool
     if to > s.into.from && len(bytes) > 0 {
         from := max(offset, s.into.from)
         if !ring_write(&s.into, from, bytes[from-offset:], e.allocator) { return false }
+        gaps := len(s.received)
         ranges_add(&s.received, from, to)
+        p.gaps += len(s.received)-gaps
+        if cap(s.received) > 64 && len(s.received) < cap(s.received)/4 { shrink(&s.received) }
         if p.closed { p.progress = e.now }
-        // An honest sender leaves a gap for each datagram lost.
-        if len(s.received) > SENT_WINDOW { return false }
+        // An honest sender leaves a gap for what it lost.
+        if p.gaps > GAPS_MOST { return false }
     }
     if stream_readable_bytes(s) > before || ended && s.into.from == to { stream_event(e, p, s) }
     return true
@@ -503,6 +544,7 @@ stream_reset_read :: proc(e: ^Endpoint, p: ^Peer, r: ^Reader) -> bool {
     if !s.reset {
         event_push(p, {kind = .Reset, stream = {peer_handle(p), s.id}, code = u32(code)})
     }
+    if !s.reset { p.gaps -= len(s.received) }
     s.reset, s.reset_due = true, false
     stream_release(e, p, s)
     return true

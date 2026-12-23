@@ -450,12 +450,12 @@ a_dead_path_ends_both_ends_in_time :: proc(t: ^testing.T) {
     testing.expectf(t, min(ended[0], ended[1]) > 11 && max(ended[0], ended[1]) <= 15, "after %v s", ended)
 }
 
-// The address of the receiver of a bulk stream changes: it has nothing to say, and the sender keeps
-// sending to where it was.
+// The address of the receiver of a bulk stream changes, at many moments: it has nothing to say, and the
+// sender keeps sending to where it was.
 @(test)
 a_receiver_that_moved_is_found_again :: proc(t: ^testing.T) {
     w: World
-    world_init(&w, 2, spare = 10)
+    world_init(&w, 2, spare = 40)
     defer world_destroy(&w)
     world_conditions(&w, {latency = 0.02, bandwidth = 2.5e6})
     nat: Nat
@@ -464,19 +464,20 @@ a_receiver_that_moved_is_found_again :: proc(t: ^testing.T) {
     _, b, _ := world_connect(t, &w)
     s, _ := stream_open(w.endpoints[0], b)
     data: [64 << 10]u8
-    last, moved, stall := 0.0, w.sim.now+1.5, 0.0
-    for end := w.sim.now+5; w.sim.now < end; {
+    last, moves, stall := w.sim.now, w.sim.now+1.5, 0.0
+    for end := w.sim.now+30; w.sim.now < end; {
         stream_write(w.endpoints[0], s, data[:])
-        if w.sim.now >= moved && moved > 0 { nat_rebind(&nat); moved = 0; last = w.sim.now }
+        if w.sim.now >= moves { nat_rebind(&nat); moves += 1.0137 }
         world_step(&w)
         for event in w.endpoints[1].events {
             testing.expect(t, event.kind != .Disconnected)
             if event.kind != .Stream { continue }
             for { n, _ := stream_read(w.endpoints[1], event.stream, data[:]) or_break; if n == 0 { break } }
-            if moved == 0 { stall = max(stall, w.sim.now-last); last = w.sim.now }
+            stall = max(stall, w.sim.now-last)
+            last = w.sim.now
         }
     }
-    testing.expectf(t, stall > 0 && stall < 1, "it stalls for %.2f s", stall)
+    testing.expectf(t, stall > 0 && stall < 0.8, "it stalls for %.2f s", stall)
 }
 
 @(private)

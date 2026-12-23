@@ -25,6 +25,8 @@ import "core:encoding/endian"
 
 MESSAGE_BYTES :: 1024 // the largest message outside a stream
 CHANNELS :: 16
+@(private) MESSAGES_MOST :: 64 // in a datagram
+@(private) CHUNKS_MOST :: 32
 
 // Closing: nothing more is accepted to send, and what was still goes. Ended: the application has the
 // outcome and may read what arrived.
@@ -95,7 +97,7 @@ Peer :: struct {
     counter, tail: u64, // the next datagram, and the oldest not settled
     largest_acked: u64,
     acked_any: bool,
-    sent: [SENT_WINDOW]Sent,
+    sent: ^[SENT_WINDOW]Sent, // once the other end proved itself
     records: queue.Queue(Record),
     records_from: u64, // the number of the first one
     in_flight: int,
@@ -118,6 +120,9 @@ Peer :: struct {
     limits: Limits, // the other end's; streams grows as it releases them
     streams_opened, streams_heard, streams_allowed, streams_released: u32,
     streams_due: bool,
+    ours: int, // of the open ones
+    pool: int, // bytes that streams may still grow by
+    gaps: int, // of all streams: stretches that arrived apart
 
     // Of this end, and _there of the other.
     closed, closed_there: bool,
@@ -140,6 +145,7 @@ peer_free :: proc(p: ^Peer) {
     delete(p.ready)
     queue.destroy(&p.records)
     delete(p.messages)
+    free(p.sent, e.allocator)
     handshake_free(p)
     crypto.zero_explicit(&p.secure, size_of(Secure))
     free(p, e.allocator)
@@ -458,7 +464,7 @@ data_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
         if p.heard && counter <= p.newest { e.stats.invalid += 1; return }
         p.address = from
     }
-    if p.state == .Confirming { handshake_confirm(p) }
+    if p.state == .Confirming && !handshake_confirm(p) { return }
     p.stats.packets_received += 1
     p.stats.bytes_received += u64(len(bytes))
     if !body_receive(p, body, counter) && p.state != .Ended { peer_fail(p, .Protocol_Error) }
@@ -491,6 +497,7 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
     p.last_receive = now
     if take_u8(&r) != 0 && !ack_receive(p, &r) { return false }
     asks, skipped, aborted := len(r.rest) > 0, false, false
+    messages := 0
     if len(r.rest) > 1 { p.quiet = QUIET }
     reason: u8
     code: u64
@@ -509,7 +516,8 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
         case .Message, .Sequenced:
             channel := take_u8(&r)
             bytes := take_bytes(&r, int(take_u16(&r)))
-            if r.failed || channel >= CHANNELS { return false }
+            messages += 1
+            if r.failed || channel >= CHANNELS || messages > MESSAGES_MOST { return false }
             if frame == .Sequenced {
                 if counter+1 < p.sequenced[channel] { continue }
                 p.sequenced[channel] = counter+1
@@ -701,7 +709,7 @@ messages_drop :: proc(p: ^Peer, channel: u8) {
 @(private)
 messages_write :: proc(p: ^Peer, w: ^Writer) {
     at := 0
-    for at < len(p.messages) {
+    for count := 0; at < len(p.messages) && count < MESSAGES_MOST; count += 1 {
         size := message_size(p.messages[at:])
         if size > room(w) { break }
         put_bytes(w, p.messages[at:][:size])

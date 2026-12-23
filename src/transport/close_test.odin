@@ -73,17 +73,24 @@ what_the_other_end_had_accepted_arrives_too :: proc(t: ^testing.T) {
     for &byte, i in data { byte = pattern(1, i) }
     stream_write(server, s, data[:])
     endpoint_disconnect(client, a)
-    event, found := world_wait(&w, 0, .Disconnected)
-    testing.expect(t, found && event.reason == .Closed && event.delivered)
-    n, _, _ := read_all(client, {a, s.id}, buffer[:])
-    testing.expect(t, n == len(data) && buffer == data)
+    outcome: Event
+    got := 0
+    for end := w.sim.now+3; w.sim.now < end && outcome.connection == 0; {
+        world_step(&w)
+        outcome, _ = event_find(server, .Disconnected)
+        if len(peer_from(client, a).streams) == 0 { continue }
+        n, _, _ := read_all(client, {a, s.id}, buffer[got:])
+        got += n
+    }
+    testing.expect(t, outcome.reason == .Closed && outcome.delivered)
+    testing.expect(t, got == len(data) && buffer == data)
 }
 
 // The other application does not read: closing ends in a failure at both ends, never as if all had arrived.
 @(test)
 closing_without_a_reader_is_a_failure_at_both_ends :: proc(t: ^testing.T) {
     w: World
-    world_init(&w, 2, {timeout = 2, stream_bytes = 16 << 10})
+    world_init(&w, 2, without_growth({timeout = 2, stream_bytes = 16 << 10}))
     defer world_destroy(&w)
     a, b, _ := world_connect(t, &w)
     client, server := w.endpoints[1], w.endpoints[0]
@@ -249,4 +256,29 @@ the_outcome_is_what_the_other_end_can_read :: proc(t: ^testing.T) {
         }
     }
     testing.expectf(t, delivered > 200 && failed > 20, "%d delivered, %d not", delivered, failed)
+}
+
+// Somebody who reads a little every now and then is a reader: what is written goes on, though it takes
+// many times the limit.
+@(test)
+a_slow_reader_does_not_fail_a_closing_writer :: proc(t: ^testing.T) {
+    w: World
+    world_init(&w, 2, {timeout = 2})
+    defer world_destroy(&w)
+    a, b, _ := world_connect(t, &w)
+    s, _ := stream_open(w.endpoints[1], a)
+    data, buffer: [60_000]u8
+    accepted, _ := stream_write(w.endpoints[1], s, data[:])
+    endpoint_disconnect(w.endpoints[1], a)
+    got := 0
+    outcome: Event
+    for step in 0..<40_000 {
+        world_step(&w)
+        if event, found := event_find(w.endpoints[1], .Disconnected); found { outcome = event }
+        if step%500 == 499 {
+            n, _, _ := stream_read(w.endpoints[0], {b, s.id}, buffer[:1000])
+            got += n
+        }
+    }
+    testing.expectf(t, accepted > 32 << 10 && got == accepted && outcome.reason == .Closed, "%d of %d, %v", got, accepted, outcome.reason)
 }
