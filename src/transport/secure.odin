@@ -34,8 +34,9 @@ Key_Pair :: struct { private, public: Key }
 CLAIM_BYTES :: 512
 
 // Decides who connects: peer is the key the other end proved, zero for one that came with the
-// invitation. It runs inside endpoint_update, more than once for a repeated or copied handshake: it
-// decides and changes nothing. What a claim can do once is spent at the Connected event.
+// invitation. It runs inside endpoint_update, for the handshake and again when the other end proves that
+// it is no copy, so what was withdrawn meanwhile does not connect. It decides and changes nothing: what a
+// claim can do once is spent at the Connected event.
 Authorize :: struct {
     data: rawptr,
     check: proc(data: rawptr, peer: Key, claim: []u8) -> bool,
@@ -43,10 +44,12 @@ Authorize :: struct {
 
 @(private) NOISE_IK :: "Noise_IK_25519_ChaChaPoly_SHA256"
 @(private) NOISE_NK :: "Noise_NKpsk0_25519_ChaChaPoly_SHA256"
-@(private) TRANSPORT_VERSION :: 1 // of everything both ends must agree on in this package
+@(private) TRANSPORT_VERSION :: 2 // of everything both ends must agree on in this package
 @(private) TAG_BYTES :: aegis.TAG_SIZE_128
 @(private) MAC_BYTES :: 16
-@(private) INITIATE_HEADER :: 33 // type, salt, protocol, and the stamp and cookie of a Retry
+@(private) PROLOGUE_BYTES :: 17 // type, salt, protocol
+@(private) PROOF_BYTES :: 16 // a stamp and the cookie made of it and an address
+@(private) INITIATE_HEADER :: PROLOGUE_BYTES+PROOF_BYTES
 @(private) SETUP_BYTES :: 10 // the slot of an end, and what it takes: bytes ahead in a stream and open streams
 @(private) RESPONSE_BYTES :: 9+KEY_BYTES+1+SETUP_BYTES+ADDRESS_BYTES+TAG_BYTES
 @(private) INITIATE_LEAST :: INITIATE_HEADER+KEY_BYTES+SETUP_BYTES+TAG_BYTES+MAC_BYTES
@@ -60,8 +63,9 @@ Authorize :: struct {
 @(private) HANDSHAKE_BURST :: 40.0
 @(private) BUSY_SECONDS :: 1.0
 
-// A wrong Initiate costs its sender: an address (an IPv6 /64) presents FAILED_BURST of them, then
-// one every FAILED_INTERVAL. due is the time up to which it spent its allowance.
+// An Initiate that is wrong or refused costs its sender: an address (an IPv6 /64) presents FAILED_BURST
+// of them, then one every FAILED_INTERVAL. due is the time up to which it spent its allowance. An
+// address has one allowance with a cookie and another without, which others can spend in its name.
 @(private) FAILED_WAYS :: 8
 @(private) FAILED_SETS :: 64
 @(private) FAILED_BURST :: 4
@@ -219,28 +223,38 @@ address_hash :: proc(g: ^Guard, address: Address, salt: u64 = 0, stamp: u64 = 0)
     return siphash.sum_2_4(buffer[:], g.secret[:])
 }
 
-// The record of an address: its own, or the one of its set that frees soonest, so a crowd of
-// guessers never shuts out a newcomer.
+// The key of an address, and its record: its own, or the one of its set that frees soonest, so a crowd
+// of guessers never shuts out a newcomer.
 @(private)
-failed_record :: proc(g: ^Guard, from: Address, now: f64) -> ^Failed {
+failed_record :: proc(g: ^Guard, from: Address, proven: bool) -> (key: u64, record: ^Failed) {
     sender := from
     if sender.kind != .Memory { sender.port = 0 }
     if sender.kind == .IP6 { for &b in sender.ip[8:] { b = 0 } }
-    key := address_hash(g, sender)
+    key = address_hash(g, sender, u64(proven))
     set := &g.failed[key%FAILED_SETS]
-    record := &set[0]
+    record = &set[0]
     for &other in set {
-        if other.key == key { return &other }
+        if other.key == key { return key, &other }
         if other.due < record.due { record = &other }
     }
-    record^ = {key, now}
-    return record
+    return
 }
 
-// Whether the accepting end computes a key exchange now for an Initiate from this address.
 @(private)
-handshake_allowed :: proc(g: ^Guard, from: Address, now: f64) -> bool {
-    if failed_record(g, from, now).due-now > (FAILED_BURST-1)*FAILED_INTERVAL { return false }
+failed_spent :: proc(g: ^Guard, from: Address, now: f64, proven: bool) -> bool {
+    key, record := failed_record(g, from, proven)
+    return record.key == key && record.due-now > (FAILED_BURST-1)*FAILED_INTERVAL
+}
+
+@(private)
+failed_charge :: proc(g: ^Guard, from: Address, now: f64, proven: bool) {
+    key, record := failed_record(g, from, proven)
+    record^ = {key, (max(record.due, now) if record.key == key else now)+FAILED_INTERVAL}
+}
+
+// Whether the accepting end computes one more key exchange now.
+@(private)
+handshake_allowed :: proc(g: ^Guard, now: f64) -> bool {
     g.tokens = min(g.tokens+(now-g.token_time)*HANDSHAKE_RATE, HANDSHAKE_BURST)
     g.token_time = now
     if g.tokens < 1 { g.busy_until = now+BUSY_SECONDS; return false }

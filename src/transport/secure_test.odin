@@ -1,5 +1,6 @@
 package transport
 
+import "core:encoding/endian"
 import "core:testing"
 
 @(test)
@@ -84,9 +85,8 @@ only_the_right_key_and_a_live_invitation_connect :: proc(t: ^testing.T) {
     testing.expect_value(t, try_connect(&w, {peer = w.keys[2].public}), Disconnect_Reason.Connect_Timeout)
     testing.expect_value(t, w.asked, 0)
     testing.expect_value(t, try_connect(&w, {peer = server, secret = secret, claim = {5}}, 2), Disconnect_Reason.None)
-    testing.expect_value(t, w.asked, 1)
+    testing.expect_value(t, w.asked, 2) // for the handshake, and when it was no copy
     testing.expect(t, w.peer == {} && w.claim == "\x05", "an invitation proves no key")
-    endpoint_invite(w.endpoints[0], {})
     testing.expect_value(t, try_connect(&w, {peer = server, secret = secret}), Disconnect_Reason.Connect_Timeout)
     testing.expect_value(t, try_connect(&w, {peer = server}), Disconnect_Reason.None)
 }
@@ -115,6 +115,36 @@ initiate_of :: proc(w: ^World, buffer: []u8, desc: Connect_Desc) -> []u8 {
     size := copy(buffer, h.message[:h.size])
     endpoint_abort(w.endpoints[1], c)
     return buffer[:size]
+}
+
+// Changes the stamp and cookie of an Initiate to endpoint e, as whoever knows its public key can.
+@(private)
+reseal :: proc(e: ^Endpoint, initiate: []u8, stamp, cookie: u64) {
+    w := Writer{buffer = initiate, used = PROLOGUE_BYTES}
+    put_u64(&w, stamp)
+    put_u64(&w, cookie)
+    remac(e, initiate)
+}
+
+@(private)
+remac :: proc(e: ^Endpoint, bytes: []u8) {
+    mac := mac_of(&e.guard.mac, bytes[:len(bytes)-MAC_BYTES])
+    copy(bytes[len(bytes)-MAC_BYTES:], mac[:])
+}
+
+// As its sender would after a Retry to this address.
+@(private)
+prove :: proc(e: ^Endpoint, initiate: []u8, from: Address) {
+    salt := endian.unchecked_get_u64le(initiate[1:])
+    stamp := u64(e.now*1000)+1
+    reseal(e, initiate, stamp, address_hash(&e.guard, from, salt, stamp))
+}
+
+// Hands a datagram to an endpoint as if it came from this address.
+@(private)
+forge :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
+    buffer: [PACKET_BYTES]u8
+    packet_receive(e, buffer[:copy(buffer[:], bytes)], from)
 }
 
 // Copies of old Initiates make no connection, never get back more than they bring, and give their
@@ -171,13 +201,13 @@ a_flood_of_initiates_leaves_room_for_who_returns_the_cookie :: proc(t: ^testing.
     connected, retried := false, false
     for w.sim.now < busy && !connected {
         world_step(&w)
-        if p := peer_from(w.endpoints[1], c); p != nil && p.handshake != nil { retried ||= p.handshake.cookie != 0 }
+        if p := peer_from(w.endpoints[1], c); p != nil && p.handshake != nil { retried ||= p.handshake.retried != {} }
         _, connected = event_find(w.endpoints[0], .Connected)
     }
     testing.expect(t, connected && retried, "it connects with the cookie while the flood lasts")
 }
 
-// Wrong guesses of a secret cost their address, which waits longer and longer, and no other.
+// Wrong guesses of a secret cost their address, first without a cookie and then with one, and no other.
 @(test)
 wrong_secrets_cost_their_address :: proc(t: ^testing.T) {
     w: World
@@ -186,15 +216,22 @@ wrong_secrets_cost_their_address :: proc(t: ^testing.T) {
     secret := key_pair().private
     endpoint_invite(w.endpoints[0], secret)
     buffer: [PACKET_BYTES]u8
-    exchanges := w.endpoints[0].guard.tokens
-    for _ in 0..<30 {
-        batch := [1]Datagram{{address_memory(0), initiate_of(&w, buffer[:], {secret = key_pair().private})}}
+    server := w.endpoints[0]
+    exchanges := server.guard.tokens
+    for i in 0..<60 {
+        guess := initiate_of(&w, buffer[:], {secret = key_pair().private})
+        if i >= 30 { prove(server, guess, address_memory(2)) }
+        batch := [1]Datagram{{address_memory(0), guess}}
         sim_send(&w.sim.endpoints[2], batch[:])
         world_step(&w, 0.0001)
+        if i == 29 {
+            testing.expect_value(t, w.sim.endpoints[0].line.stats.sent, 30-FAILED_BURST) // Retries
+            testing.expect_value(t, server.stats.deferred, 0)
+        }
     }
-    spent := exchanges-w.endpoints[0].guard.tokens
-    testing.expectf(t, spent <= FAILED_BURST+1, "%v key exchanges for thirty guesses", spent)
-    testing.expect(t, w.endpoints[0].stats.deferred >= 25)
+    spent := exchanges-server.guard.tokens
+    testing.expectf(t, spent <= 2*FAILED_BURST+1, "%v key exchanges for sixty guesses", spent)
+    testing.expect_value(t, server.stats.deferred, u64(30-FAILED_BURST))
     testing.expect_value(t, try_connect(&w, {peer = w.keys[0].public, secret = secret}), Disconnect_Reason.None)
 }
 

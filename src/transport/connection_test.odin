@@ -75,7 +75,7 @@ a_waiting_sequenced_message_gives_way_and_a_full_queue_says_so :: proc(t: ^testi
 }
 
 // The opener's datagrams start coming from another address: its connection goes on from there, and
-// the acceptor's answers follow. A datagram replayed from a third moves nothing.
+// once the opener answered there, so do the acceptor's. A datagram replayed from a third moves nothing.
 @(test)
 a_connection_follows_its_other_end_and_a_replay_moves_nothing :: proc(t: ^testing.T) {
     w: World
@@ -106,7 +106,10 @@ a_connection_follows_its_other_end_and_a_replay_moves_nothing :: proc(t: ^testin
     message_send(client, a, 0, []u8{2})
     _, found = world_wait(&w, 0, .Message)
     stats, _ := connection_stats(server, b)
-    testing.expect(t, found && stats.address == address_memory(2), "it moved")
+    testing.expect(t, found && stats.address == address_memory(1), "it is not proven yet")
+    for _ in 0..<25 { world_step(&w) }
+    stats, _ = connection_stats(server, b)
+    testing.expect(t, stats.address == address_memory(2), "a round trip later it moved")
     message_send(server, b, 0, []u8{3})
     _, found = world_wait(&w, 1, .Message)
     testing.expect(t, found, "the answers follow")
@@ -333,7 +336,7 @@ runs_of_arrivals_read_back_and_refuse_what_does_not_add_up :: proc(t: ^testing.T
 @(test)
 hostile_bytes_end_a_connection_at_worst :: proc(t: ^testing.T) {
     w: World
-    world_init(&w, 3, {max_streams = 4, stream_bytes = 16 << 10})
+    world_init(&w, 3, {max_streams = 4, stream_bytes = 16 << 10, max_per_key = 64})
     defer world_destroy(&w)
     a, b, _ := world_connect(t, &w)
     stranger := sim_transport(&w.sim, 2)
@@ -350,15 +353,20 @@ hostile_bytes_end_a_connection_at_worst :: proc(t: ^testing.T) {
     }
     testing.expect(t, peer_from(w.endpoints[1], a) != nil && peer_from(w.endpoints[0], b) != nil, "the connection holds")
 
+    // Some of them are an Abort, after which the receiver stays for three seconds to answer copies: it has
+    // ended for the application, and what is left is given up for the next connection.
     ended := 0
     for _ in 0..<2000 {
-        if peer_from(w.endpoints[1], a) == nil || peer_from(w.endpoints[0], b) == nil {
-            endpoint_disconnect(w.endpoints[1], a)
-            world_step(&w)
-            a, b, _ = world_connect(t, &w)
+        p, q := peer_from(w.endpoints[1], a), peer_from(w.endpoints[0], b)
+        if p == nil || p.state != .Connected || q == nil || q.state != .Connected {
+            endpoint_abort(w.endpoints[1], a)
+            endpoint_abort(w.endpoints[0], b)
+            ok: bool
+            a, b, ok = world_connect(t, &w)
+            if !ok { return }
             ended += 1
+            p = peer_from(w.endpoints[1], a)
         }
-        p := peer_from(w.endpoints[1], a)
         datagram := datagram_begin(p)
         if rand.int_max(4) == 0 { datagram.used = 0 }
         size := rand.int_max(60)
@@ -367,7 +375,7 @@ hostile_bytes_end_a_connection_at_worst :: proc(t: ^testing.T) {
         datagram_send(p, &datagram, true)
         world_step(&w)
     }
-    testing.expectf(t, ended > 50, "%d ended", ended)
+    testing.expectf(t, ended > 500, "%d ended", ended)
 }
 
 // The accepting end crashes and comes back. An end that only waits for a stream learns it in little
@@ -403,13 +411,13 @@ an_end_that_restarted_is_noticed :: proc(t: ^testing.T) {
         testing.expect_value(t, try_connect(&w, {peer = w.keys[0].public}), Disconnect_Reason.None)
 
         sent := w.sim.endpoints[0].line.stats.sent
-        check_send(w.endpoints[2], address_memory(0), .Check, 77, mac_key(w.keys[2].public))
+        check_send(w.endpoints[2], address_memory(0), .Check, 77, 1, mac_key(w.keys[2].public))
         for _ in 0..<100 { world_step(&w) }
         testing.expect_value(t, w.sim.endpoints[0].line.stats.sent, sent)
     }
 }
 
-// Anyone who saw the handshake and knows the key can say that a live connection is forgotten.
+// Somebody on the path, who sees the nonce of a Check, says that a connection is forgotten which answers.
 @(test)
 a_forged_unknown_ends_nothing_that_answers :: proc(t: ^testing.T) {
     w: World
@@ -417,9 +425,17 @@ a_forged_unknown_ends_nothing_that_answers :: proc(t: ^testing.T) {
     defer world_destroy(&w)
     world_conditions(&w, {latency = 0.05})
     a, b, _ := world_connect(t, &w)
-    salt := peer_from(w.endpoints[1], a).salt
+    p := peer_from(w.endpoints[1], a)
     for _ in 0..<20 {
-        check_send(w.endpoints[2], address_memory(1), .Unknown, salt, mac_key(w.keys[0].public))
+        p.probes, p.check = CHECK_PROBES, 5
+        bytes: [UNKNOWN_BYTES]u8
+        writer := Writer{buffer = bytes[:]}
+        put_u8(&writer, u8(Packet.Unknown))
+        put_u64(&writer, p.salt)
+        put_u64(&writer, p.check)
+        remac(w.endpoints[0], bytes[:])
+        forge(w.endpoints[1], bytes[:], address_memory(0))
+        testing.expect_value(t, p.forgotten, w.endpoints[1].now)
         for _ in 0..<300 { world_step(&w) }
     }
     testing.expect(t, peer_from(w.endpoints[1], a) != nil && peer_from(w.endpoints[0], b) != nil)
@@ -465,7 +481,7 @@ a_receiver_that_moved_is_found_again :: proc(t: ^testing.T) {
     s, _ := stream_open(w.endpoints[0], b)
     data: [64 << 10]u8
     last, moves, stall := w.sim.now, w.sim.now+1.5, 0.0
-    for end := w.sim.now+30; w.sim.now < end; {
+    for end := w.sim.now+60; w.sim.now < end; {
         stream_write(w.endpoints[0], s, data[:])
         if w.sim.now >= moves { nat_rebind(&nat); moves += 1.0137 }
         world_step(&w)
@@ -477,7 +493,36 @@ a_receiver_that_moved_is_found_again :: proc(t: ^testing.T) {
             last = w.sim.now
         }
     }
-    testing.expectf(t, stall > 0 && stall < 0.8, "it stalls for %.2f s", stall)
+    testing.expectf(t, stall > 0 && stall < 1, "it stalls for %.2f s", stall)
+}
+
+// A bulk sender moves to a path with twenty times the round trip: what the old one measured would keep it
+// at a fraction of the new one for ten seconds.
+@(test)
+another_path_is_measured_anew :: proc(t: ^testing.T) {
+    LINK :: 2.5e6
+    w: World
+    world_init(&w, 2, spare = 1)
+    defer world_destroy(&w)
+    world_conditions(&w, {latency = 0.005})
+    w.sim.endpoints[1].line.conditions = {latency = 0.005, bandwidth = LINK}
+    w.sim.endpoints[2].line.conditions = {latency = 0.195, bandwidth = LINK}
+    a, _, _ := world_connect(t, &w)
+    s, _ := stream_open(w.endpoints[1], a)
+    data := make([]u8, 256 << 10)
+    defer delete(data)
+    got := 0
+    for step in 0..<9000 {
+        if step == 3000 { w.endpoints[1].desc.transport = sim_transport(&w.sim, 2) }
+        for { if n, _ := stream_write(w.endpoints[1], s, data); n < len(data) { break } }
+        world_step(&w)
+        for event in w.endpoints[0].events {
+            if event.kind != .Stream { continue }
+            for { n, _ := stream_read(w.endpoints[0], event.stream, data) or_break; if n == 0 { break }; if step >= 5000 { got += n } }
+        }
+    }
+    share := f64(got)/(LINK*4)
+    testing.expectf(t, share > 0.7, "%.0f%% of the link, from two seconds after it moved", share*100)
 }
 
 @(private)

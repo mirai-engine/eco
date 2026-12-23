@@ -26,6 +26,8 @@ Frame :: enum u8 {
     Addresses,        // this end's own addresses, for a coordinator
     Introduce,        // key: asks a coordinator to introduce the peer of that key
     Introduced,       // key, its addresses; none when it is not there
+    Challenge,        // a stamp and a cookie, for an address that may be the other end's; whether it is another host
+    Echo,             // the same, from the other end; the first frame of its datagram
     Close,            // code: all that this end accepted has arrived, and it accepts no more
     Abort,            // reason, code: the connection failed or was given up
 }

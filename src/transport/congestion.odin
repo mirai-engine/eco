@@ -75,6 +75,16 @@ congestion_init :: proc(p: ^Peer) {
     p.tokens = BBR_START_RATE*PACE_BURST
 }
 
+// The connection goes on over another path, of which nothing is known. What was delivered keeps its count,
+// as datagrams that are out refer to it.
+@(private)
+congestion_restart :: proc(p: ^Peer) {
+    delivered := p.congestion.delivered
+    congestion_init(p)
+    p.congestion.delivered, p.congestion.round_end = delivered, delivered
+    p.rtt, p.rtt_variance, p.latest_rtt, p.reorder = 0, 0, 0, 0
+}
+
 @(private)
 congestion_sent :: proc(p: ^Peer, sent: ^Sent) {
     c := &p.congestion

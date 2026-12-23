@@ -111,6 +111,16 @@ answers_of_a_router_that_do_not_match_are_ignored :: proc(t: ^testing.T) {
     }
     _, ok = pcp_read(good[:56], 7, nonce)
     testing.expect(t, !ok)
+    // A refusal too, and one of a router that speaks no PCP cannot.
+    refusal := good
+    refusal[3] = 2
+    reply, ok = pcp_read(refusal[:], 7, nonce)
+    testing.expect(t, ok && reply.seconds == 0)
+    refusal[24] ~= 1
+    _, ok = pcp_read(refusal[:], 7, nonce)
+    testing.expect(t, !ok)
+    _, ok = pcp_read([]u8{0, 0x81, 0, 1}, 7, nonce)
+    testing.expect(t, !ok)
     mapped := [16]u8{1 = 129, 9 = 7, 11 = 70, 15 = 60}
     reply, ok = natpmp_read(mapped[:], 7)
     testing.expect(t, ok && reply.port == 70 && reply.seconds == 60)
@@ -118,4 +128,19 @@ answers_of_a_router_that_do_not_match_are_ignored :: proc(t: ^testing.T) {
     testing.expect(t, !ok)
     _, ok = natpmp_read(mapped[:15], 7)
     testing.expect(t, !ok)
+}
+
+// NAT-PMP has nothing in an answer to know it by, so it counts from the router alone.
+@(test)
+a_mapping_comes_from_the_router_alone :: proc(t: ^testing.T) {
+    router, stranger, udp: Udp
+    testing.expect(t, udp_open(&router, address_ip4(127, 0, 0, 1, 0)) && udp_open(&stranger, address_ip4(127, 0, 0, 1, 0)) && udp_open(&udp, address_ip4(127, 0, 0, 1, 0)))
+    defer { udp_close(&router); udp_close(&stranger); udp_close(&udp) }
+    m := Port_Mapping{port = 7}
+    for from in ([]^Udp{&stranger, &router}) {
+        udp_send(from, udp.address, []u8{0, 128, 0, 0, 0, 0, 0, 1, 8, 8, 8, 8})
+        udp_send(from, udp.address, []u8{1 = 129, 9 = 7, 11 = 70, 15 = 60})
+        lease: Lease
+        testing.expect_value(t, portmap_ask(&m, &udp, router.address, udp.address, &lease, .NAT_PMP), from == &router)
+    }
 }

@@ -190,6 +190,7 @@ nat_init :: proc(nat: ^Nat, w: ^World, i, first: int, per_destination := false) 
 nat_destroy :: proc(nat: ^Nat) {
     for m in nat.mappings { delete(m.allowed) }
     delete(nat.mappings)
+    nat^ = {} // what the endpoint still sends goes nowhere
 }
 
 // Forgets its mappings, as a router that restarts: the next datagram leaves from a new address.
@@ -202,6 +203,7 @@ nat_rebind :: proc(nat: ^Nat) {
 @(private)
 nat_send :: proc(data: rawptr, batch: []Datagram) {
     nat := (^Nat)(data)
+    if nat.sim == nil { return }
     send: for datagram in batch {
         one := [1]Datagram{datagram}
         for &m in nat.mappings {

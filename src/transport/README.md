@@ -32,22 +32,45 @@ stream_send_message(&e, s, bytes); stream_read_message(&e, s, buffer)
   their acknowledgement not. What arrived can be read until nobody reads for 12 s: then `Expired`.
 - **Connecting:** an attempt ends in `Connect_Timeout`, `Unauthorized`, `Protocol`, `Full`, `Absent`
   or `No_Path`. A listener is silent to who lacks its public key, so a caller's text for
-  `Connect_Timeout` should name both causes: it is not running or not reachable, or its key changed.
-- **Handshakes:** Noise IK against a pinned key. With `endpoint_invite(&e, secret)` on one end and
-  `secret` in the connect, Noise NKpsk0. `check(peer, claim)` judges a key the handshake proved, and
-  its verdict comes back sealed in the one answer: `Connected` always means accepted. It must only
-  decide, as a copied handshake can call it again. The accepting end hears `Connected`, and takes
-  data, once the client proved it is no copy. A claim is up to 512 bytes.
+  `Connect_Timeout` should name the causes: it is not running or not reachable, its key changed, or
+  the invitation is used or over.
+- **Handshakes:** Noise IK against a pinned key. `check(peer, claim)` judges a key the handshake
+  proved, and its verdict comes back sealed in the one answer: `Connected` always means accepted. The
+  accepting end asks it again and hears `Connected`, and takes data, once the client proved it is no
+  copy. It must only decide. A claim is up to 512 bytes.
+- **Invitations:** with `endpoint_invite(&e, secret, seconds)` on one end and `secret` in the connect,
+  Noise NKpsk0. It brings one connection, and the one that connects hears it a round trip later than
+  with a key, when nobody else can take it any more.
 - **Flow control and memory:** a reader that stops holds back its stream only. Each stream can always
   hold `stream_bytes` (32 KiB) each way. Those read as fast as the path brings them grow into the rest
-  of `peer_bytes` (20 MiB), the most that one peer can make this end hold in all. A caller that has not
-  proved its key costs nothing, and a copied handshake 7 KiB for 5 s.
+  of `peer_bytes` (20 MiB), the most that one connection can make this end hold in all, and one key
+  has `max_per_key` (8) of them. A caller that has not proved its key costs nothing, and a copied
+  handshake 7 KiB for 5 s. Without memory a connection ends with `Out_Of_Memory`, and what was
+  acknowledged before can still be read.
+- **Moving:** a connection follows its other end to a new address once that end answered there.
 - **Introduction:** a coordinator is an endpoint with `coordinator = true` that both peers connect to.
-  `connection_advertise` gives it the LAN, mapped (`mapping_start`) and IPv6 addresses. Naming its
-  connection in a connect makes it send each peer the other's addresses, and both open their NAT.
+  `connection_advertise` gives it the LAN, mapped (`mapping_start`) and IPv6 addresses, or none, and
+  lets it introduce others to this end: a listener has to call it. Naming its connection in a connect
+  makes it send each peer the other's addresses, and both open their NAT.
   `stats.observed` is the address the other end sees, which replaces a UDP echo.
 - **Extension** is the boundary for replication: `write`, `read` and `resolved` add bytes to the
   datagrams of a connection and hear which arrived.
+
+## What the application has to do
+
+- **Check `event.peer` before serving a stream.** Every connection may open streams, also one that this
+  end opened itself, such as the one to a coordinator.
+- **Claims are not secret for ever.** Who records a handshake and later gets the accepting end's private
+  key reads its claim. Everything after the handshake stays closed to them. Put nothing in a claim
+  that is still worth something then.
+- **An invitation needs a random secret of 32 bytes,** never six digits: anybody with the public key may
+  try, 200 times a second in all. Wrong tries do not end an invitation, or they could end each one.
+- **A recorded handshake or Check breaks the silence.** Who recorded one and sends it again gets an
+  answer, and so learns that the listener is still there, but no connection. Telling an old one from
+  a new one would take a clock that both ends agree on, or a memory of all that ever came.
+- **Bytes are wiped** from streams, waiting messages and claims when their memory is given back. What a
+  datagram brought stays in the receive buffers until others come, or `endpoint_destroy`.
+- Somebody who can hold back datagrams on the path can end a connection. Who can only add some cannot.
 
 ## Sources
 

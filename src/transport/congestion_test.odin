@@ -46,6 +46,8 @@ load_run :: proc(t: ^testing.T, load: Load) -> (result: Load_Result) {
     world_conditions(&w, {latency = load.rtt/2, loss = f32(load.loss), jitter = load.jitter, bandwidth = bandwidth, queue = load.queue})
     sender, receiver := w.endpoints[1], w.endpoints[0]
     c, _, _ := world_connect(t, &w)
+    // No counter is skipped, as that is random and would change which datagrams the network loses.
+    for e in w.endpoints { e.slots[0].peer.skip = max(u64) }
     bulk, _ := stream_open(sender, c)
     small, _ := stream_open(sender, c)
     chunk := make([]u8, 256 << 10)

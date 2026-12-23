@@ -28,6 +28,7 @@ Disconnect_Reason :: enum u8 {
     Incomplete,      // while closing, what one end had accepted found no reader for too long
     Aborted,         // the other end gave up the connection with endpoint_abort or endpoint_destroy
     Protocol_Error,  // the other end sent what cannot be parsed
+    Out_Of_Memory,   // of one end: what came or went had no place
     // Of an attempt to connect:
     Connect_Timeout, // nobody answered, which is all that a wrong key or secret gets
     Unauthorized,    // the other end refused the key or claim of this one
@@ -78,6 +79,7 @@ Endpoint_Desc :: struct {
     coordinator: bool,    // introduces the peers connected to it to each other
     extension: Extension,
     max_connections: int, // 64
+    max_per_key: int,     // of those, how many who connects may have with the same key; 8
     max_streams: int,     // that each end of a connection may have open; 32
     // What a stream may always hold each way, whatever others do, and so the largest message with the
     // four bytes of its size. A power of two from 4 KiB; 32 KiB.
@@ -116,19 +118,27 @@ Slot :: struct {
     expired: u32, // the last generation of which something was not read in time
 }
 
+@(private)
+Invitation :: struct {
+    secret: Key, // zero without one
+    id: u32,     // of the last one there was
+    seconds, expires: f64, // seconds counts from the next update
+}
+
 Endpoint :: struct {
     desc: Endpoint_Desc,
     allocator: runtime.Allocator,
     now: f64,
     updates: u64,
     protocol: u64,
-    secret: Key, // of the invitation, zero without one
+    invitation: Invitation,
     guard: Guard,
     slots: []Slot,
+    peers: int,
     events: [dynamic]Event,
     claims: [dynamic][]u8, // of the events
     stats: Endpoint_Stats,
-    busy: bool, // the last update left datagrams to receive
+    received: int, // datagrams, by the last update
     incoming: [][PACKET_BYTES]u8,
     outgoing: [][PACKET_BYTES]u8,
     batch: [BATCH]Datagram,
@@ -140,13 +150,14 @@ endpoint_init :: proc(e: ^Endpoint, desc: Endpoint_Desc) -> bool {
     e^ = {desc = desc}
     d := &e.desc
     if d.max_connections == 0 { d.max_connections = 64 }
+    if d.max_per_key == 0 { d.max_per_key = 8 }
     if d.max_streams == 0 { d.max_streams = 32 }
     if d.stream_bytes == 0 { d.stream_bytes = 32 << 10 }
     if d.peer_bytes == 0 { d.peer_bytes = 20 << 20 }
     if d.timeout == 0 { d.timeout = 12 }
     if d.connect_timeout == 0 { d.connect_timeout = 5 }
     if d.keepalive == 0 { d.keepalive = 20 }
-    if d.transport.send == nil || d.max_connections < 0 || d.max_connections > 1 << 16 ||
+    if d.transport.send == nil || d.max_connections < 0 || d.max_connections > 1 << 16 || d.max_per_key < 0 ||
        d.max_streams < 0 || d.max_streams > 1 << 16 || d.stream_bytes < 4 << 10 || d.stream_bytes > 1 << 28 ||
        !math.is_power_of_two(d.stream_bytes) || peer_pool(d) < 0 ||
        !(d.timeout > 0) || !(d.connect_timeout > 0) || !(d.keepalive > 0) ||
@@ -178,8 +189,8 @@ endpoint_destroy :: proc(e: ^Endpoint) {
     delete(e.events)
     delete(e.claims)
     delete(e.slots, e.allocator)
-    delete(e.incoming, e.allocator)
-    delete(e.outgoing, e.allocator)
+    wipe(slice.to_bytes(e.incoming), e.allocator)
+    wipe(slice.to_bytes(e.outgoing), e.allocator)
     crypto.zero_explicit(e, size_of(Endpoint))
 }
 
@@ -194,19 +205,35 @@ peer_pool :: proc(d: ^Endpoint_Desc) -> int {
 @(private)
 events_clear :: proc(e: ^Endpoint) {
     clear(&e.events)
-    for claim in e.claims { delete(claim, e.allocator) }
+    for claim in e.claims { wipe(claim, e.allocator) }
     clear(&e.claims)
 }
 
-// Whoever knows the secret and the public key of this endpoint may connect without a known identity,
-// until the next call. Zero ends the invitation; connections made with it go on.
-endpoint_invite :: proc(e: ^Endpoint, secret: Key) { e.secret = secret }
+// Frees what held bytes of the applications, and leaves none behind.
+@(private)
+wipe :: proc(bytes: []u8, allocator: runtime.Allocator) {
+    crypto.zero_explicit(raw_data(bytes), len(bytes))
+    delete(bytes, allocator)
+}
+
+// One connection may come from whoever knows the secret and the public key of this endpoint, without a
+// known identity. The invitation ends with it, after the seconds, or with the next call; zero only ends
+// the one there is. The connection made with it goes on. The secret has to be random, as from key_pair:
+// this end tries up to HANDSHAKE_RATE a second for whoever knows its public key, so six digits do not hold.
+// There is no limit of wrong tries that would end the invitation, since anybody could use it up.
+endpoint_invite :: proc(e: ^Endpoint, secret: Key, seconds := 300.0) {
+    e.invitation = {secret = secret, id = max(e.invitation.id+1, 1), seconds = seconds}
+}
 
 // Receives, reports and sends. now is in seconds and does not go back.
 endpoint_update :: proc(e: ^Endpoint, now: f64) -> []Event {
     e.now = max(e.now, now)
     e.updates += 1
     events_clear(e)
+    if i := &e.invitation; i.secret != {} {
+        if i.seconds > 0 { i.expires, i.seconds = e.now+i.seconds, 0 }
+        if e.now >= i.expires { endpoint_invite(e, {}) }
+    }
     received := 0
     for received < RECEIVE_LIMIT {
         batch: [BATCH]Datagram
@@ -216,10 +243,11 @@ endpoint_update :: proc(e: ^Endpoint, now: f64) -> []Event {
         received += count
         if count < len(batch) { break }
     }
-    e.busy = received == RECEIVE_LIMIT
+    e.received = received
     e.stats.connections = 0
     for slot in e.slots {
         if slot.peer == nil || !peer_service(slot.peer) { continue }
+        if slot.peer.starved && (slot.peer.state == .Connected || slot.peer.state == .Closing) { peer_fail(slot.peer, .Out_Of_Memory) }
         if slot.peer.state == .Connected || slot.peer.state == .Closing { e.stats.connections += 1 }
         peer_send(slot.peer)
     }
@@ -230,7 +258,7 @@ endpoint_update :: proc(e: ^Endpoint, now: f64) -> []Event {
 // Seconds after the last update until the next one has something to do, unless a datagram comes
 // first. Zero after writing something that may go now.
 endpoint_due :: proc(e: ^Endpoint) -> f64 {
-    if e.busy { return 0 }
+    if e.received == RECEIVE_LIMIT { return 0 }
     due := e.now+e.desc.keepalive
     for slot in e.slots { if slot.peer != nil { due = min(due, peer_due(slot.peer)) } }
     return max(due-e.now, 0)
@@ -282,7 +310,7 @@ peer_from :: proc(e: ^Endpoint, c: Connection) -> ^Peer {
     index := int(u32(c))
     if index >= len(e.slots) { return nil }
     p := e.slots[index].peer
-    return p if p != nil && peer_handle(p) == c && p.state != .Confirming else nil
+    return p if p != nil && peer_handle(p) == c && (p.state != .Confirming || p.opened) else nil
 }
 
 // A peer with a handshake in a free slot. When none is free, one gives way that has ended with nothing
@@ -300,9 +328,11 @@ peer_make :: proc(e: ^Endpoint) -> ^Peer {
         if !free { return nil }
         peer_free(e.slots[index].peer)
     }
+    if !events_reserve(e, 1) { return nil }
     slot := &e.slots[index]
     p := new(Peer, e.allocator)
     if p == nil { return nil }
+    e.peers += 1
     slot.generation += 1
     slot.peer = p
     p.endpoint, p.index, p.generation = e, u32(index), slot.generation

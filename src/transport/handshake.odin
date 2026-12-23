@@ -7,9 +7,14 @@ import "core:slice"
 
 // The opener sends the same Initiate to every address it was given or a coordinator told it, each
 // HANDSHAKE_INTERVAL, and the first Response that opens is the connection. The accepting end
-// answers nothing to an Initiate it cannot open. While it is busy it answers a Retry with a cookie
-// for the address, which the next Initiate brings back. Its connection waits, Confirming, for the
-// first datagram under its keys, and repeats the Response to every copy of the Initiate until then.
+// answers nothing to an Initiate it cannot open. When it needs to know that an address is real it
+// answers a Retry with a cookie for it, which goes back in a copy of the same Initiate. Its connection
+// waits, Confirming, for the first datagram under its keys, and repeats the Response to every copy of
+// the Initiate from that address until then.
+//
+// The opener waits too, Confirming, when it has only been told of an invitation, which another may
+// take first, or when the Response came from an address it never asked. It sends a Challenge, and is
+// connected once the Echo shows that the other end took it and is where the Response came from.
 
 @(private) HANDSHAKE_INTERVAL :: 0.2
 @(private) CANDIDATES :: 16
@@ -26,14 +31,16 @@ Handshake :: struct {
     coordinator: Connection,
     candidates: [CANDIDATES]Address,
     candidate_count: int,
+    given: int, // of the candidates, those the application named; a coordinator named the rest
     denied: Disconnect_Reason, // why one refused, should nobody accept
     introduced: bool, // the coordinator said where the peer is
-    stamp, cookie: u64,
-    retried: bool, // in this interval
+    retried: bit_set[0..<CANDIDATES], // in this interval
     // The Initiate, or the Response at the accepting end; ephemeral is of the Initiate.
     message: [PACKET_BYTES]u8,
     size: int,
     ephemeral: Key,
+    // Accepting end
+    invitation: u32, // the one it came with, zero for a key
 }
 
 Connect_Desc :: struct {
@@ -61,10 +68,13 @@ endpoint_connect :: proc(e: ^Endpoint, desc: Connect_Desc) -> (Connection, Error
     if p == nil { return 0, .Full }
     p.state, p.opened, p.key = .Connecting, true, peer
     h := p.handshake
+    // The slot is part of it, so that an answer finds the attempt without a search.
     crypto.rand_bytes(([^]u8)(&p.salt)[:8])
+    p.salt = p.salt &~ 0xffff | u64(p.index)
     h.secret, h.invited, h.coordinator = desc.secret, desc.secret != {}, desc.coordinator
     h.claim_size = copy(h.claim[:], desc.claim)
     for address in desc.addresses { candidate_add(h, address) }
+    h.given = h.candidate_count
     if h.candidate_count == 0 && h.coordinator == 0 || !initiate_write(p) {
         peer_free(p)
         return 0, .Invalid
@@ -80,7 +90,14 @@ candidate_add :: proc(h: ^Handshake, address: Address) {
     h.candidate_count += 1
 }
 
-// A new Initiate, with the cookie there is and an ephemeral key of its own.
+// The Initiate, still without a cookie.
+//
+// The handshake covers what is before the stamp and the cookie, and they are covered by the MAC alone.
+// So a Retry changes neither the ephemeral key nor the ciphertext, which would let a forged one make
+// the answer to the Initiate before it useless. That is sound: the cookie is no part of what the two
+// ends agree on. It says to the accepting end, which made it, that this address got its Retry, and who
+// changes it, which takes the public key, only makes it wrong. Every copy is the same handshake
+// message, so no key and nonce seal two texts.
 @(private)
 initiate_write :: proc(p: ^Peer) -> bool {
     e, h := p.endpoint, p.handshake
@@ -88,10 +105,8 @@ initiate_write :: proc(p: ^Peer) -> bool {
     put_u8(&w, u8(Packet.Invited if h.invited else Packet.Initiate))
     put_u64(&w, p.salt)
     put_u64(&w, e.protocol)
-    put_u64(&w, h.stamp)
-    put_u64(&w, h.cookie)
-    noise.handshake_reset(&h.noise)
-    if !noise_begin(&h.noise, true, h.message[:INITIATE_HEADER], &e.desc.identity, &p.key, &h.secret) { return false }
+    w.used = INITIATE_HEADER
+    if !noise_begin(&h.noise, true, h.message[:PROLOGUE_BYTES], &e.desc.identity, &p.key, &h.secret) { return false }
     payload: [SETUP_BYTES+CLAIM_BYTES]u8
     body := Writer{buffer = payload[:]}
     put_setup(&body, p)
@@ -99,12 +114,21 @@ initiate_write :: proc(p: ^Peer) -> bool {
     message, status := noise.handshake_write_message(&h.noise, payload[:body.used],
         h.message[w.used:][:KEY_BYTES+(0 if h.invited else KEY_BYTES+TAG_BYTES)+body.used+TAG_BYTES])
     if status != .Handshake_Pending { return false }
-    w.used += len(message)
-    key := mac_key(p.key)
-    mac := mac_of(&key, h.message[:w.used])
-    put_bytes(&w, mac[:])
-    h.size = w.used
+    h.size = w.used+len(message)+MAC_BYTES
+    initiate_seal(p, 0, 0)
     return true
+}
+
+@(private)
+initiate_seal :: proc(p: ^Peer, stamp, cookie: u64) {
+    message := p.handshake.message[:p.handshake.size]
+    w := Writer{buffer = message, used = PROLOGUE_BYTES}
+    put_u64(&w, stamp)
+    put_u64(&w, cookie)
+    key := mac_key(p.key)
+    w.used = len(message)-MAC_BYTES
+    mac := mac_of(&key, message[:w.used])
+    put_bytes(&w, mac[:])
 }
 
 @(private)
@@ -133,13 +157,14 @@ handshake_service :: proc(p: ^Peer) -> bool {
     if h.started < 0 { h.started, h.next = e.now, e.now }
     if e.now-h.started >= e.desc.connect_timeout {
         // The application never heard of one that did not prove itself.
-        if p.state == .Confirming { peer_free(p); return false }
+        if p.state == .Confirming && !p.opened { peer_free(p); return false }
         peer_drop(p, h.denied if h.denied != .None else .No_Path if h.introduced else .Connect_Timeout)
         return false
     }
-    if p.state == .Connecting && e.now >= h.next {
+    if p.opened && e.now >= h.next {
         h.next = e.now+HANDSHAKE_INTERVAL
-        h.retried = false
+        if p.state == .Confirming { challenge_send(p, p.address, 0); return true }
+        h.retried = {}
         introduction_ask(p)
         initiate_send(p)
     }
@@ -151,7 +176,7 @@ handshake_due :: proc(p: ^Peer) -> f64 {
     h := p.handshake
     if h.started < 0 { return 0 }
     end := h.started+p.endpoint.desc.connect_timeout
-    return min(h.next, end) if p.state == .Connecting else end
+    return min(h.next, end) if p.opened else end
 }
 
 @(private)
@@ -161,26 +186,33 @@ handshake_receive :: proc(e: ^Endpoint, packet: Packet, bytes: []u8, from: Addre
         return
     }
     if len(bytes) < 9 { e.stats.invalid += 1; return }
-    salt := endian.unchecked_get_u64le(bytes[1:])
-    for slot in e.slots {
-        p := slot.peer
-        if p == nil || p.state != .Connecting || p.salt != salt { continue }
-        h := p.handshake
-        if packet == .Response { response_receive(p, bytes, from); return }
-        // Nothing proves these two: they only count from an address that was asked.
-        if !slice.contains(h.candidates[:h.candidate_count], from) { break }
-        r := Reader{rest = bytes[9:]}
-        if packet == .Denied {
-            if reason := take_u8(&r); !r.failed && reason <= u8(max(Disconnect_Reason)) { h.denied = Disconnect_Reason(reason) }
-            return
-        }
-        stamp, cookie := take_u64(&r), take_u64(&r)
-        if r.failed || h.retried { return }
-        h.stamp, h.cookie, h.retried = stamp, cookie, true
-        if initiate_write(p) { send_copy(e, from, h.message[:h.size]) }
+    p := peer_salted(e, endian.unchecked_get_u64le(bytes[1:]))
+    if p == nil || p.state != .Connecting { e.stats.invalid += 1; return }
+    if packet == .Response { response_receive(p, bytes, from); return }
+    h := p.handshake
+    // Nothing proves these two: they only count from an address that was asked, and each candidate has
+    // its own answer, so one that lies stands in the way of no other.
+    asked, found := slice.linear_search(h.candidates[:h.candidate_count], from)
+    if !found { e.stats.invalid += 1; return }
+    r := Reader{rest = bytes[9:]}
+    if packet == .Denied {
+        if len(r.rest) == 0 { h.denied = .Protocol } else { e.stats.invalid += 1 }
         return
     }
-    e.stats.invalid += 1
+    stamp, cookie := take_u64(&r), take_u64(&r)
+    if r.failed || asked in h.retried { return }
+    h.retried += {asked}
+    initiate_seal(p, stamp, cookie)
+    send_copy(e, from, h.message[:h.size])
+    initiate_seal(p, 0, 0)
+}
+
+// The connection or attempt this end opened with this salt.
+@(private)
+peer_salted :: proc(e: ^Endpoint, salt: u64) -> ^Peer {
+    index := int(salt & 0xffff)
+    p := e.slots[index].peer if index < len(e.slots) else nil
+    return p if p != nil && p.opened && p.salt == salt else nil
 }
 
 @(private)
@@ -201,9 +233,28 @@ response_receive :: proc(p: ^Peer, bytes: []u8, from: Address) {
     take_setup(&r, p)
     p.observed = take_address(&r)
     p.address = from
-    handshake_free(p)
-    if !peer_connected(p, nil) { return }
+    if !peer_begin(p) { peer_drop(p, .Out_Of_Memory); return }
+    if h.invited || !slice.contains(h.candidates[:h.candidate_count], from) {
+        p.state, h.next = .Confirming, e.now
+        return
+    }
+    if !peer_connected(p, nil) { peer_drop(p, .Out_Of_Memory); return }
     p.ping = true // the other end waits for a datagram under the keys
+}
+
+// The first frame of a datagram for an opener that waits. Anything else waits with it: the other end
+// sends it again.
+@(private)
+echo_confirms :: proc(p: ^Peer, body: []u8) -> bool {
+    r := Reader{rest = body}
+    if take_u8(&r) != 0 {
+        take_bytes(&r, 6)
+        take_bytes(&r, int(take_u16(&r)))
+    }
+    if Frame(take_u8(&r)) != .Echo || !echo_proves(p, take_bytes(&r, PROOF_BYTES), p.address) { return false }
+    if !peer_connected(p, nil) { peer_drop(p, .Out_Of_Memory); return false }
+    p.elsewhere = {}
+    return true
 }
 
 @(private)
@@ -217,12 +268,12 @@ retry_send :: proc(e: ^Endpoint, to: Address, salt: u64) {
     transport_send(e, to, w.used)
 }
 
+// It speaks another protocol.
 @(private)
-denied_send :: proc(e: ^Endpoint, to: Address, salt: u64, reason: Disconnect_Reason) {
+denied_send :: proc(e: ^Endpoint, to: Address, salt: u64) {
     w := Writer{buffer = outgoing(e)}
     put_u8(&w, u8(Packet.Denied))
     put_u64(&w, salt)
-    put_u8(&w, u8(reason))
     transport_send(e, to, w.used)
 }
 
@@ -231,7 +282,7 @@ initiate_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     g := &e.guard
     invited := Packet(bytes[0]) == .Invited
     least := INITIATE_LEAST if invited else INITIATE_LEAST+KEY_BYTES+TAG_BYTES
-    if e.desc.authorize.check == nil || invited && e.secret == {} || len(bytes) < least || len(bytes) > least+CLAIM_BYTES {
+    if e.desc.authorize.check == nil || invited && e.invitation.secret == {} || len(bytes) < least || len(bytes) > least+CLAIM_BYTES {
         e.stats.invalid += 1
         return
     }
@@ -241,29 +292,34 @@ initiate_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     salt, protocol, stamp, cookie := take_u64(&r), take_u64(&r), take_u64(&r), take_u64(&r)
     // Who does not know the public key of this end does not learn that it is here.
     if crypto.compare_constant_time(mac[:], bytes[len(body):]) != 1 { e.stats.invalid += 1; return }
-    if protocol != e.protocol { denied_send(e, from, salt, .Protocol); return }
+    if protocol != e.protocol { denied_send(e, from, salt); return }
+    now := u64(e.now*1000)+1
+    proven := stamp != 0 && stamp <= now && now-stamp <= COOKIE_SECONDS*1000 && cookie == address_hash(g, from, salt, stamp)
+    // Anybody can write any address in a datagram, so what comes without a cookie is held against its
+    // address only until it returns one.
+    spent := failed_spent(g, from, e.now, proven)
+    if spent && proven { e.stats.deferred += 1; return }
+    if !proven && (spent || e.now < g.busy_until) { retry_send(e, from, salt); return }
     ephemeral := (^Key)(&bytes[INITIATE_HEADER])^
     for slot in e.slots {
         p := slot.peer
-        if p != nil && p.state == .Confirming && p.handshake.ephemeral == ephemeral {
-            send_copy(e, from, p.handshake.message[:p.handshake.size])
-            return
-        }
+        if p == nil || p.state != .Confirming || p.opened || p.handshake.ephemeral != ephemeral { continue }
+        if p.address == from { send_copy(e, from, p.handshake.message[:p.handshake.size]); return }
+        // Each address has keys of its own, so whoever uses them got the Response there. A copy from
+        // another one costs a slot only when it is real.
+        if !proven { retry_send(e, from, salt); return }
     }
-    now := u64(e.now*1000)+1
-    returned := stamp != 0 && stamp <= now && now-stamp <= COOKIE_SECONDS*1000 && cookie == address_hash(g, from, salt, stamp)
-    if e.now < g.busy_until && !returned { retry_send(e, from, salt); return }
-    if !handshake_allowed(g, from, e.now) { e.stats.deferred += 1; return }
+    if !handshake_allowed(g, e.now) { e.stats.deferred += 1; return }
 
     state: noise.Handshake_State
     defer noise.handshake_reset(&state)
     payload: [SETUP_BYTES+CLAIM_BYTES]u8
-    if !noise_begin(&state, false, bytes[:INITIATE_HEADER], &e.desc.identity, nil, &e.secret) { return }
+    defer crypto.zero_explicit(&payload, size_of(payload))
+    if !noise_begin(&state, false, bytes[:PROLOGUE_BYTES], &e.desc.identity, nil, &e.invitation.secret) { return }
     plain, status := noise.handshake_read_message(&state, body[INITIATE_HEADER:], payload[:])
     if status != .Handshake_Pending {
         // No answer tells a guesser that it guessed wrong.
-        record := failed_record(g, from, e.now)
-        record.due = max(record.due, e.now)+FAILED_INTERVAL
+        failed_charge(g, from, e.now, proven)
         e.stats.invalid += 1
         return
     }
@@ -275,8 +331,9 @@ initiate_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     p: ^Peer
     if a := e.desc.authorize; !a.check(a.data, peer, claim) {
         verdict = .Unauthorized
+        failed_charge(g, from, e.now, proven)
     } else {
-        p = peer_make(e)
+        p = peer_make(e) if key_has_room(e, peer) else nil
         if p == nil { verdict = .Full }
     }
 
@@ -301,47 +358,84 @@ initiate_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
         p.state, p.address, p.salt, p.key = .Confirming, from, salt, peer
         take_setup(&setup, p)
         h.started, h.ephemeral = e.now, ephemeral
+        h.invitation = e.invitation.id if invited else 0
         h.claim_size = copy(h.claim[:], claim)
         h.size = copy(h.message[:], message[:])
     }
     send_copy(e, from, message[:])
 }
 
-// The other end holds the keys: it is who its handshake says, and not a copy of it. False without
-// memory for it.
+// The other end holds the keys: it is who its handshake says, and not a copy of it. What allowed it may
+// have been withdrawn since, and an invitation brings one connection. False: it is gone, and nobody
+// heard of it.
 @(private)
 handshake_confirm :: proc(p: ^Peer) -> bool {
     e, h := p.endpoint, p.handshake
-    claim, _ := slice.clone(h.claim[:h.claim_size], e.allocator)
-    append(&e.claims, claim)
-    handshake_free(p)
-    return peer_connected(p, claim)
+    claim := h.claim[:h.claim_size]
+    a := e.desc.authorize
+    if h.invitation != 0 && h.invitation != e.invitation.id || !a.check(a.data, p.key, claim) || !key_has_room(e, p.key) ||
+       reserve(&e.claims, len(e.claims)+1) != nil { peer_free(p); return false }
+    kept, err := slice.clone(claim, e.allocator)
+    if err != nil { peer_free(p); return false }
+    append(&e.claims, kept)
+    invited := h.invitation != 0
+    if !peer_begin(p) || !peer_connected(p, kept) { peer_free(p); return false }
+    if invited { endpoint_invite(e, {}) }
+    return true
+}
+
+// Whether one more connection may come with this key. Those of an invitation have none, and each was
+// invited.
+@(private)
+key_has_room :: proc(e: ^Endpoint, key: Key) -> bool {
+    if key == {} { return true }
+    count := 0
+    for slot in e.slots {
+        p := slot.peer
+        if p == nil || p.opened || p.key != key || p.state == .Confirming || p.state == .Ended && !peer_unread(p) { continue }
+        count += 1
+    }
+    return count < e.desc.max_per_key
+}
+
+// From here on it can send and receive.
+@(private)
+peer_begin :: proc(p: ^Peer) -> bool {
+    e := p.endpoint
+    p.sent = new([SENT_WINDOW]Sent, e.allocator)
+    if p.sent == nil { return false }
+    p.last_receive, p.last_send, p.last_asked, p.token_time = e.now, e.now, e.now, e.now
+    p.streams_allowed = u32(e.desc.max_streams)
+    p.skip = skip_next(0)
+    congestion_init(p)
+    return true
 }
 
 @(private)
 peer_connected :: proc(p: ^Peer, claim: []u8) -> bool {
-    e := p.endpoint
-    p.sent = new([SENT_WINDOW]Sent, e.allocator)
-    if p.sent == nil { peer_free(p); return false }
+    if !event_push(p, {kind = .Connected, peer = p.key, data = claim}) { return false }
     p.state, p.quiet = .Connected, QUIET
-    p.last_receive, p.last_send, p.last_asked, p.token_time = e.now, e.now, e.now, e.now
-    p.streams_allowed = u32(e.desc.max_streams)
-    congestion_init(p)
-    event_push(p, {kind = .Connected, peer = p.key, data = claim})
+    handshake_free(p)
     return true
 }
 
 // An end that restarted has forgotten its connections, and it says nothing about a datagram it cannot
-// open. The opener of a connection that gets no answers sends a Check, which names it. Both this and
-// the answer, an Unknown, end in a MAC that takes the public key of the accepting end, so a stranger
-// does not learn that anyone is there. Somebody on the path could forge an Unknown: it only ends a
-// connection that stays silent.
+// open. The opener of a connection that gets no answers sends a Check, which names it and the slot it
+// had there. Both this and the answer, an Unknown, end in a MAC that takes the public key of the
+// accepting end, so a stranger does not learn that anyone is there. The Unknown returns the nonce of
+// the Check, so only somebody on the path can forge one, and it only ends a connection that stays
+// silent.
+@(private) CHECK_BYTES :: 1+8+8+2+MAC_BYTES
+@(private) UNKNOWN_BYTES :: 1+8+8+MAC_BYTES
+
 @(private)
-check_send :: proc(e: ^Endpoint, to: Address, packet: Packet, salt: u64, key: Key) {
+check_send :: proc(e: ^Endpoint, to: Address, packet: Packet, salt, nonce: u64, key: Key, slot: u16 = 0) {
     key := key
     w := Writer{buffer = outgoing(e)}
     put_u8(&w, u8(packet))
     put_u64(&w, salt)
+    put_u64(&w, nonce)
+    if packet == .Check { put_u16(&w, slot) }
     mac := mac_of(&key, w.buffer[:w.used])
     put_bytes(&w, mac[:])
     transport_send(e, to, w.used)
@@ -349,18 +443,20 @@ check_send :: proc(e: ^Endpoint, to: Address, packet: Packet, salt: u64, key: Ke
 
 @(private)
 check_receive :: proc(e: ^Endpoint, packet: Packet, bytes: []u8, from: Address) {
-    if len(bytes) != 9+MAC_BYTES { e.stats.invalid += 1; return }
-    salt := endian.unchecked_get_u64le(bytes[1:])
-    named: ^Peer
-    for slot in e.slots {
-        if p := slot.peer; p != nil && p.salt == salt && p.opened == (packet == .Unknown) { named = p; break }
-    }
-    if packet == .Unknown && named == nil { return }
+    if len(bytes) != (CHECK_BYTES if packet == .Check else UNKNOWN_BYTES) { e.stats.invalid += 1; return }
+    r := Reader{rest = bytes[1:]}
+    salt, nonce := take_u64(&r), take_u64(&r)
+    named := peer_salted(e, salt)
+    if packet == .Unknown && (named == nil || named.probes < CHECK_PROBES || named.check != nonce || named.address != from) { e.stats.invalid += 1; return }
     key := e.guard.mac if packet == .Check else mac_key(named.key)
-    mac := mac_of(&key, bytes[:9])
-    if crypto.compare_constant_time(mac[:], bytes[9:]) != 1 { e.stats.invalid += 1; return }
+    body := bytes[:len(bytes)-MAC_BYTES]
+    mac := mac_of(&key, body)
+    if crypto.compare_constant_time(mac[:], bytes[len(body):]) != 1 { e.stats.invalid += 1; return }
     if packet == .Check {
-        if e.desc.authorize.check != nil && (named == nil || named.state == .Ended && !named.lingers) { check_send(e, from, .Unknown, salt, key) }
+        index := int(take_u16(&r))
+        p := e.slots[index].peer if index < len(e.slots) else nil
+        known := p != nil && !p.opened && p.salt == salt && (p.state != .Ended || p.lingers)
+        if e.desc.authorize.check != nil && !known { check_send(e, from, .Unknown, salt, nonce, key) }
         return
     }
     #partial switch named.state {

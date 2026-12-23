@@ -6,12 +6,17 @@ package transport
 // cannot stand for either peer, whose keys the two check.
 
 @(private) ADDRESSES :: 6
+@(private) INTRODUCTIONS :: 8 // different ones that a peer may ask for in INTRODUCTION_INTERVAL
+@(private) INTRODUCTION_INTERVAL :: 0.2
 
 @(private)
 Address_List :: struct {
     items: [ADDRESSES]Address,
     count: int,
 }
+
+@(private)
+Introduction :: struct { key: Key, time: f64 }
 
 @(private)
 put_addresses :: proc(w: ^Writer, list: ^Address_List) {
@@ -28,15 +33,17 @@ take_addresses :: proc(r: ^Reader, list: ^Address_List) -> bool {
     return !r.failed
 }
 
-// Tells a coordinator, over the connection to it, where else this endpoint can be reached: on its
-// network, by a port its router maps, by IPv6. At most ADDRESSES; again when they change.
+// Makes the other end of this connection a coordinator for this one, and tells it where else this endpoint
+// can be reached: on its network, by a port its router maps, by IPv6. At most ADDRESSES, or none; again when
+// they change. From then on this endpoint sends a datagram to each address of a peer that asks for it
+// there, which lets that peer in through a NAT.
 connection_advertise :: proc(e: ^Endpoint, c: Connection, addresses: []Address) -> Error {
     p := peer_from(e, c)
     if p == nil || p.state != .Connected { return .Gone }
     if len(addresses) > ADDRESSES { return .Too_Large }
     p.advertised = {count = len(addresses)}
     copy(p.advertised.items[:], addresses)
-    p.addresses_due = true
+    p.addresses_due, p.introduces = true, true
     return nil
 }
 
@@ -55,7 +62,16 @@ introduction_ask :: proc(p: ^Peer) {
 @(private)
 introduce :: proc(p: ^Peer, key: Key) {
     e := p.endpoint
-    if !e.desc.coordinator || p.key == {} || p.state != .Connected { return }
+    if !e.desc.coordinator || p.key == {} || key == {} || p.state != .Connected { return }
+    // Each one makes this end send to two peers, and those to addresses that others chose.
+    place: ^Introduction
+    for &last in p.introductions {
+        recent := e.now-last.time < INTRODUCTION_INTERVAL && last.key != {}
+        if recent && last.key == key { return }
+        if !recent && (place == nil || last.key == key) { place = &last }
+    }
+    if place == nil { return }
+    place^ = {key, e.now}
     found := false
     for slot in e.slots {
         q := slot.peer
@@ -82,7 +98,7 @@ introduction_send :: proc(p, q: ^Peer, absent := Key{}) {
     datagram_send(p, &w, false)
 }
 
-// Only the end that chose the coordinator listens to it.
+// It counts from the coordinator that an attempt names, and from one that this end told its addresses.
 @(private)
 introduced :: proc(p: ^Peer, r: ^Reader) -> bool {
     e := p.endpoint
@@ -92,7 +108,6 @@ introduced :: proc(p: ^Peer, r: ^Reader) -> bool {
     list: Address_List
     take_addresses(r, &list) or_return
     if r.failed { return false }
-    if !p.opened { return true }
     for slot in e.slots {
         q := slot.peer
         if q == nil || q.state != .Connecting || q.key != key || q.handshake.coordinator != peer_handle(p) { continue }
@@ -100,12 +115,15 @@ introduced :: proc(p: ^Peer, r: ^Reader) -> bool {
         if seen.kind == .None { h.denied = .Absent; continue }
         if h.denied == .Absent { h.denied = .None }
         h.introduced = true
-        before := h.candidate_count
+        // What it says now takes the place of what it said before.
+        before := h.candidates
+        h.candidate_count = h.given
         candidate_add(h, seen)
         for address in list.items[:list.count] { candidate_add(h, address) }
-        if h.candidate_count > before { initiate_send(q) }
+        for &old in h.candidates[h.candidate_count:] { old = {} }
+        if h.candidates != before { h.next = e.now }
     }
-    if e.desc.authorize.check == nil { return true }
+    if !p.introduces || e.desc.authorize.check == nil { return true }
     punch := [1]u8{u8(Packet.Punch)}
     if seen.kind != .None { send_copy(e, seen, punch[:]) }
     for address in list.items[:list.count] { if address.kind != .None { send_copy(e, address, punch[:]) } }

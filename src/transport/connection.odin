@@ -5,8 +5,15 @@ import "core:crypto"
 import "core:encoding/endian"
 
 // One end of a connection. A datagram names the slot of the connection at its receiver, so the
-// connection follows the other end to a new address: the first datagram from there that opens
-// under its key and is newer than any before moves it, and one replayed from elsewhere moves nothing.
+// connection follows the other end to a new address. What comes from there proves nothing about it, as
+// anybody can copy a datagram, or write another's address in it. Each newest one is answered with a
+// Challenge, a stamp and a cookie of that address, which takes less than three times its bytes, and all
+// else goes on to the old address. The Echo with both moves the connection, unless the old address has
+// brought as new a datagram as the one that was answered: then the other end is still there, and what
+// came from elsewhere was a copy. See RFC 9000, 8.2 and 9.3.
+//
+// An end that acknowledges what it never saw would make the other send ever faster, to wherever that
+// goes. So now and then a counter is skipped, and who acknowledges it ends the connection: RFC 9000, 21.4.
 
 @(private) RECORD_WINDOW :: SENT_WINDOW-256 // past this only acknowledgements and probes go
 @(private) ACK_DELAY :: 0.025
@@ -21,6 +28,9 @@ import "core:encoding/endian"
 @(private) BUSY_QUIET :: 2.0 // the longest silence while a stream is open
 @(private) PACE_BURST :: 1.0/60 // seconds of the rate a connection may send at once
 @(private) NOTHING :: max(u64)
+@(private) SKIP_FIRST :: 64 // datagrams within which the first counter is skipped, and then twice as many
+@(private) SKIP_MOST :: SENT_WINDOW // each time, up to these
+@(private) RECORDS_MOST :: 2*CHUNKS_MOST+8 // of a datagram
 @(private) MESSAGE_QUEUE :: 64 << 10
 
 MESSAGE_BYTES :: 1024 // the largest message outside a stream
@@ -44,7 +54,8 @@ Record :: struct {
 }
 
 // Quiet: only an acknowledgement, which nobody waits for.
-@(private) Sent_State :: enum u8 { Flight, Acked, Lost, Quiet }
+// Skipped: no datagram had this counter.
+@(private) Sent_State :: enum u8 { Flight, Acked, Lost, Quiet, Skipped }
 
 @(private)
 Sent :: struct {
@@ -70,6 +81,10 @@ Peer :: struct {
     key: Key,
     salt: u64, // of the handshake, which names the connection to who restarted
     address, observed: Address,
+    elsewhere: Address, // challenged last
+    here: u64, // the newest datagram that came from address
+    echo: [PROOF_BYTES]u8, // of the last Challenge, which waits to go back
+    echo_due: bool,
     secure: Secure,
     handshake: ^Handshake, // until confirmed
     stats: Connection_Stats,
@@ -80,6 +95,7 @@ Peer :: struct {
     bits: Arrivals,
     late: u32, // taken late without being acknowledged: the first of bits
     newest_time, last_receive: f64,
+    starved: bool, // there was no memory for what has to be kept, and the connection fails
     last_arrival: u64, // the datagram that arrived last, which the other end measures by
     last_arrival_time: f64,
     // Of what came late, the oldest that the datagrams from late_from on cover, and the same for
@@ -95,6 +111,7 @@ Peer :: struct {
 
     // Sending
     counter, tail: u64, // the next datagram, and the oldest not settled
+    skip: u64, // the next counter that no datagram gets
     kept: u64, // the oldest whose records are there
     largest_acked: u64,
     acked_any: bool,
@@ -106,6 +123,7 @@ Peer :: struct {
     last_probe: f64,
     asked_since: f64, // the first of those after the last datagram received
     quiet: f64, // seconds of silence before the next question
+    check: u64, // the nonce of the last Check
     forgotten: f64, // when the other end said it does not know this connection
     probes: uint,
     ping: bool,
@@ -137,30 +155,43 @@ Peer :: struct {
 
     advertised, announced: Address_List, // of this end, and of the other
     addresses_due: bool,
+    introduces: bool, // the application chose it as a coordinator
+    introductions: [INTRODUCTIONS]Introduction, // that it asked for last
 }
 
 @(private)
 peer_free :: proc(p: ^Peer) {
     e := p.endpoint
     e.slots[p.index].peer = nil
+    e.peers -= 1
     for _, s in p.streams { stream_free(e, s) }
     delete(p.streams)
     delete(p.ready)
     queue.destroy(&p.records)
-    delete(p.messages)
+    messages_free(p)
     free(p.sent, e.allocator)
     handshake_free(p)
     crypto.zero_explicit(&p.secure, size_of(Secure))
     free(p, e.allocator)
 }
 
+// Every peer has room for its last event, so without memory it is still told how a connection ended.
 @(private)
-event_push :: proc(p: ^Peer, event: Event) {
-    event := event
-    event.connection = peer_handle(p)
-    append(&p.endpoint.events, event)
+events_reserve :: proc(e: ^Endpoint, count: int) -> bool {
+    need := len(e.events)+e.peers+count
+    return need <= cap(e.events) || reserve(&e.events, max(need, 2*cap(e.events))) == nil
 }
 
+@(private)
+event_push :: proc(p: ^Peer, event: Event) -> bool {
+    event := event
+    event.connection = peer_handle(p)
+    if event.kind != .Disconnected && !events_reserve(p.endpoint, 1) { p.starved = true; return false }
+    append(&p.endpoint.events, event)
+    return true
+}
+
+// frames_write has made room for it.
 @(private)
 record_push :: proc(p: ^Peer, record: Record) { queue.append(&p.records, record) }
 
@@ -219,7 +250,8 @@ peer_give_up :: proc(p: ^Peer) {
 abort_send :: proc(p: ^Peer, reason: Disconnect_Reason, code: u32) {
     for _ in 0..<2 {
         if p.counter-p.tail >= SENT_WINDOW-1 { break }
-        w := datagram_begin(p)
+        // One that was not taken whole does not count as arrived.
+        w := datagram_begin(p, reason != .Protocol_Error && reason != .Out_Of_Memory)
         abort_write(&w, reason, code)
         datagram_send(p, &w, true)
     }
@@ -296,6 +328,7 @@ quiet_due :: proc(p: ^Peer) -> f64 {
 @(private)
 peer_due :: proc(p: ^Peer) -> f64 {
     e := p.endpoint
+    if p.starved && p.state != .Ended { return 0 }
     due: f64
     switch p.state {
     case .Connecting, .Confirming: return handshake_due(p)
@@ -329,7 +362,7 @@ window_full :: proc(p: ^Peer) -> bool { return f64(p.in_flight+PACKET_BYTES) > p
 @(private)
 peer_wants :: proc(p: ^Peer, small: bool) -> bool {
     if p.deaf { return p.abort_due }
-    if p.close_due || p.streams_due || p.addresses_due || p.extension_due || len(p.messages) > 0 { return true }
+    if p.close_due || p.echo_due || p.streams_due || p.addresses_due || p.extension_due || len(p.messages) > 0 { return true }
     return len(p.ready) > 0 && (!small || stream_small(p.ready[0]))
 }
 
@@ -353,7 +386,10 @@ peer_send :: proc(p: ^Peer) {
     if p.in_flight > 0 && now >= probe_due(p) {
         p.ping, p.last_probe = true, now
         p.probes += 1
-        if p.opened && p.probes >= CHECK_PROBES { check_send(e, p.address, .Check, p.salt, mac_key(p.key)) }
+        if p.opened && p.probes >= CHECK_PROBES {
+            if p.probes == CHECK_PROBES { crypto.rand_bytes(([^]u8)(&p.check)[:8]) }
+            check_send(e, p.address, .Check, p.salt, p.check, mac_key(p.key), p.remote)
+        }
     }
     if p.in_flight == 0 && now >= quiet_due(p) {
         p.ping = true
@@ -375,7 +411,7 @@ peer_send :: proc(p: ^Peer) {
             extension = frames_write(p, &w, full)
             if w.used > header { asks, p.quiet = true, QUIET }
         }
-        if !asks && !ack { break } // the datagram had no room or nothing to say after all
+        if p.starved || !asks && !ack { break } // the datagram had no room or nothing to say after all
         p.sent[p.counter%SENT_WINDOW].extension = extension
         p.ping = false
         datagram_send(p, &w, !asks)
@@ -384,17 +420,17 @@ peer_send :: proc(p: ^Peer) {
     if !peer_wants(p, false) { congestion_idle(p) }
 }
 
-// An acknowledgement always goes first. What this writes until datagram_send is the datagram.
+// The acknowledgement goes first. What this writes until datagram_send is the datagram.
 @(private)
-datagram_begin :: proc(p: ^Peer) -> (w: Writer) {
+datagram_begin :: proc(p: ^Peer, acknowledges := true) -> (w: Writer) {
     out := outgoing(p.endpoint)
     out[0], out[1], out[2] = u8(Packet.Data), u8(p.counter), u8(p.counter >> 8)
     out[3], out[4] = u8(p.remote), u8(p.remote >> 8)
     w.buffer = out[DATA_HEADER:PACKET_BYTES-TAG_BYTES]
     sent := &p.sent[p.counter%SENT_WINDOW]
     sent^ = {first = p.records_from+u64(queue.len(p.records))}
-    put_u8(&w, u8(p.heard))
-    if !p.heard { return }
+    put_u8(&w, u8(p.heard && acknowledges))
+    if !p.heard || !acknowledges { return }
     put_u16(&w, u16(p.newest))
     at := w.used
     w.used += 4
@@ -413,7 +449,7 @@ datagram_begin :: proc(p: ^Peer) -> (w: Writer) {
 }
 
 @(private)
-datagram_send :: proc(p: ^Peer, w: ^Writer, quiet: bool) {
+datagram_send :: proc(p: ^Peer, w: ^Writer, quiet: bool, to := Address{}) {
     e := p.endpoint
     out := outgoing(e)
     end := DATA_HEADER+w.used
@@ -432,16 +468,69 @@ datagram_send :: proc(p: ^Peer, w: ^Writer, quiet: bool) {
     }
     p.counter += 1
     p.last_send = e.now
-    p.ack_count, p.ack_now = 0, false
+    if sent.known > 0 { p.ack_count, p.ack_now = 0, false }
     p.stats.packets_sent += 1
     p.stats.bytes_sent += u64(size)
-    transport_send(e, p.address, size)
+    transport_send(e, to if to.kind != .None else p.address, size)
+    // Not while little is in flight: the gap looks like a loss, which the other end tells at once.
+    if p.counter >= p.skip && p.in_flight > 2*PACKET_BYTES && p.counter-p.tail < RECORD_WINDOW {
+        p.sent[p.counter%SENT_WINDOW] = {first = p.records_from+u64(queue.len(p.records)), state = .Skipped}
+        p.counter += 1
+        p.skip = skip_next(p.counter)
+    }
+}
+
+@(private)
+skip_next :: proc(counter: u64) -> u64 {
+    pick: u64
+    crypto.rand_bytes(([^]u8)(&pick)[:8])
+    return counter+1+pick%clamp(counter, SKIP_FIRST, SKIP_MOST)
+}
+
+// Another port is the same path, behind a NAT that started over. Another host is another path.
+@(private)
+path_differs :: proc(a, b: Address) -> bool { return a.kind != b.kind || a.ip != b.ip || a.kind == .Memory && a.port != b.port }
+
+// Asks whether the other end is at this address, for a datagram that came from it. It goes at once: what
+// waits for the old address is not for this one, and neither is an acknowledgement.
+@(private)
+challenge_send :: proc(p: ^Peer, to: Address, counter: u64) {
+    if p.counter-p.tail >= SENT_WINDOW-1 { return }
+    p.elsewhere = to
+    // The low half of the counter, and the time in milliseconds.
+    stamp := u64(u32(counter)) | u64(u32(i64(p.endpoint.now*1000))) << 32
+    w := datagram_begin(p, false)
+    put_u8(&w, u8(Frame.Challenge))
+    put_u64(&w, stamp)
+    put_u64(&w, address_hash(&p.endpoint.guard, to, ~p.salt, stamp))
+    put_u8(&w, u8(path_differs(p.address, to)))
+    #assert(DATA_HEADER+1+1+PROOF_BYTES+1+TAG_BYTES <= 3*(DATA_HEADER+1+TAG_BYTES))
+    datagram_send(p, &w, true, to)
+}
+
+// Whether this comes back from the Challenge to this address. counter is that of the datagram it answered.
+@(private)
+echo_proves :: proc(p: ^Peer, proof: []u8, address: Address) -> bool {
+    r := Reader{rest = proof}
+    stamp, cookie := take_u64(&r), take_u64(&r)
+    age := u32(i64(p.endpoint.now*1000))-u32(stamp >> 32)
+    return !r.failed && age <= COOKIE_SECONDS*1000 && cookie == address_hash(&p.endpoint.guard, address, ~p.salt, stamp)
+}
+
+@(private)
+echo_receive :: proc(p: ^Peer, proof: []u8) {
+    if p.elsewhere.kind == .None || !echo_proves(p, proof, p.elsewhere) { return }
+    counter := p.newest-u64(u32(p.newest)-endian.unchecked_get_u32le(proof))
+    if p.here >= counter { return }
+    if path_differs(p.address, p.elsewhere) { congestion_restart(p) }
+    p.address, p.here, p.elsewhere = p.elsewhere, counter, {}
 }
 
 // Fills the datagram. True when the extension put something in it.
 @(private)
 frames_write :: proc(p: ^Peer, w: ^Writer, small: bool) -> (extension: bool) {
     e := p.endpoint
+    if queue.reserve(&p.records, RECORDS_MOST) != nil { p.starved = true; return }
     if p.deaf {
         if p.abort_due {
             p.abort_due = false
@@ -449,6 +538,12 @@ frames_write :: proc(p: ^Peer, w: ^Writer, small: bool) -> (extension: bool) {
             record_push(p, {kind = .Abort})
         }
         return
+    }
+    // First, as an opener that waits for it looks nowhere else.
+    if p.echo_due {
+        p.echo_due = false
+        put_u8(w, u8(Frame.Echo))
+        put_bytes(w, p.echo[:])
     }
     if p.streams_due && room(w) >= 6 {
         p.streams_due = false
@@ -498,14 +593,17 @@ data_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
         e.stats.invalid += 1
         return
     }
-    if from != p.address {
-        if p.heard && counter <= p.newest { e.stats.invalid += 1; return }
-        p.address = from
-    }
-    if p.state == .Confirming && !handshake_confirm(p) { return }
+    // Whoever holds the keys got them where the Response went, so that address is proven.
+    if p.state == .Confirming && !(echo_confirms(p, body) if p.opened else handshake_confirm(p)) { return }
     p.stats.packets_received += 1
     p.stats.bytes_received += u64(len(bytes))
-    if !body_receive(p, body, counter) && p.state != .Ended { peer_fail(p, .Protocol_Error) }
+    if from == p.address { p.here = max(p.here, counter) }
+    newest := !p.heard || counter > p.newest
+    if !body_receive(p, body, counter) {
+        if p.state != .Ended { peer_fail(p, .Out_Of_Memory if p.starved else .Protocol_Error) }
+        return
+    }
+    if newest && from != p.address { challenge_send(p, from, counter) }
 }
 
 // False: it cannot be parsed. The connection may have ended when it returns true.
@@ -542,7 +640,7 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
     p.last_receive = now
     if take_u8(&r) != 0 && !ack_receive(p, &r) { return false }
     asks, skipped, aborted := len(r.rest) > 0, false, false
-    messages := 0
+    messages, chunks, introductions := 0, 0, 0
     if len(r.rest) > 1 { p.quiet = QUIET }
     reason: u8
     code: u64
@@ -550,7 +648,18 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
         frame := Frame(take_u8(&r))
         #partial switch frame {
         case .Ping:
-        case .Chunk, .Chunk_End: stream_chunk_read(e, p, &r, frame == .Chunk_End) or_return
+        case .Chunk, .Chunk_End:
+            chunks += 1
+            if chunks > CHUNKS_MOST { return false }
+            stream_chunk_read(e, p, &r, frame == .Chunk_End) or_return
+        case .Challenge:
+            copy(p.echo[:], take_bytes(&r, PROOF_BYTES))
+            moved := take_u8(&r) != 0
+            if r.failed { return false }
+            p.echo_due = true
+            // This end moved, which it does not see itself.
+            if moved { congestion_restart(p) }
+        case .Echo: echo_receive(p, take_bytes(&r, PROOF_BYTES))
         case .Window: stream_window_read(e, p, &r) or_return
         case .Reset: stream_reset_read(e, p, &r) or_return
         case .Streams:
@@ -567,7 +676,7 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
                 if counter+1 < p.sequenced[channel] { continue }
                 p.sequenced[channel] = counter+1
             }
-            event_push(p, {kind = .Message, channel = channel, data = bytes})
+            if !event_push(p, {kind = .Message, channel = channel, data = bytes}) { return false }
         case .Extension:
             bytes := take_bytes(&r, int(take_u16(&r)))
             x := e.desc.extension
@@ -585,6 +694,8 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
             if r.failed { return false }
             introduce(p, key)
         case .Introduced:
+            introductions += 1
+            if introductions > 1 { return false }
             introduced(p, &r) or_return
         case .Close:
             code = take_number(&r)
@@ -593,7 +704,7 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
             peer_leave(p)
         case .Abort:
             reason, code = take_u8(&r), take_number(&r)
-            if r.failed || reason <= u8(Disconnect_Reason.Closed) || reason > u8(max(Disconnect_Reason)) || code > u64(max(u32)) { return false }
+            if r.failed || reason <= u8(Disconnect_Reason.Closed) || reason > u8(Disconnect_Reason.Out_Of_Memory) || code > u64(max(u32)) { return false }
             aborted = true
         case: return false
         }
@@ -631,7 +742,7 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
     return true
 }
 
-// Every datagram it says arrived. False: it names one never sent, or cannot be parsed.
+// Every datagram it says arrived. False: it names one that was never sent, or cannot be parsed.
 @(private)
 ack_receive :: proc(p: ^Peer, r: ^Reader) -> bool {
     now := p.endpoint.now
@@ -650,6 +761,7 @@ ack_receive :: proc(p: ^Peer, r: ^Reader) -> bool {
         sent := &p.sent[n%SENT_WINDOW]
         was := sent.state
         if was == .Acked { continue }
+        if was == .Skipped { return false }
         sent.state = .Acked
         p.ack_known = max(p.ack_known, sent.known)
         for p.late_oldest != NOTHING && n >= p.late_from {
@@ -753,11 +865,25 @@ message_send :: proc(e: ^Endpoint, c: Connection, channel: int, bytes: []u8, kin
     if channel < 0 || channel >= CHANNELS { return .Invalid }
     if len(bytes) > MESSAGE_BYTES { return .Too_Large }
     if kind == .Sequenced { messages_drop(p, u8(channel)) }
-    if len(p.messages)+4+len(bytes) > MESSAGE_QUEUE { return .Full }
+    need := len(p.messages)+4+len(bytes)
+    if need > MESSAGE_QUEUE { return .Full }
+    if need > cap(p.messages) {
+        grown, err := make([dynamic]u8, len(p.messages), max(need, 2*cap(p.messages), 256), e.allocator)
+        if err != nil { return .Out_Of_Memory }
+        copy(grown[:], p.messages[:])
+        messages_free(p)
+        p.messages = grown
+    }
     header := [4]u8{u8(Frame.Sequenced if kind == .Sequenced else Frame.Message), u8(channel), u8(len(bytes)), u8(len(bytes) >> 8)}
     append(&p.messages, ..header[:])
     append(&p.messages, ..bytes)
     return nil
+}
+
+@(private)
+messages_free :: proc(p: ^Peer) {
+    crypto.zero_explicit(raw_data(p.messages), cap(p.messages))
+    delete(p.messages)
 }
 
 // A message waits as it goes in the datagram. The size of the one at the front of waiting.

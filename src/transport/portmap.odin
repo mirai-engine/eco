@@ -202,14 +202,14 @@ pcp_request :: proc(local: Address, port: u16, external: Address, nonce: [12]u8,
     return
 }
 
-// ok: it answers this request. seconds is zero when the router refused, or does not speak PCP.
+// ok: it answers this request. seconds is zero when the router refused. One that does not speak PCP cannot
+// return the nonce, so it is not heard, and is asked in NAT-PMP next.
 @(private)
 pcp_read :: proc(b: []u8, port: u16, nonce: [12]u8) -> (reply: Mapping_Reply, ok: bool) {
     nonce := nonce
-    if len(b) < 4 || b[1] != 0x81 { return }
-    if b[0] == 0 || b[0] == 2 && len(b) >= 24 && b[3] != 0 { return {}, true }
-    if b[0] != 2 || len(b) < 60 || len(b)%4 != 0 || b[36] != 17 || string(b[24:36]) != string(nonce[:]) ||
+    if len(b) < 60 || len(b)%4 != 0 || b[0] != 2 || b[1] != 0x81 || b[36] != 17 || string(b[24:36]) != string(nonce[:]) ||
        endian.unchecked_get_u16be(b[40:]) != port { return }
+    if b[3] != 0 { return {}, true }
     ip: [16]u8
     copy(ip[:], b[44:60])
     reply.external = address_unmap(ip, endian.unchecked_get_u16be(b[42:]))

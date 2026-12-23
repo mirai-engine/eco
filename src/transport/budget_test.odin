@@ -51,17 +51,18 @@ one_peer_cannot_make_us_hold_more_than_its_budget :: proc(t: ^testing.T) {
             if hostility != 1 { for s in ours { for { if n, _ := stream_write(hostile, s, data); n < len(data) { break } } } }
             p := peer_from(hostile, a)
             if hostility == 1 && p != nil && p.counter-p.tail < 3000 {
-                // Every second byte of the windows, in any order.
+                // Single bytes all over the windows, in any order: as many gaps as it may leave.
                 w := datagram_begin(p)
-                for room(&w) > 12 {
+                for _ in 0..<CHUNKS_MOST {
                     put_u8(&w, u8(Frame.Chunk))
                     put_number(&w, u64(rand.int_max(32)*2))
-                    put_number(&w, u64(rand.int_max(16 << 10)*2))
+                    put_number(&w, u64(rand.int_max(GAPS_MOST/32-1)*256))
                     put_u16(&w, 1)
                     put_u8(&w, 7)
                 }
                 datagram_send(p, &w, false)
             }
+            if hostility == 1 && step == 2000 { testing.expect(t, p != nil && peer_from(server, b).gaps > GAPS_MOST/2, "it still tries") }
             if hostility == 2 { for _ in 0..<500 { message_send(hostile, a, 0, nil) } }
             if hostility == 3 {
                 if s, err := stream_open(server, b); err == nil { stream_write(server, s, data) }
@@ -93,7 +94,9 @@ who_has_not_proved_itself_costs_next_to_nothing :: proc(t: ^testing.T) {
     send :: proc(w: ^World, bytes: []u8) {
         batch := [1]Datagram{{address_memory(0), bytes}}
         sim_send(&w.sim.endpoints[2], batch[:])
+        w.endpoints[0].guard.failed = {} // as from many addresses
         world_step(w, 0.02)
+        ensure(len(w.endpoints[0].events) == 0, "the application hears nothing")
     }
     send(&w, initiate_of(&w, buffer[:], {}))
     before := memory.current_memory_allocated
@@ -121,8 +124,9 @@ who_has_not_proved_itself_costs_next_to_nothing :: proc(t: ^testing.T) {
     each := int(memory.current_memory_allocated-before)/COPIES
     fmt.printfln("a copied handshake holds %d bytes", each)
     testing.expect(t, each < 12 << 10)
-    for _ in 0..<600 { world_step(&w, 0.02) }
-    testing.expect_value(t, memory.current_memory_allocated, before)
+    for _ in 0..<600 { world_step(&w, 0.02); testing.expect_value(t, len(w.endpoints[0].events), 0) }
+    // What stays is the room for an event of each, which later ones use.
+    testing.expect_value(t, memory.current_memory_allocated, before+i64(cap(w.endpoints[0].events)*size_of(Event)))
 }
 
 // One stream that grew and is then not read leaves room for another to grow, though it wanted more than

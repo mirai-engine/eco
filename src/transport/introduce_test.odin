@@ -92,18 +92,93 @@ only_a_chosen_coordinator_introduces :: proc(t: ^testing.T) {
         put_address(&datagram, address_memory(2))
         put_u8(&datagram, 0)
         datagram_send(p, &datagram, false)
-        before := w.sim.endpoints[1-from].line.stats.sent
-        world_step(&w)
-        world_step(&w)
-        punched := false
-        for held in w.sim.endpoints[2].arrived { punched ||= held.address == address_memory(1-from) }
-        _ = before
-        testing.expect_value(t, len(w.sim.endpoints[2].arrived), 0)
-        testing.expect(t, !punched)
+        spent := Spent{to = address_memory(2)}
+        tap: Tap
+        target := w.endpoints[1-from]
+        was := target.desc.transport
+        spent_tap(&tap, &spent, target)
+        for _ in 0..<5 { world_step(&w) }
+        testing.expect_value(t, spent.there, 0)
+        // An end that told the other its addresses, if only that there are none, did choose it.
+        testing.expect_value(t, connection_advertise(target, a if from == 0 else b, {}), Error.None)
+        datagram = datagram_begin(p)
+        put_u8(&datagram, u8(Frame.Introduced))
+        put_bytes(&datagram, w.keys[2].public[:])
+        put_address(&datagram, address_memory(2))
+        put_u8(&datagram, 0)
+        datagram_send(p, &datagram, false)
+        for _ in 0..<5 { world_step(&w) }
+        testing.expect_value(t, spent.there, 1)
+        target.desc.transport = was
     }
     // Endpoint 0 is not a coordinator: it introduces nobody.
     world_connect(t, &w, 2, 0)
     testing.expect_value(t, try_connect(&w, {peer = w.keys[2].public, coordinator = a, addresses = {address_memory(0)}}, 1), Disconnect_Reason.Connect_Timeout)
+}
+
+// What a peer asks of a coordinator again and again makes it send once in a while, and nobody is found who
+// came without a key. A connect takes only the addresses its peer has now.
+@(test)
+a_coordinator_sends_little_for_who_asks_much :: proc(t: ^testing.T) {
+    w: World
+    world_init(&w, 4, {coordinator = true})
+    defer world_destroy(&w)
+    hub := w.endpoints[0]
+    secret := key_pair().private
+    endpoint_invite(hub, secret)
+    endpoint_connect(w.endpoints[1], {peer = w.keys[0].public, secret = secret, addresses = {address_memory(0)}})
+    world_wait(&w, 1, .Connected)
+    asker, _, _ := world_connect(t, &w, 2, 0)
+    world_connect(t, &w, 3, 0)
+    for _ in 0..<300 { world_step(&w) }
+    p := peer_from(w.endpoints[2], asker)
+    spent: Spent
+    tap: Tap
+    spent_tap(&tap, &spent, hub)
+    ask :: proc(p: ^Peer, keys: []Key) {
+        w := datagram_begin(p)
+        for &key in keys {
+            if room(&w) < 1+KEY_BYTES { break }
+            put_u8(&w, u8(Frame.Introduce))
+            put_bytes(&w, key[:])
+        }
+        datagram_send(p, &w, false)
+    }
+    // An acknowledgement of each datagram besides.
+    ask(p, {{}})
+    for _ in 0..<100 { world_step(&w) }
+    testing.expect_value(t, spent.datagrams, 1)
+    spent = {}
+    there := w.keys[3].public
+    many: [30]Key
+    for &key in many { key = there }
+    for step in 0..<1000 {
+        if step%10 == 0 { ask(p, many[:]) }
+        world_step(&w)
+    }
+    testing.expectf(t, spent.datagrams <= 100+2*6, "%d datagrams for one pair in a second", spent.datagrams)
+    spent = {}
+    for &key in many { key = key_pair().public }
+    ask(p, many[:])
+    for _ in 0..<100 { world_step(&w) }
+    testing.expectf(t, spent.datagrams <= 1+INTRODUCTIONS, "%d datagrams for thirty peers", spent.datagrams)
+
+    c, _ := endpoint_connect(w.endpoints[2], {peer = key_pair().public, coordinator = asker, addresses = {address_memory(90)}})
+    attempt := peer_from(w.endpoints[2], c)
+    for round in 0..<10 {
+        buffer: [PACKET_BYTES]u8
+        list := Address_List{count = ADDRESSES}
+        for &address, i in list.items { address = address_memory(100+10*round+i) }
+        writer := Writer{buffer = buffer[:]}
+        put_bytes(&writer, attempt.key[:])
+        put_address(&writer, address_memory(99))
+        put_addresses(&writer, &list)
+        r := Reader{rest = buffer[:writer.used]}
+        testing.expect(t, introduced(p, &r))
+        h := attempt.handshake
+        testing.expect_value(t, h.candidate_count, 2+ADDRESSES)
+        testing.expect(t, h.candidates[0] == address_memory(90) && h.candidates[2] == list.items[0])
+    }
 }
 
 @(test)
