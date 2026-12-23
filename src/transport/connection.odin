@@ -648,6 +648,7 @@ settle :: proc(p: ^Peer) {
         if !p.acked_any || p.largest_acked < p.tail || p.endpoint.now-sent.time < delay { break }
         sent.state = .Lost
         resolve(p, p.tail, sent, false)
+        p.congestion.lost = true
     }
     first := p.records_from+u64(queue.len(p.records))
     if p.tail < p.counter { first = p.sent[p.tail%SENT_WINDOW].first }

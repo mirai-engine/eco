@@ -25,6 +25,7 @@ import "core:math/rand"
 @(private) BBR_ROUND_TRIP_SECONDS :: 10.0 // the shortest round trip is measured anew after these
 @(private) BBR_PROBE_SECONDS :: 0.2
 @(private) HYSTART_SAMPLES :: 8
+@(private) STEADY_ROUNDS :: 2 // the one measured was sent in the one before
 
 @(private)
 Bbr_Mode :: enum u8 { Start, Drain, Cruise, Round_Trip }
@@ -46,6 +47,8 @@ Congestion :: struct {
     round_samples: int,
     phase: int,
     phase_time: f64,
+    steady: int, // rounds that began and ended at the rate itself
+    lost, overflowed: bool, // something in this round, and to a queue that has stood since
     probe_end: f64,
 }
 
@@ -130,10 +133,17 @@ congestion_round :: proc(p: ^Peer, round: ^Rate_Round) {
         c.round += 1
         c.round_end = c.delivered
         c.best[c.round%BBR_ROUNDS] = 0
-        // A queue that lasted a whole round says the link is full: only the last rate is this
-        // connection's part of it. Connections that kept their best of before would claim more than
-        // there is, and what overflows takes most from the smallest.
-        if c.mode == .Cruise && c.round_samples >= HYSTART_SAMPLES && c.round_rtt > c.min_rtt+queue_shown(c.min_rtt) {
+        // A queue that lasted a whole round and overflowed says that together the connections on this
+        // link claim more than there is: each kept its best rate of before, and the drops take most
+        // from the smallest. Then only the last rate counts, which is this one's part. One measured
+        // while sending slower or faster on purpose is not, nor is one of the round after. A queue that
+        // only stands may be the work of others, and giving way to it would have no end.
+        queued := c.mode == .Cruise && c.round_samples >= HYSTART_SAMPLES && c.round_rtt > c.min_rtt+queue_shown(c.min_rtt)
+        c.overflowed = queued && (c.overflowed || c.lost)
+        c.lost = false
+        c.steady = c.steady+1 if c.mode == .Cruise && c.phase > 1 else 0
+        if c.overflowed && c.steady > STEADY_ROUNDS {
+            c.overflowed = false
             last := c.best[(c.round-1)%BBR_ROUNDS]
             c.best = {}
             c.best[(c.round-1)%BBR_ROUNDS] = last
