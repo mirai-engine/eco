@@ -1,12 +1,12 @@
 package eco
 
 import "core:c"
-import "core:crypto/ecdh"
 import "core:fmt"
 import "core:net"
 import "core:os"
 import "core:strings"
 import "core:time"
+import tp "transport"
 
 // A code locates an invitation. It is never a credential. The normal pairing
 // handshake and owner verification still take place directly between devices.
@@ -73,7 +73,7 @@ invite_control :: proc(s: ^Server, action: string) -> string {
     }
     if action != "lan" && action != "internet" { return "error\tunknown invitation mode\n" }
     if family(s.listen) != .IP4 || s.policy.required { return "error\tuse a regular IPv4 listener\n" }
-    if action == "internet" && s.relay.port == 0 { return "error\tconfigure the coordinator first\n" }
+    if action == "internet" && !s.relayed { return "error\tconfigure the coordinator first\n" }
     if action == "lan" && env("ECO_LAN") == "0" { return "error\tLAN discovery is disabled\n" }
     if s.pairing.active && (!s.pairing.completed || pair_pending(s.pairing)) {
         return "error\tpairing already in progress\n"
@@ -165,7 +165,7 @@ lan_invite :: proc(s: ^Server, packet: []byte, h: Record, from: net.Endpoint) {
        (!net.is_private_use(from.address) && !net.is_loopback(from.address)) || env("ECO_LAN") == "0" { return }
     key, own: [32]byte
     copy(key[:], packet[HEADER_SIZE:])
-    ecdh.private_key_public_bytes(&s.own, own[:])
+    own = s.identity.public
     tag := invite_probe(v.code, h.id, key)
     if invite_identity(own, h.id) == key || string(tag[:]) != string(packet[HEADER_SIZE+32:]) ||
        !match_invite(v, h.id, key, from, false) { return }
@@ -173,7 +173,7 @@ lan_invite :: proc(s: ^Server, packet: []byte, h: Record, from: net.Endpoint) {
     copy(packet[HEADER_SIZE:], own[:])
     response := invite_probe(v.code, h.id, invite_identity(own, h.id))
     copy(packet[HEADER_SIZE+32:], response[:])
-    _, _ = net.send_udp(s.udp, packet, from)
+    _, _ = net.send_udp(s.local.udp.socket, packet, from)
 }
 
 find_lan_invite :: proc(udp: net.UDP_Socket, fd: c.int, lan: net.Endpoint,
@@ -220,76 +220,108 @@ valid_wan_code :: proc(code: Invite_Code) -> bool {
     return ok && parsed == code && code[0] == 'W'
 }
 
-// Advertisements live only on an authenticated listener registration. A short
-// lease also removes them after a crash or a lost withdrawal.
-publish_invite :: proc(d: ^Relay_Dial, v: ^Invitation) {
-    if !d.link.verified { return }
+// Advertisements live only on the authenticated connection of a listener. A short lease also removes them
+// after a crash or a lost withdrawal.
+publish_invite :: proc(r: ^Registration, v: ^Invitation) {
     code: Invite_Code
     if invite_live(v) && v.code[0] == 'W' { code = v.code }
-    if d.published == code && (code == {} || time.tick_since(d.announced) < time.Second) { return }
-    d.published, d.announced = code, time.tick_now()
-    _ = send_record(&d.link, .Hub_Publish, code[:], d.link.remote)
+    if r.published == code && (code == {} || time.tick_since(r.announced) < time.Second) { return }
+    r.published, r.announced = code, time.tick_now()
+    message: [9]byte
+    message[0] = byte(Hub_Message.Publish)
+    copy(message[1:], code[:])
+    _ = tp.message_send(&r.net.endpoint, r.id, 0, message[:])
 }
 
-// Lookup slots cannot route data. Both devices must independently be admitted
-// by the coordinator. Reject ambiguous codes and never introduce a peer to itself.
-introduce_invitation :: proc(hub: ^Relay_Hub, joiner: ^Relay_Slot) {
-    joiner.last_invite = time.tick_now()
-    host: ^Relay_Slot
-    for &slot in hub.slots {
-        if slot.sid != 0 || !slot.link.verified || slot.published != joiner.lookup ||
-           time.tick_since(slot.published_at) >= 4*time.Second { continue }
-        if host != nil || slot.peer == joiner.peer { return }
-        host = &slot
-    }
-    if host == nil || !trust_permits(hub.clients, host.peer[:]) ||
-       !trust_permits(hub.clients, joiner.peer[:]) { return }
-    msg: [54]byte
-    copy(msg[:], joiner.lookup[:])
-    put_u64(msg[8:], joiner.sid)
-    copy(msg[16:], joiner.peer[:])
-    relay_address(msg[48:], joiner.link.remote)
-    _ = send_record(&host.link, .Hub_Match, msg[:], host.link.remote)
-    copy(msg[16:], host.peer[:])
-    relay_address(msg[48:], host.link.remote)
-    _ = send_record(&joiner.link, .Hub_Match, msg[:], joiner.link.remote)
-}
-
-receive_invite_match :: proc(d: ^Relay_Dial, v: ^Invitation, body: []byte) {
-    if len(body) != 54 { return }
+hub_message :: proc(hub: ^Relay_Hub, peer: ^Hub_Peer, message: []byte) {
     code: Invite_Code
-    copy(code[:], body)
-    sid := get_u64(body[8:])
-    peer: [32]byte
-    copy(peer[:], body[16:48])
-    ep := relay_endpoint(body[48:])
-    if ep.port == 0 || peer == {} || !valid_wan_code(code) { return }
-    if v != nil {
-        if v.code == code && match_invite(v, sid, peer, ep, true) {
-            _, _ = net.send_udp(d.link.udp, []byte{'E', 'C', 'O'}, ep)
-        }
-    } else if d.lookup == code && d.session == sid {
-        d.direct, d.found = ep, peer
+    if len(message) < 9 { return }
+    copy(code[:], message[1:])
+    switch Hub_Message(message[0]) {
+    case .Publish:
+        if len(message) == 9 && (code == {} || valid_wan_code(code)) { peer.published, peer.published_at = code, time.tick_now() }
+    case .Lookup:
+        if len(message) == 17 && valid_wan_code(code) { introduce_invitation(hub, peer, code, get_u64(message[9:])) }
+    case .Match:
     }
 }
 
-find_wan_invite :: proc(udp: net.UDP_Socket, fd: c.int, own: ^ecdh.Private_Key,
-                        sid: u64, code: Invite_Code) -> (net.Endpoint, [32]byte) {
+// Both devices must be admitted by the coordinator. Reject ambiguous codes and never introduce a peer to
+// itself.
+introduce_invitation :: proc(hub: ^Relay_Hub, joiner: ^Hub_Peer, code: Invite_Code, sid: u64) {
+    host: ^Hub_Peer
+    for &peer in hub.peers {
+        if peer.id == 0 || peer.published != code || time.tick_since(peer.published_at) >= 4*time.Second { continue }
+        if host != nil || peer.key == joiner.key { return }
+        host = &peer
+    }
+    if host == nil || sid == 0 { return }
+    e := &hub.net.endpoint
+    for pair in ([2][2]^Hub_Peer{{host, joiner}, {joiner, host}}) {
+        to, other := pair[0], pair[1]
+        stats, _ := tp.connection_stats(e, other.id)
+        remote, _ := tp.address_to_endpoint(stats.address)
+        if !relay_unicast(remote) { return }
+        message: [55]byte
+        message[0] = byte(Hub_Message.Match)
+        code := code
+        copy(message[1:], code[:])
+        put_u64(message[9:], sid)
+        copy(message[17:], other.key[:])
+        relay_address(message[49:], remote)
+        _ = tp.message_send(e, to.id, 0, message[:])
+    }
+}
+
+read_match :: proc(message: []byte) -> (code: Invite_Code, sid: u64, peer: [32]byte, ep: net.Endpoint, ok: bool) {
+    if len(message) != 55 || message[0] != byte(Hub_Message.Match) { return }
+    copy(code[:], message[1:])
+    sid = get_u64(message[9:])
+    copy(peer[:], message[17:49])
+    ep = relay_endpoint(message[49:])
+    return code, sid, peer, ep, ep.port != 0 && peer != {} && valid_wan_code(code)
+}
+
+receive_invite_match :: proc(s: ^Server, r: ^Registration, message: []byte) {
+    code, sid, peer, ep, ok := read_match(message)
+    if ok && s.invite.code == code && match_invite(&s.invite, sid, peer, ep, true) {
+        // Opens the NAT for the pairing that comes next.
+        _, _ = net.send_udp(r.net.udp.socket, []byte{'E', 'C', 'O'}, ep)
+    }
+}
+
+// Asks the coordinator from the socket that then pairs, so that the other NAT knows its address.
+find_wan_invite :: proc(udp: ^tp.Udp, fd: c.int, own: tp.Key_Pair, sid: u64, code: Invite_Code) -> (net.Endpoint, [32]byte) {
     if !load_relay_settings() { return {}, {} }
     cfg, ok := relay_config()
-    if !ok || cfg.endpoint.port == 0 { return {}, {} }
-    d: Relay_Dial
-    defer relay_clear(&d)
-    if !relay_begin(&d, &cfg, udp, own, nil, sid, code) { return {}, {} }
-    start := time.tick_now()
-    for time.tick_since(start) < 6*time.Second && eco_stopping() == 0 {
-        relay_send(&d, 300*time.Millisecond)
-        if eco_wait(fd, 100) == 0 { continue }
-        buf: [MAX_PACKET+1]byte
-        n, from, err := net.recv_udp(udp, buf[:])
-        if err != nil || !same_endpoint(from, cfg.endpoint) { continue }
-        relay_input(&d, buf[:n])
-        if d.direct.port != 0 && d.found != {} { return d.direct, d.found }
+    if !ok || cfg.address.kind == .None { return {}, {} }
+    e := new(tp.Endpoint)
+    defer free(e)
+    if !tp.endpoint_init(e, {transport = tp.udp_transport(udp), protocol = PROTOCOL, identity = own}) { return {}, {} }
+    defer tp.endpoint_destroy(e)
+    hub, _ := tp.endpoint_connect(e, {peer = cfg.key, addresses = {cfg.address}})
+    lookup: [17]byte
+    code := code
+    lookup[0] = byte(Hub_Message.Lookup)
+    copy(lookup[1:], code[:])
+    put_u64(lookup[9:], sid)
+    connected := false
+    asked: time.Tick
+    for start := time.tick_now(); time.tick_since(start) < 6*time.Second && eco_stopping() == 0; {
+        for event in tp.endpoint_update(e, seconds()) {
+            #partial switch event.kind {
+            case .Connected: connected = true
+            case .Disconnected: return {}, {}
+            case .Message:
+                found, session, peer, ep, valid := read_match(event.data)
+                if valid && found == code && session == sid { return ep, peer }
+            }
+        }
+        if connected && time.tick_since(asked) >= 300*time.Millisecond {
+            asked = time.tick_now()
+            _ = tp.message_send(e, hub, 0, lookup[:])
+        }
+        _ = eco_wait(fd, c.int(min(tp.endpoint_due(e), 0.1)*1000+0.999))
     }
     return {}, {}
 }

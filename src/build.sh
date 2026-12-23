@@ -72,11 +72,9 @@ if [ "${1:-}" = desktop ]; then
 fi
 
 dependency blake3 https://github.com/mirai-engine/odin-blake3.git d937acf940a85fa26b2ec207df51b9bda04f6c20
-dependency kcp https://github.com/skywind3000/kcp.git b1a7a2101dcbb96017681a500d6b82bbe5a88766
 
 if [ "${1:-}" = deps ]; then exit 0; fi
 
-"${CC:-cc}" -O3 -c .eco-deps/kcp/ikcp.c -o .eco-deps/ikcp.o
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Wno-deprecated-declarations -O2 -c src/platform.c -o .eco-deps/platform.o
 linux_flags=
 link_flags=
@@ -95,7 +93,7 @@ if [ "$(uname -s)" = Linux ]; then
 fi
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -O2 $linux_flags -c src/platform_linux.c -o .eco-deps/platform_linux.o
 rm -f .eco-deps/libeco_platform.a
-ar rcs .eco-deps/libeco_platform.a .eco-deps/ikcp.o .eco-deps/platform.o .eco-deps/platform_linux.o $login_object
+ar rcs .eco-deps/libeco_platform.a .eco-deps/platform.o .eco-deps/platform_linux.o $login_object
 
 lock_flags="-collection:deps=$PWD/.eco-deps"
 tray_build() {

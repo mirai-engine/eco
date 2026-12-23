@@ -12,6 +12,7 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 import "deps:blake3"
+import tp "transport"
 
 // Pairing runs Noise XX because neither side knows the other's static key yet. The initiator
 // commits to its static key and a fresh nonce N_I in the first message and opens the commitment
@@ -19,6 +20,11 @@ import "deps:blake3"
 // hashes both ephemeral and static keys and both nonces, and nothing either side can choose
 // after seeing the other's nonce, so a machine in the middle that runs one handshake with each
 // side matches the two codes with probability 10^-8 per attempt instead of grinding a label.
+//
+// The transport needs the key of the other end beforehand, so these packets are Eco's own. They come to the
+// same port and start with a marker that no datagram of the transport starts with.
+PAIR_MARKER :: "ECO4"
+HEADER_SIZE :: 24
 PAIR_SUITE :: "Noise_XX_25519_ChaChaPoly_BLAKE2s"
 PAIR_COMMIT_DOMAIN :: "eco-pair-commit-v2"
 PAIR_CODE_DOMAIN :: "eco-pair-code-v2"
@@ -37,6 +43,29 @@ PAIR_HANDSHAKE :: 5*time.Second
 PAIR_LINGER :: 10*time.Second
 PAIR_FAILURES :: 5
 PAIR_COOLDOWN :: 10*time.Minute
+
+Packet_Kind :: enum u8 { Pair = 1, Pair_Reply, Find_Code, Found_Code, Code_Pair }
+
+Record :: struct {
+    kind: Packet_Kind,
+    id, nonce: u64,
+}
+
+write_header :: proc(dst: []byte, kind: Packet_Kind, id, nonce: u64) {
+    copy(dst, PAIR_MARKER)
+    dst[4] = u8(kind)
+    dst[5], dst[6], dst[7] = 0, 0, 0
+    put_u64(dst[8:], id)
+    put_u64(dst[16:], nonce)
+}
+
+parse_header :: proc(data: []byte) -> (Record, bool) {
+    if len(data) <= HEADER_SIZE || len(data) > tp.PACKET_BYTES || string(data[:4]) != PAIR_MARKER ||
+       data[5] | data[6] | data[7] != 0 { return {}, false }
+    kind := Packet_Kind(data[4])
+    id, nonce := get_u64(data[8:]), get_u64(data[16:])
+    return {kind, id, nonce}, kind >= .Pair && kind <= .Code_Pair && id != 0
+}
 
 Pair_Status :: enum u8 { Pending, Approved, Denied, Both }
 
@@ -263,6 +292,24 @@ send_pair_status :: proc(udp: net.UDP_Socket, p: ^Pairing) {
     _, _ = net.send_udp(udp, packet[:], p.remote)
 }
 
+receive_pairing :: proc(server: ^Server, udp: net.UDP_Socket, packet: []byte, from: net.Endpoint) {
+    header, ok := parse_header(packet)
+    if !ok { return }
+    local := udp == server.local.udp.socket
+    #partial switch header.kind {
+    case .Find_Code: if local { lan_invite(server, packet, header, from) }
+    case .Pair:
+        if local && !invite_live(&server.invite) { receive_pair(server, udp, packet, header, from) }
+    case .Code_Pair:
+        p := server.pairing
+        // After consuming the code only the original final packet may
+        // retrieve the pending or resolved decision.
+        retry := p.active && p.invited && p.completed && header.nonce == 1 &&
+                 p.id == header.id && udp == p.socket && same_endpoint(p.remote, from)
+        if retry || invite_route(&server.invite, header.id, from, !local) { receive_pair(server, udp, packet, header, from) }
+    }
+}
+
 receive_pair :: proc(server: ^Server, udp: net.UDP_Socket, packet: []byte, header: Record, from: net.Endpoint) {
     p := server.pairing
     if header.nonce == 0 {
@@ -451,17 +498,20 @@ pair_client :: proc(address: string, name: string, port := 0, invite: Invite_Cod
     seed: [32]byte
     key_path := os.get_env("ECO_KEY", context.temp_allocator)
     loaded := read_private_seed(key_path, seed[:]) && ecdh.private_key_set_bytes(&own, .X25519, seed[:])
+    identity := tp.key_pair_from(seed) if loaded else tp.Key_Pair{}
     crypto.zero_explicit(&seed, len(seed))
     if !loaded { return error_exit("set ECO_KEY to a private key file created by keygen") }
     known := servers_path()
     if known == "" { return error_exit("cannot locate the home directory; set ECO_HOME") }
 
-    udp, err := net.make_unbound_udp_socket(family(endpoint))
-    if err != nil { return error_exit("cannot open UDP", err) }
+    shared: tp.Udp
+    if !tp.udp_open(&shared, tp.address_any6(0) if family(endpoint) == .IP6 else tp.address_ip4(0, 0, 0, 0, 0)) {
+        return error_exit("cannot open UDP")
+    }
+    defer tp.udp_close(&shared)
+    udp := shared.socket
     udp_fd := eco_socket_fd(uintptr(udp))
-    if udp_fd < 0 { net.close(udp); return error_exit("cannot register UDP socket") }
-    defer _ = eco_close(udp_fd)
-    if eco_fd_setup(udp_fd, 1) < 0 { return error_exit("cannot configure UDP socket") }
+    if udp_fd < 0 || eco_fd_setup(udp_fd, 1) < 0 { return error_exit("cannot configure UDP socket") }
 
     sid: [8]byte
     random_bytes(sid[:])
@@ -473,7 +523,7 @@ pair_client :: proc(address: string, name: string, port := 0, invite: Invite_Cod
         own_key: [32]byte
         ecdh.private_key_public_bytes(&own, own_key[:])
         if invite[0] == 'W' {
-            endpoint, expected = find_wan_invite(udp, udp_fd, &own, id, invite)
+            endpoint, expected = find_wan_invite(&shared, udp_fd, identity, id, invite)
         } else {
             endpoint, expected = find_lan_invite(udp, udp_fd, lan, own_key, id, invite)
         }
@@ -498,7 +548,7 @@ pair_client :: proc(address: string, name: string, port := 0, invite: Invite_Cod
         return error_exit("cannot start pairing")
     }
 
-    packet: [MAX_PACKET+1]byte
+    packet: [tp.PACKET_BYTES+1]byte
     server_name: [PAIR_LABEL_MAX]byte
     server_name_len := 0
     retry: time.Tick

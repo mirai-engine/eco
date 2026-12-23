@@ -98,10 +98,10 @@ control_action :: proc(s: ^Server, request: string) -> string {
             }
         }
         for l in s.links {
-            if request == "pending" || l == nil || !l.verified || l.closing { continue }
+            if request == "pending" || l == nil || l.closing { continue }
             fmt.sbprintf(&b, "session\t%s\t%s\t%s\t%d\t%s\n", hex_key(l.client_key),
                          binding_name(&l.binding), rights_text(l.rights), l.grant_expiry,
-                         net.endpoint_to_string(l.remote, context.temp_allocator))
+                         net.endpoint_to_string(link_remote(l), context.temp_allocator))
             if l.binding.once != 0 && request == "status" {
                 target := binding_name(&l.binding)
                 if target == "" { target = REQUEST_PC if l.rights == SHARE_ALL else REQUEST_VIEW }
@@ -131,10 +131,7 @@ control_action :: proc(s: ^Server, request: string) -> string {
         for link in s.links {
             if link == nil || link.client_key != key { continue }
             if args[0] == "end-agents" { link.binding.agent_once = {}; continue }
-            if link.binding.once != 0 {
-                _ = send_record(link,.Close,[]byte{0},link.remote)
-                link.closing = true
-            }
+            if link.binding.once != 0 { link.closing = true }
         }
         return "ok\n"
     }

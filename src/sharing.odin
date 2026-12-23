@@ -2,7 +2,6 @@ package eco
 
 import "base:runtime"
 import "core:c"
-import "core:crypto/ecdh"
 import "core:encoding/hex"
 import "core:fmt"
 import "core:strings"
@@ -66,9 +65,8 @@ server_policy :: proc(s: ^Server) -> (Sharing, bool) {
     return p, ok && (p.enabled || !s.policy_required)
 }
 
-authorize :: proc(s: ^Server, peer: ^ecdh.Public_Key, token: []byte, b: ^Binding, discovery := false) -> (Grant, c.int) {
-    b^ = Binding{policy = s.policy_file, clients = s.clients}
-    ecdh.public_key_bytes(peer, b.key[:])
+authorize :: proc(s: ^Server, peer: [32]byte, token: []byte, b: ^Binding) -> (Grant, c.int) {
+    b^ = Binding{policy = s.policy_file, clients = s.clients, key = peer}
     if !trust_permits(s.clients, b.key[:]) { return {}, -1 }
     p, ok := server_policy(s)
     if !ok { return {}, -1 }
@@ -81,7 +79,7 @@ authorize :: proc(s: ^Server, peer: ^ecdh.Public_Key, token: []byte, b: ^Binding
     if b.length != 0 {
         if g.mask == 0 {
             i := peer_index(&p, b.key)
-            if discovery && s.controlled && i >= 0 && !p.peers[i].trusted {
+            if s.controlled && i >= 0 && !p.peers[i].trusted {
                 return Grant{scope = "."}, -1
             }
             return {}, -1
@@ -93,7 +91,7 @@ authorize :: proc(s: ^Server, peer: ^ecdh.Public_Key, token: []byte, b: ^Binding
     if s.policy.required {
         if g.mask != SHARE_ALL {
             i := peer_index(&p, b.key)
-            if discovery && s.controlled && i >= 0 && !p.peers[i].trusted {
+            if s.controlled && i >= 0 && !p.peers[i].trusted {
                 return Grant{scope = "."}, -1
             }
             return {}, -1
@@ -151,7 +149,7 @@ pending_access :: proc(s: ^Server, peer: [32]byte = {}) -> (^Stream, ^Server_Cal
     oldest: ^Server_Call
     owner: ^Stream
     for link in s.links {
-        if link == nil || !link.verified || link.closing || peer != {} && link.client_key != peer { continue }
+        if link == nil || link.closing || peer != {} && link.client_key != peer { continue }
         for stream in link.streams {
             if stream == nil { continue }
             call := cast(^Server_Call)stream.application

@@ -13,6 +13,7 @@ import "core:strconv"
 import "core:strings"
 import "core:time"
 import "deps:blake3"
+import tp "transport"
 import dw "desktop_wire"
 
 USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
@@ -56,7 +57,7 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   tools                              expose the named target over MCP stdio
   ping                               request via the local daemon
   route                              show the active UDP endpoint and ping time
-  ping-early UDP KEY PEER             send a cold 0-RTT ping in Noise IK's first message
+  ping-early UDP KEY PEER             time a new connection without the local daemon
   stat|list|hash|watch PATH            native operations inside the server root
   read PATH                          write remote bytes to stdout
   get REMOTE LOCAL
@@ -146,10 +147,11 @@ load_private :: proc(path: string, key: ^ecdh.Private_Key) -> bool {
     return read_private_seed(path, bytes[:]) && ecdh.private_key_set_bytes(key, .X25519, bytes[:])
 }
 
-load_keys :: proc(path, peer_text: string, key: ^ecdh.Private_Key, peer: ^ecdh.Public_Key) -> bool {
-    bytes: [32]byte
-    return load_private(path, key) && decode_key(peer_text, bytes[:]) &&
-           ecdh.public_key_set_bytes(peer, .X25519, bytes[:])
+load_identity :: proc(path: string) -> (tp.Key_Pair, bool) {
+    seed: tp.Key
+    defer crypto.zero_explicit(&seed, len(seed))
+    if !read_private_seed(path, seed[:]) { return {}, false }
+    return tp.key_pair_from(seed), true
 }
 
 dispatch_platform :: proc(args: []string) -> int {
@@ -161,12 +163,12 @@ dispatch_platform :: proc(args: []string) -> int {
     shift := 1 if role == "client" else 0
     endpoint, ok := net.parse_endpoint(args[1+shift])
     if !ok || endpoint.port <= 0 || endpoint.port > 65535 { return error_exit("expected a numeric IP:port") }
-    own: ecdh.Private_Key
-    defer ecdh.private_key_clear(&own)
-    peer: ecdh.Public_Key
+    peer: tp.Key
+    own, loaded := load_identity(args[2+shift])
+    defer crypto.zero_explicit(&own, size_of(own))
     if role == "serve" {
-        if !load_private(args[2], &own) { return error_exit("invalid identity. It must be a private regular file") }
-    } else if !load_keys(args[2+shift], args[3+shift], &own, &peer) {
+        if !loaded { return error_exit("invalid identity. It must be a private regular file") }
+    } else if !loaded || !decode_key(args[3+shift], peer[:]) || peer == {} {
         return error_exit("invalid identity or peer. Identity must be a private regular file")
     }
     token: []byte
@@ -194,7 +196,7 @@ dispatch_platform :: proc(args: []string) -> int {
                 return error_exit("invalid issuer public key")
             }
             policy.required = true
-            ecdh.private_key_public_bytes(&own, policy.server_key[:])
+            policy.server_key = own.public
         }
         jobs, jobs_set := os.lookup_env("ECO_JOBS", context.temp_allocator)
         if !jobs_set && access == .Run {
@@ -209,24 +211,27 @@ dispatch_platform :: proc(args: []string) -> int {
                 return error_exit("ECO_JOBS must be an absolute, private directory owned by you")
             }
         }
-        return serve(endpoint, &own, args[3], args[4], access, policy, jobs)
+        return serve(endpoint, own, args[3], args[4], access, policy, jobs)
     case "client":
-        return client_daemon(args[1], endpoint, &own, &peer, token)
+        return client_daemon(args[1], endpoint, own, peer, token)
     case "ping-early":
-        udp, err := net.make_unbound_udp_socket(family(endpoint))
-        if err != nil { return error_exit("cannot open UDP", err) }
-        udp_fd := eco_socket_fd(uintptr(udp))
-        if udp_fd < 0 { net.close(udp); return error_exit("cannot register UDP socket") }
-        defer _ = eco_close(udp_fd)
-        if eco_fd_setup(udp_fd, 1) < 0 { return error_exit("cannot configure UDP socket") }
-        link := new(Link)
-        defer free_link(&link)
+        any := net.Endpoint{address = net.IP4_Any}
+        if family(endpoint) == .IP6 { any.address = net.IP6_Any }
+        n := new(Net)
+        defer free(n)
+        if !net_open(n, any, {identity = own}) { return error_exit("cannot open UDP") }
+        defer net_close(n)
         start := time.tick_now()
-        if !connect_link(udp, endpoint, &own, &peer, token, true, link, udp_fd) {
-            return error_exit("cannot establish Noise session")
+        c, _ := tp.endpoint_connect(&n.endpoint, {peer = peer, claim = token, addresses = {tp.address_from_endpoint(endpoint)}})
+        for eco_stopping() == 0 {
+            for event in tp.endpoint_update(&n.endpoint, seconds()) {
+                if event.connection != c { continue }
+                if event.kind == .Disconnected { return error_exit(connect_failure(event.reason)) }
+                if event.kind == .Connected { fmt.printfln("pong %v", time.tick_since(start)); return 0 }
+            }
+            _ = eco_wait(n.fd, net_wait(n, 1000))
         }
-        fmt.printfln("pong %v", time.tick_since(start))
-        return 0
+        return 130
     }
     return 125
 }
@@ -560,8 +565,6 @@ command_cli :: proc(args: []string, agent_share := "") -> int {
         op = .Read if command == "get" else .Write
         path, local = args[1], args[2]
         if op == .Write { path, local = local, path }
-        // Bulk TCP dials the saved address directly and cannot migrate between routes.
-        if bulk_enabled() && env("ECO_RELAY") == "" { return bulk_client(op, path, local) }
     case:
         if len(args) != 2 { return error_exit(USAGE) }
         path = args[1]
@@ -724,7 +727,6 @@ command_cli :: proc(args: []string, agent_share := "") -> int {
 
 main :: proc() {
     eco_install_signals()
-    load_bulk_limit()
     if len(os.args) < 2 { os.exit(error_exit(USAGE)) }
     args := os.args[1:]
     alias, share: string

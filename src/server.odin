@@ -10,6 +10,7 @@ import "core:os"
 import "core:strings"
 import "core:time"
 import "deps:blake3"
+import tp "transport"
 
 Op :: enum u8 {
     Ping = 1, Stat, List, Read, Write, Hash, Watch, Run, Tty, Tcp, Udp, Start, Attach, Jobs, Kill,
@@ -31,11 +32,15 @@ SHELL_MISSING :: "Git Bash is required on Windows: install Git for Windows " +
                  "(https://git-scm.com/download/win) and keep git.exe on PATH"
 
 Server :: struct {
-    udp: net.UDP_Socket,
+    // Keep LAN replies off the outbound mapping. On macOS a local exchange can make later sends to the public
+    // relay on the same socket fail with EHOSTUNREACH.
+    local: Net,
+    internet: Registration, // with a coordinator
+    relayed: bool,
     listen: net.Endpoint,
     invite: Invitation,
-    relay: net.Endpoint,
-    own: ecdh.Private_Key,
+    identity: tp.Key_Pair,
+    own: ecdh.Private_Key, // the same, for pairing
     // Trust store of client keys, read on every handshake so a revocation applies at once.
     clients: string,
     pairing: ^Pairing,
@@ -47,9 +52,7 @@ Server :: struct {
     root_path, jobs: string,
     desktop_socket: cstring,
     desktop_stream: ^Stream,
-    links: [16]^Link,
-    rate_at: time.Tick,
-    handshakes: int,
+    links: [LINKS_MAX]^Link,
 }
 
 Server_Call :: struct {
@@ -81,7 +84,7 @@ Server_Call :: struct {
     agent: [32]byte, // The permission an agent worker started with.
 }
 
-CALL_QUEUE :: 8
+LINKS_MAX :: 32
 PATH_OUTSIDE_ROOT :: -2
 PATH_LINK_BLOCKED :: -3
 
@@ -129,7 +132,8 @@ dispose_call :: proc(call: ^Server_Call) {
 
 close_server_stream :: proc(slot: ^^Stream) {
     dispose_call(cast(^Server_Call)slot^.application)
-    free_stream(slot)
+    free_stream(slot^)
+    slot^ = nil
 }
 
 close_link :: proc(slot: ^^Link) {
@@ -137,11 +141,7 @@ close_link :: proc(slot: ^^Link) {
         if stream != nil { close_server_stream(&stream) }
     }
     close_fd(&slot^.scope)
-    free_link(slot)
-}
-
-free_link :: proc(slot: ^^Link) {
-    reset_link(slot^)
+    if slot^.net != nil { _ = tp.endpoint_abort(&slot^.net.endpoint, slot^.id) }
     free(slot^)
     slot^ = nil
 }
@@ -284,13 +284,6 @@ open_call :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, message:
         stream.link.binding.checked = {}
         return
     }
-    if !relay_allows(message) {
-        if using_relay(stream.link) {
-            fail_call(stream, call, DIRECT_REQUIRED)
-            return
-        }
-        stream.direct_only = true
-    }
     call.op = Op(message[0])
     body := message[1:]
     if call.op != .Command_Spec {
@@ -340,7 +333,6 @@ allow_command :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call) -> b
 }
 
 open_operation :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body: []byte) {
-    stream.bulk = call.op == .Read || call.op == .Write
     if call.op == .Agent { open_agent(server, stream, call, body); return }
     if call.op == .Request_Agents { request_agents(server, stream, call, string(body)); return }
     if call.op == .Shares { list_shares(server, stream, call, body); return }
@@ -438,7 +430,7 @@ write_fd :: proc(fd: c.int, data: []byte) -> bool {
     return true
 }
 
-// A slow sync can cross the grant deadline. Check it at the final rename on both transports.
+// A slow sync can cross the grant deadline. Check it at the final rename.
 commit_upload :: proc(file, parent: c.int, temporary, target: cstring, expiry: u64) -> bool {
     return eco_sync(file) == 0 &&
            (expiry == 0 || u64(time.to_unix_seconds(time.now())) < expiry) &&
@@ -448,10 +440,8 @@ commit_upload :: proc(file, parent: c.int, temporary, target: cstring, expiry: u
 receive_call :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, message: []byte) {
     op := Op(message[0])
     body := message[1:]
-    if op == .Touch && len(body) == 0 {
-        id: [4]byte
-        put_u32(id[:], stream.id)
-        _ = send_record(stream.link, .Stream_Alive, id[:], stream.link.remote)
+    if op == .Touch && len(body) == 0 && call.op == .Desktop_Stream {
+        call.desktop.shown += 1
         return
     }
     if op == .Cancel && len(body) == 0 {
@@ -618,12 +608,7 @@ pump_call :: proc(stream: ^Stream, call: ^Server_Call, buffer: []byte) -> bool {
 
 process_stream :: proc(server: ^Server, slot: ^^Stream) -> bool {
     stream := slot^
-    if (stream.direct_only && using_relay(stream.link)) ||
-       time.tick_since(stream.last_seen) >= ACTIVE_TIMEOUT {
-        close_server_stream(slot)
-        return false
-    }
-    buffer: [MESSAGE_MAX]byte
+    buffer: [MESSAGE_MAX]byte = ---
     call := cast(^Server_Call)stream.application
     if call == nil && !stream.finished {
         message := read_message(stream, buffer[:])
@@ -650,7 +635,7 @@ process_stream :: proc(server: ^Server, slot: ^^Stream) -> bool {
             call.pid = -1
             fail_call(stream, call, "agent access ended")
         }
-        for i in 0..<window_for(stream) {
+        for _ in 0..<CALL_TURNS {
             if call.done { break }
             if call.op == .Desktop_Control && call.desktop.phase != .Waiting { break }
             if call.input_offset < call.input_used {
@@ -659,9 +644,10 @@ process_stream :: proc(server: ^Server, slot: ^^Stream) -> bool {
             message := read_message(stream, buffer[:])
             if message == nil { break }
             receive_call(server, stream, call, message)
+            progressed = true
         }
-        for i in 0..<window_for(stream) {
-            if call.done || call.command_data != nil || ikcp_waitsnd(stream.kcp) >= c.int(window_for(stream)) { break }
+        for _ in 0..<CALL_TURNS {
+            if call.done || call.command_data != nil || !stream_ready(stream) { break }
             if !pump_call(stream, call, buffer[:MESSAGE_MAX-1]) { break }
             progressed = true
         }
@@ -672,72 +658,75 @@ process_stream :: proc(server: ^Server, slot: ^^Stream) -> bool {
             stream.finished = true
         }
     }
-    flush_stream(stream)
-    if stream.finished && ikcp_waitsnd(stream.kcp) == 0 { close_server_stream(slot) }
+    // The caller resets the stream once it has the last message.
+    _ = stream_ready(stream)
+    if stream.ended { close_server_stream(slot) }
     return progressed
 }
 
-receive_server :: proc(server: ^Server, udp: net.UDP_Socket, packet, scratch: []byte,
-                       from: net.Endpoint) {
-    header, ok := parse_header(packet)
-    if !ok { return }
-    if header.kind == .Find_Code {
-        if udp == server.udp { lan_invite(server, packet, header, from) }
+// Who may connect. The transport asks for the handshake and again when the other end has proved itself.
+admits :: proc(data: rawptr, peer: tp.Key, claim: []u8) -> bool {
+    binding: Binding
+    grant, scope := authorize(cast(^Server)data, peer, claim, &binding)
+    defer close_fd(&scope)
+    return scope >= 0 || grant.scope != "" && grant.mask == 0
+}
+
+accept_link :: proc(server: ^Server, n: ^Net, event: tp.Event) {
+    slot: ^^Link
+    for &link in server.links { if link == nil { slot = &link; break } }
+    binding: Binding
+    grant, scope := authorize(server, event.peer, event.data, &binding)
+    if slot == nil || scope < 0 && (grant.scope == "" || grant.mask != 0) {
+        close_fd(&scope)
+        _ = tp.endpoint_abort(&n.endpoint, event.connection)
         return
     }
-    if header.kind == .Found_Code { return }
-    if header.kind == .Pair || header.kind == .Code_Pair {
-        p := server.pairing
-        if header.kind == .Code_Pair {
-            // After consuming the code only the original final packet may
-            // retrieve the pending or resolved decision.
-            retry := p.active && p.invited && p.completed && header.nonce == 1 &&
-                     p.id == header.id && udp == p.socket && same_endpoint(p.remote, from)
-            if !retry && !invite_route(&server.invite, header.id, from, udp != server.udp) { return }
-        } else if udp != server.udp || invite_live(&server.invite) { return }
-        receive_pair(server, udp, packet, header, from)
-        return
-    }
-    for link in server.links {
-        if link == nil || link.id != header.id { continue }
-        if header.kind == .Hello {
-            known := same_endpoint(from, link.remote) || same_endpoint(from, server.relay)
-            if !link.verified && known &&
-               string(link.client_hello[:link.hello_len]) == string(packet) {
-                // The direct request may have arrived over a one-way path. Only a valid
-                // post-handshake record may select this alternate return address.
-                if !same_endpoint(from, link.remote) { link.path = from }
-                _, _ = net.send_udp(udp, link.server_hello[:link.welcome_len], from)
-            }
-        } else {
-            if link.closing || (link.grant_expiry != 0 && u64(time.to_unix_seconds(time.now())) >= link.grant_expiry) {
-                return
-            }
-            if query := receive_record(link, header, from, packet, scratch, true, udp);
-               query != nil {
-                if !binding_valid(&link.binding, true) {
-                    _ = send_record(link, .Close, []byte{0}, link.remote)
-                    link.closing = true
-                    return
-                }
-                if header.kind == .Desktop_IDR { request_idr(server.desktop_stream, link, query) } else { answer_query(link, query) }
+    link := new(Link)
+    link.net, link.id = n, event.connection
+    link.scope, link.rights, link.grant_expiry = scope, grant.mask, grant.expiry
+    link.confined = grant.scope != "."
+    if binding.length > 0 {
+        link.scope_key = scope_key(fmt.tprintf("share\x00%s\x00%s", binding_name(&binding), grant.scope))
+    } else if link.confined { link.scope_key = scope_key(grant.scope) }
+    link.client_key, link.binding = binding.key, binding
+    slot^ = link
+}
+
+find_link :: proc(server: ^Server, n: ^Net, id: tp.Connection) -> ^^Link {
+    for &link in server.links { if link != nil && link.net == n && link.id == id { return &link } }
+    return nil
+}
+
+find_stream :: proc(link: ^Link, id: tp.Stream) -> ^^Stream {
+    for &stream in link.streams { if stream != nil && stream.id == id { return &stream } }
+    return nil
+}
+
+update_net :: proc(server: ^Server, n: ^Net) {
+    for event in tp.endpoint_update(&n.endpoint, seconds()) {
+        if n == &server.internet.net && event.connection == server.internet.id {
+            registration_event(server, &server.internet, event)
+            continue
+        }
+        #partial switch event.kind {
+        case .Connected: accept_link(server, n, event)
+        case .Disconnected: if link := find_link(server, n, event.connection); link != nil { close_link(link) }
+        case .Opened:
+            // Only a device with a link gets anything done.
+            slot: ^^Stream
+            link := find_link(server, n, event.connection)
+            if link != nil { for &stream in link^.streams { if stream == nil { slot = &stream; break } } }
+            if slot == nil { _ = tp.stream_reset(&n.endpoint, event.stream) } else { slot^ = new_stream(link^, event.stream) }
+        case .Reset:
+            if link := find_link(server, n, event.connection); link != nil {
+                if stream := find_stream(link^, event.stream); stream != nil { close_server_stream(stream) }
             }
         }
-        return
-    }
-    if header.kind != .Hello || len(packet) < HELLO_MIN || len(packet) > HELLO_MAX { return }
-    if server.rate_at == {} || time.tick_since(server.rate_at) >= time.Second {
-        server.rate_at = time.tick_now()
-        server.handshakes = 0
-    }
-    if server.handshakes >= 128 { return }
-    for &slot in server.links {
-        if slot != nil { continue }
-        server.handshakes += 1
-        slot = accept_link(server, udp, from, packet, header)
-        return
     }
 }
+
+CALL_TURNS :: 16 // messages a call passes before the others have their turn
 
 EXIT_ADDRESS_IN_USE :: 98
 EXIT_SERVER_LOCKED :: 99
@@ -748,7 +737,7 @@ server_lock :: proc() -> c.int {
     return config_lock(fmt.tprintf("%s/server", home))
 }
 
-serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
+serve :: proc(endpoint: net.Endpoint, own: tp.Key_Pair, clients: string,
               root: string, access: Access, policy: Policy, jobs: string) -> int {
     lock := server_lock()
     if lock < 0 {
@@ -763,45 +752,21 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
     defer _ = eco_close(fd)
     shell_path: [SHELL_PATH_MAX]byte
     if access == .Run && eco_posix_shell(&shell_path[0], SHELL_PATH_MAX) <= 0 { return error_exit(SHELL_MISSING) }
-    udp, err := net.make_bound_udp_socket(endpoint.address, endpoint.port)
-    if err != nil {
-        exit := error_exit("cannot listen on UDP", err)
-        return EXIT_ADDRESS_IN_USE if err == net.Bind_Error.Address_In_Use else exit
-    }
-    udp_fd := eco_socket_fd(uintptr(udp))
-    if udp_fd < 0 { net.close(udp); return error_exit("cannot register UDP socket") }
-    defer _ = eco_close(udp_fd)
-    if eco_fd_setup(udp_fd, 1) < 0 { return error_exit("cannot configure UDP socket") }
     relay, configured := relay_for_endpoint(endpoint)
     if !configured {
         return error_exit("invalid IPv4 relay configuration")
     }
-    // Keep LAN replies off the outbound mapping. On macOS a local exchange can make
-    // subsequent sends to the public relay on the same socket fail with EHOSTUNREACH.
-    sockets := [2]net.UDP_Socket{udp, 0}
-    socket_count := 1
-    wan_fd: c.int = -1
-    defer close_fd(&wan_fd)
-    if relay.endpoint.port != 0 {
-        wan, wan_err := net.make_bound_udp_socket(endpoint.address, 0)
-        if wan_err != nil { return error_exit("cannot bind relay socket", wan_err) }
-        wan_fd = eco_socket_fd(uintptr(wan))
-        if wan_fd < 0 { net.close(wan); return error_exit("cannot register relay socket") }
-        if eco_fd_setup(wan_fd, 1) < 0 { return error_exit("cannot configure relay socket") }
-        sockets[1], socket_count = wan, 2
-    }
-    mapping: Port_Map
-    if env("ECO_PORTMAP") == "1" { relay.mapping = &mapping }
-    defer portmap_close(&mapping)
-    registration: Relay_Dial
-    last_direct: time.Tick
-    defer relay_clear(&registration)
-    server := Server{udp = udp, own = own^, clients = clients, root = fd, access = access, policy = policy, root_path = root, jobs = jobs}
+    server := new(Server) // the transport keeps pointing at it
+    defer free(server)
+    server.identity, server.clients, server.root, server.access = own, clients, fd, access
+    server.policy, server.root_path, server.jobs = policy, root, jobs
+    if !ecdh.private_key_set_bytes(&server.own, .X25519, server.identity.private[:]) { return error_exit("invalid identity") }
+    defer ecdh.private_key_clear(&server.own)
     server.policy_file = policy_path()
     server.listen = endpoint
-    server.relay = relay.endpoint
+    server.relayed = relay.address.kind != .None
     server.policy_required = env("ECO_POLICY") != ""
-    if _, valid := server_policy(&server); !valid { return error_exit("invalid or missing policy") }
+    if _, valid := server_policy(server); !valid { return error_exit("invalid or missing policy") }
     if path := os.get_env("ECO_DESKTOP_SOCKET", context.temp_allocator); path != "" {
         if !valid_local_path(path) { return error_exit("invalid or non-private desktop IPC endpoint") }
         server.desktop_socket = strings.clone_to_cstring(path)
@@ -819,16 +784,24 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
     when ODIN_OS == .Linux {
         if !server.controlled && !start_pair_console(server.pairing) { return error_exit("cannot read pairing answers from the console") }
     }
-    bulk: Bulk_Server
-    if bulk_enabled() && !enable_bulk(endpoint, &bulk) { return error_exit("cannot listen for bulk TCP") }
-    defer clear_bulk(&bulk)
-    defer ecdh.private_key_clear(&server.own)
-    defer for &link in server.links {
-        if link == nil { continue }
-        // Let warm clients reconnect immediately after a managed listener restart.
-        if link.verified { _ = send_record(link, .Close, []byte{0}, link.remote) }
-        close_link(&link)
+    desc := tp.Endpoint_Desc{identity = own, authorize = {server, admits}, max_connections = LINKS_MAX, max_per_key = LINKS_MAX}
+    server.local.pairing, server.internet.net.pairing = server, server
+    if !net_open(&server.local, endpoint, desc) {
+        exit := error_exit("cannot listen on UDP. The port may be in use")
+        probe, probe_err := net.make_bound_udp_socket(endpoint.address, endpoint.port)
+        if probe_err == nil { net.close(probe) }
+        return EXIT_ADDRESS_IN_USE if probe_err == net.Bind_Error.Address_In_Use else exit
     }
+    defer net_close(&server.local)
+    if server.relayed {
+        server.internet.config = relay
+        outside := net.Endpoint{address = endpoint.address}
+        if !net_open(&server.internet.net, outside, desc) { return error_exit("cannot bind relay socket") }
+        if relay.mapped { mapping_begin(&server.internet.mapping, &server.internet.net) }
+    }
+    defer net_close(&server.internet.net)
+    defer mapping_end(&server.internet.mapping)
+    defer for &link in server.links { if link != nil { close_link(&link) } }
 
     children := eco_child_events()
     if children < 0 { return error_exit("cannot subscribe to child exit") }
@@ -836,82 +809,46 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
     eco_listening(c.int(endpoint.port))
     if ODIN_OS == .Linux && eco_ring_setup() == 1 { eco_ring_ready() }
     defer eco_ring_close()
-    buffer: [MAX_PACKET+1]byte
-    scratch: [KCP_MTU]byte
+    buffer: [256]byte
     for eco_stopping() == 0 {
         _ , _ = runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
         if server.invite.code != {} && !invite_live(&server.invite) { server.invite = {} }
-        if relay.endpoint.port != 0 {
-            if registration.link.id == 0 ||
-               time.tick_since(registration.link.born) >= 15*time.Second {
-                if !relay_begin(&registration, &relay, sockets[1], own) {
-                    return error_exit("cannot initialize relay registration")
-                }
-            }
-            // After direct traffic some hosts stop receiving invitations until they
-            // send to the relay again. Refresh within the four-second dial window.
-            recent := last_direct != {} && time.tick_since(last_direct) < 4*time.Second
-            slow := registration.link.verified && !recent
-            relay_send(&registration, 5*time.Second if slow else time.Second)
-            publish_invite(&registration, &server.invite)
-        }
         for eco_read(children, raw_data(buffer[:]), c.int(len(buffer))) > 0 {}
-        for sock in sockets[:socket_count] {
-            for _ in 0..<64 {
-                n, from, read_err := net.recv_udp(sock, buffer[:])
-                if read_err != nil { break }
-                if sock != udp && same_endpoint(from, relay.endpoint) &&
-                   n >= HEADER_SIZE && buffer[4] >= 128 {
-                    relay_input(&registration, buffer[:n], clients, &server.invite)
-                    continue
-                }
-                if !TERMINAL_RELAY && same_endpoint(from, relay.endpoint) { continue }
-                receive_server(&server, sock, buffer[:n], scratch[:], from)
-            }
+        update_net(server, &server.local)
+        if server.relayed {
+            update_net(server, &server.internet.net)
+            tick_registration(&server.internet, &server.invite)
         }
         timeout: c.int = 1000
         if server.pairing.active {
-            tick_pair(&server)
+            tick_pair(server)
             timeout = 100
         }
         fds, events: [66]c.int
-        fds[0], events[0] = udp_fd, POLL_READ
+        fds[0], events[0] = server.local.fd, POLL_READ
         fds[1], events[1] = children, POLL_READ
         count := 2
-        if wan_fd >= 0 {
-            fds[count], events[count] = wan_fd, POLL_READ
+        if server.relayed {
+            fds[count], events[count] = server.internet.net.fd, POLL_READ
             count += 1
         }
         if server.controlled {
-            poll_control(&server, &control, &fds[count], &events[count], &timeout)
+            poll_control(server, &control, &fds[count], &events[count], &timeout)
             count += 1
         }
-        poll_bulk(&bulk, &server, fds[:], events[:], &count, &timeout)
         for &link in server.links {
             if link == nil { continue }
-            if relay.endpoint.port != 0 && link.verified &&
-               !using_relay(link) &&
-               (last_direct == {} || time.tick_diff(last_direct, link.seen) > 0) {
-                last_direct = link.seen
-            }
             timeout = min(timeout, 200)
-            if (link.grant_expiry != 0 && unix_now() >= link.grant_expiry) || !binding_valid(&link.binding) {
-                _ = send_record(link, .Close, []byte{0}, link.remote)
-                link.closing = true
-            }
-            if link.closing ||
-               (time.tick_since(link.born) >= SESSION_LIFETIME && !has_streams(link)) ||
-               time.tick_since(link.seen) >= IDLE_LIFETIME ||
-               (!link.verified && time.tick_since(link.born) >= 4*time.Second) {
+            if link.closing || link.grant_expiry != 0 && unix_now() >= link.grant_expiry || !binding_valid(&link.binding) {
                 close_link(&link)
                 continue
             }
-            if drain_pacer(link) { timeout = min(timeout, 1) }
             for &stream in link.streams {
                 if stream == nil { continue }
-                progressed := process_stream(&server, &stream)
-                timeout = min(timeout, 10)
-                if progressed && stream != nil && ikcp_waitsnd(stream.kcp) < c.int(window_for(stream)) { timeout = 0 }
+                progressed := process_stream(server, &stream)
+                if stream == nil { continue }
+                if stream.application != nil { timeout = min(timeout, 10) }
+                if progressed && stream_ready(stream) { timeout = 0 }
                 if stream == nil || stream.application == nil || count+2 > len(fds) { continue }
                 call := cast(^Server_Call)stream.application
                 if call.desktop != nil && call.file >= 0 {
@@ -923,19 +860,19 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
                 }
                 if call.op == .Tcp || call.op == .Udp {
                     mask: c.int
-                    if !call.output_end && ikcp_waitsnd(stream.kcp) < c.int(window_for(stream)) { mask |= POLL_READ }
+                    if !call.output_end && stream_ready(stream) { mask |= POLL_READ }
                     if call.connecting || call.input_offset < call.input_used { mask |= POLL_WRITE }
                     fds[count], events[count] = call.file, mask
                     count += 1
                 }
                 if call.relay == .Open && call.file >= 0 {
                     mask: c.int
-                    if ikcp_waitsnd(stream.kcp) < c.int(window_for(stream)) { mask |= POLL_READ }
+                    if stream_ready(stream) { mask |= POLL_READ }
                     if call.input_offset < call.input_used { mask |= POLL_WRITE }
                     fds[count], events[count] = call.file, mask
                     count += 1
                 }
-                if (call.op == .Run || call.op == .Tty) && ikcp_waitsnd(stream.kcp) < c.int(window_for(stream)) {
+                if (call.op == .Run || call.op == .Tty) && stream_ready(stream) {
                     for file in call.output {
                         if file >= 0 {
                             fds[count], events[count] = file, POLL_READ
@@ -945,17 +882,15 @@ serve :: proc(endpoint: net.Endpoint, own: ^ecdh.Private_Key, clients: string,
                 }
             }
         }
-        // Flush reliable traffic before sending the next paced video burst.
         if video := server.desktop_stream; video != nil {
-            desktop := cast(^Server_Call)video.application
-            d := desktop.desktop
-            if d.phase == .Send_Frame { pump_video_frame(video, d) }
-            if d.phase == .Send_Frame { timeout = 0 }
+            d := (cast(^Server_Call)video.application).desktop
             if d.phase == .Waiting {
                 remaining := -time.tick_since(d.next_capture)
-                timeout = min(timeout, c.int(max(0, (remaining+time.Millisecond-1)/time.Millisecond)))
+                timeout = min(timeout, c.int(max(1, (remaining+time.Millisecond-1)/time.Millisecond)))
             }
         }
+        timeout = net_wait(&server.local, timeout)
+        if server.relayed { timeout = net_wait(&server.internet.net, timeout) }
         _ = eco_poll(raw_data(fds[:]), raw_data(events[:]), c.int(count), timeout)
     }
     return 0

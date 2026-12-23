@@ -2,7 +2,6 @@ package eco
 
 import "core:c"
 import "core:crypto"
-import "core:crypto/ecdh"
 import "core:crypto/ed25519"
 import "core:encoding/hex"
 import "core:fmt"
@@ -136,7 +135,7 @@ issue_capability :: proc(args: []string) -> int {
     return 0
 }
 
-verify_capability :: proc(policy: ^Policy, peer: ^ecdh.Public_Key, token: []byte) -> (Grant, bool) {
+verify_capability :: proc(policy: ^Policy, client: [32]byte, token: []byte) -> (Grant, bool) {
     if !policy.required {
         return Grant{scope = ".", mask = CAP_ALL}, len(token) == 0
     }
@@ -148,8 +147,7 @@ verify_capability :: proc(policy: ^Policy, peer: ^ecdh.Public_Key, token: []byte
        string(token[10:42]) != string(policy.server_key[:]) {
         return {}, false
     }
-    client: [32]byte
-    ecdh.public_key_bytes(peer, client[:])
+    client := client
     if string(token[42:74]) != string(client[:]) { return {}, false }
     expiry := get_u64(token[2:])
     now := u64(time.to_unix_seconds(time.now()))

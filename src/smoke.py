@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import time
 
-BINARY = Path(__file__).resolve().parent.parent / "bin" / "eco"
+BINARY = Path(os.environ.get("ECO_BINARY") or Path(__file__).resolve().parent.parent / "bin" / "eco")
 
 
 def cli(*args, env=None, data=None, timeout=12, check=True):

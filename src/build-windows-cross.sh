@@ -14,13 +14,13 @@ target=.eco-deps/windows_amd64
 mkdir -p "$target" bin
 compiler="$toolchain/x86_64-w64-mingw32-clang"
 for source in src/platform_windows_io.c src/platform_windows_fs.c \
-              src/platform_windows_process.c .eco-deps/kcp/ikcp.c; do
+              src/platform_windows_process.c; do
     "$compiler" -O2 -Wall -Wextra -Werror -Wno-unused-parameter -c "$source" \
         -o "$target/$(basename "$source" .c).obj"
 done
 "$toolchain/llvm-ar" rcs "$target/eco_platform.lib" \
     "$target/platform_windows_io.obj" "$target/platform_windows_fs.obj" \
-    "$target/platform_windows_process.obj" "$target/ikcp.obj"
+    "$target/platform_windows_process.obj"
 cp "$target/eco_platform.lib" .eco-deps/eco_platform.lib
 program=eco
 if [ "$mode" = desktop ]; then

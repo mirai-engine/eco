@@ -1,11 +1,12 @@
 package eco
 
+import "base:runtime"
 import "core:c"
-import "core:crypto/ecdh"
+import "core:fmt"
 import "core:net"
 import "core:strings"
 import "core:time"
-import dw "desktop_wire"
+import tp "transport"
 
 when ODIN_OS == .Windows {
     foreign import platform "../.eco-deps/eco_platform.lib"
@@ -22,36 +23,38 @@ foreign platform {
     eco_start_daemon :: proc(args: [^]cstring) -> c.int ---
 }
 
+IDLE_LIFETIME :: 2*time.Minute
+CALL_QUEUE :: 8 // messages a call passes before the others have their turn
+
 Local_Call :: struct {
     fd: c.int,
     stream: ^Stream,
-    video: ^Video_Receiver,
+    // The first message waits in input for a connection, or to go once more on the next one.
+    waiting: int,
     input, output: [FRAME_MAX]byte,
     used, out_len, out_pos: int,
-    complete, disconnecting, batch, redialed, downloading: bool,
-    query_id: u32,
-    query_link: ^Link,
-    query_len, query_attempts: int,
-    route_started: time.Tick,
-    next_query: time.Tick,
-    last_touch, opened: time.Tick,
+    complete, disconnecting, batch, repeated, video: bool,
+    frame_left: int, // of the video frame that is passing
+    route_started, opened: time.Tick,
 }
 
 Bridge :: struct {
-    endpoint, lan: net.Endpoint,
+    net: Net,
+    address, last: tp.Address, // as configured, and where it answered from last
+    peer: tp.Key,
+    claim: []byte,
     relay: Relay_Config,
-    recovery: Relay_Dial,
-    checked_direct: time.Tick,
-    udp: net.UDP_Socket,
-    udp_fd: c.int,
-    link: ^Link,
-    links: [STREAM_MAX]^Link,
-    query_serial: u32,
-    own: ^ecdh.Private_Key,
-    peer: ^ecdh.Public_Key,
+    mapping: Mapping,
+    // One connection serves every call. While there is none, or it stands still, others are tried: to the
+    // address, and to where the coordinator says the peer is. The first that answers is taken.
+    link: Link,
+    direct, introduced, hub: tp.Connection,
+    dialed: time.Tick,
+    failure: tp.Disconnect_Reason,
+    received: u64, // datagrams
+    heard: time.Tick,
     calls: [STREAM_MAX]^Local_Call,
-    idle, keepalive: time.Tick,
-    token: []byte,
+    idle: time.Tick,
 }
 
 frame_local :: proc(packet: []byte, data: []byte) -> int {
@@ -105,80 +108,131 @@ close_local :: proc(slot: ^^Local_Call) {
     call := slot^
     close_fd(&call.fd)
     detach_local_stream(call)
-    if call.video != nil { free(call.video) }
     free(call)
     slot^ = nil
 }
 
 detach_local_stream :: proc(call: ^Local_Call) {
-    if call.stream != nil {
-        for &stream in call.stream.link.streams {
-            if stream == call.stream {
-                free_stream(&stream)
-                call.stream = nil
-                break
-            }
+    if call.stream != nil { free_stream(call.stream); call.stream = nil }
+}
+
+// Tries the address at once, and the coordinator when that brings nothing soon.
+dial :: proc(b: ^Bridge) {
+    if b.dialed != {} { return }
+    b.dialed, b.failure = time.tick_now(), .None
+    b.direct, _ = tp.endpoint_connect(&b.net.endpoint, {peer = b.peer, claim = b.claim, addresses = {b.address, b.last}})
+}
+
+dial_introduced :: proc(b: ^Bridge) {
+    e := &b.net.endpoint
+    b.hub, _ = tp.endpoint_connect(e, {peer = b.relay.key, addresses = {b.relay.address}})
+    b.introduced, _ = tp.endpoint_connect(e, {peer = b.peer, claim = b.claim, coordinator = b.hub})
+    if b.relay.mapped { mapping_begin(&b.mapping, &b.net) }
+}
+
+end_dial :: proc(b: ^Bridge) {
+    for id in ([3]tp.Connection{b.direct, b.introduced, b.hub}) { _ = tp.endpoint_abort(&b.net.endpoint, id) }
+    b.direct, b.introduced, b.hub, b.dialed = 0, 0, 0, {}
+}
+
+// Of two attempts, the reason that says most: a refusal comes from the peer itself.
+failure_rank :: proc(reason: tp.Disconnect_Reason) -> int {
+    #partial switch reason {
+    case .Unauthorized, .Protocol, .Full: return 3
+    case .No_Path: return 2
+    case .Absent: return 1
+    }
+    return 0
+}
+
+connect_failure :: proc(reason: tp.Disconnect_Reason) -> string {
+    detail := "no authenticated direct path. The computer may be off, unreachable or not running Eco, or its key changed"
+    #partial switch reason {
+    case .Unauthorized: detail = "that computer does not allow this device, or not this folder"
+    case .Protocol: detail = "that computer runs another version of Eco. Update both"
+    case .Full: detail = "that computer has too many connections"
+    case .No_Path: detail = "no authenticated direct path. The coordinator reached that computer, and nothing gets through between the two networks"
+    case .Absent: detail = "no authenticated direct path. That computer does not answer at its address and is not connected to the coordinator"
+    }
+    return fmt.tprintf("cannot establish Noise session: %s", detail)
+}
+
+tick_dial :: proc(b: ^Bridge, now: time.Tick) {
+    e := &b.net.endpoint
+    if b.link.id != 0 {
+        // An open stream brings something every two seconds. After that the peer, or the way to it, has moved,
+        // and an introduction makes both sides open their NAT again. The connection then goes on by itself.
+        stats, _ := tp.connection_stats(e, b.link.id)
+        if stats.packets_received != b.received || !bridge_busy(b) { b.received, b.heard = stats.packets_received, now }
+        if b.relay.address.kind != .None && b.dialed == {} && time.tick_diff(b.heard, now) >= 3*time.Second {
+            b.dialed = now
+            dial_introduced(b)
         }
+        return
+    }
+    if b.dialed == {} { return }
+    refused := failure_rank(b.failure) == 3
+    if b.relay.address.kind != .None && b.introduced == 0 && b.hub == 0 && !refused {
+        if time.tick_diff(b.dialed, now) < 500*time.Millisecond && b.direct != 0 { return }
+        if time.tick_diff(b.dialed, now) < CONNECT_SECONDS*time.Second { dial_introduced(b); return }
+    }
+    if refused || b.direct == 0 && b.introduced == 0 {
+        text := connect_failure(b.failure)
+        end_dial(b)
+        for call in b.calls { if call != nil && call.waiting > 0 { call.waiting = 0; local_failure(call, text) } }
     }
 }
 
-connect_bridge :: proc(bridge: ^Bridge) -> bool {
-    if bridge.link != nil { return true }
-    for &slot in bridge.links {
-        if slot != nil { continue }
-        link := new(Link)
-        if !connect_link(bridge.udp, bridge.endpoint, bridge.own, bridge.peer, bridge.token,
-                         false, link, bridge.udp_fd, bridge.lan, &bridge.relay) {
-            free(link)
-            return false
-        }
-        slot = link
-        bridge.checked_direct = time.tick_now()
-        if !using_relay(link) { bridge.endpoint = link.remote }
-        bridge.link = link
-        return true
-    }
+bridge_busy :: proc(b: ^Bridge) -> bool {
+    for call in b.calls { if call != nil && call.stream != nil { return true } }
     return false
 }
 
-// Rediscover a stalled path with an encrypted keepalive. Never replay an application call.
-recover_path :: proc(bridge: ^Bridge, link: ^Link, now: time.Tick) {
-    if (bridge.lan.port == 0 && bridge.relay.endpoint.port == 0) || link.closing { return }
-    if link == bridge.link && !using_relay(link) {
-        bridge.endpoint = link.remote
-    }
-    if time.tick_diff(link.seen, now) < 200*time.Millisecond {
-        link.lan_wait, link.lan_probe = {}, {}
-        relay_recover(bridge, link, now, false)
-        return
-    }
-    pending := has_pending_query(bridge, link)
-    if !pending {
-        for stream in link.streams {
-            if stream != nil && ikcp_waitsnd(stream.kcp) > 0 { pending = true; break }
+bridge_event :: proc(b: ^Bridge, event: tp.Event) {
+    e := &b.net.endpoint
+    #partial switch event.kind {
+    case .Connected:
+        if event.connection == b.hub { mapping_advertise(&b.mapping, e, b.hub); return }
+        if event.connection != b.direct && event.connection != b.introduced { return }
+        if b.link.id == 0 {
+            if event.connection == b.direct { b.direct = 0 } else { b.introduced = 0 }
+            b.link = {net = &b.net, id = event.connection}
+            b.received, b.heard = 0, time.tick_now()
         }
+        end_dial(b)
+    case .Disconnected:
+        switch event.connection {
+        case b.link.id: lose_link(b, event.reason)
+        case b.hub: b.hub = 0
+        case b.direct, b.introduced:
+            if event.connection == b.direct { b.direct = 0 } else { b.introduced = 0 }
+            if b.link.id != 0 { end_dial(b); return }
+            if b.failure == .None || failure_rank(event.reason) > failure_rank(b.failure) { b.failure = event.reason }
+        }
+    // This end serves nobody, whoever asks.
+    case .Opened: _ = tp.stream_reset(e, event.stream)
     }
-    if !pending {
-        link.lan_wait, link.lan_probe = {}, {}
-        relay_recover(bridge, link, now, false)
-        return
-    }
-    if link.lan_wait == {} { link.lan_wait = now; return }
-    if time.tick_diff(link.lan_wait, now) < 300*time.Millisecond { return }
-    relay_recover(bridge, link, now, true)
-    if bridge.lan.port == 0 ||
-       (link.lan_probe != {} && time.tick_diff(link.lan_probe, now) < time.Second) { return }
-    link.lan_probe = now
-    _ = send_record(link, .Keepalive, []byte{0}, bridge.lan)
 }
 
-tick_keepalives :: proc(bridge: ^Bridge, now: time.Tick) {
-    if time.tick_diff(bridge.keepalive, now) < 25*time.Second { return }
-    bridge.keepalive = now
-    for link in bridge.links {
-        if link == nil || link.closing || (link != bridge.link && !has_streams(link)) { continue }
-        _ = send_record(link, .Keepalive, []byte{0}, link.remote)
+// A call that only asked something asks the next connection. Of any other nobody knows what it did.
+lose_link :: proc(b: ^Bridge, reason: tp.Disconnect_Reason) {
+    why := "no answer from the other computer" if reason == .Timeout else "the other computer ended the session or restarted"
+    text := fmt.tprintf("connection lost: %s; remote outcome may be unknown", why)
+    for call in b.calls {
+        if call == nil || call.stream == nil { continue }
+        op := Op(call.input[2])
+        again := !call.repeated && !call.complete && !call.disconnecting && call.waiting > 0 && (op == .Ping || op == .Stat)
+        detach_local_stream(call)
+        if again { call.repeated = true }
+        else if call.disconnecting { call.complete = true }
+        else if !call.complete {
+            call.waiting = 0
+            if call.out_pos > 0 && call.out_pos < call.out_len { close_fd(&call.fd) }
+            local_failure(call, text)
+        }
     }
+    b.last = tp.address_from_endpoint(link_remote(&b.link))
+    b.link = {}
 }
 
 read_call_input :: proc(call: ^Local_Call) -> ([]byte, bool) {
@@ -210,21 +264,59 @@ disconnect_local :: proc(call: ^Local_Call) {
     close_fd(&call.fd)
     if call.stream != nil && !call.complete && !call.disconnecting {
         reply(call.stream, .Cancel)
-        flush_stream(call.stream)
         call.disconnecting = true
         call.opened = time.tick_now()
     }
 }
 
-forward_local :: proc(bridge: ^Bridge, call: ^Local_Call) -> bool {
-    if (call.query_id != 0 && call.query_link.closing) ||
-       (call.stream != nil && call.stream.link.closing && !call.complete) { return false }
-    if call.stream != nil && call.stream.direct_only && using_relay(call.stream.link) {
-        // Drop pending retransmissions without sending Cancel or truncating a local frame.
-        detach_local_stream(call)
-        if call.disconnecting || (call.out_pos > 0 && call.out_pos < call.out_len) { return false }
-        if !call.complete { local_failure(call, DIRECT_REQUIRED) }
+// The first message of a call names the operation and opens its stream.
+open_local :: proc(bridge: ^Bridge, call: ^Local_Call) {
+    if bridge.link.id == 0 { dial(bridge); return }
+    id, err := tp.stream_open(&bridge.net.endpoint, bridge.link.id)
+    if err == .Gone { return } // its end is being told
+    if err != nil {
+        call.waiting = 0
+        local_failure(call, "no remote stream available")
+        return
     }
+    call.stream = new_stream(&bridge.link, id)
+    message := call.input[2:2+call.waiting]
+    op := Op(message[0])
+    call.video = op == .Desktop_Stream
+    _ = send_message(call.stream, message[0], message[1:])
+    if op != .Ping && op != .Stat { call.waiting = 0 }
+}
+
+// What the server says goes on to the local caller as it is.
+relay_reply :: proc(call: ^Local_Call, message: []byte) {
+    op := Op(message[0])
+    call.complete = op == .Done || op == .Failure
+    if call.disconnecting { return }
+    call.waiting = 0
+    if call.route_started != {} && op == .Done {
+        text := fmt.tprintf("udp\t%s\t%d us\n", net.endpoint_to_string(link_remote(call.stream.link), context.temp_allocator),
+                            i64(time.tick_since(call.route_started)/time.Microsecond))
+        line := make([]byte, 1+len(text), context.temp_allocator)
+        line[0] = byte(Op.Stdout)
+        copy(line[1:], text)
+        call.out_len = frame_local(call.output[:], line)
+        call.out_len += frame_local(call.output[call.out_len:], message)
+        call.route_started = {}
+    } else {
+        call.out_len = frame_local(call.output[:], message)
+    }
+    call.out_pos = 0
+    if call.video {
+        // A frame that arrived here makes room for another. The server takes no picture before.
+        if op == .Info && len(message) == 5 { call.frame_left = int(get_u32(message[1:])) }
+        if op == .Stdout {
+            call.frame_left -= len(message)-1
+            if call.frame_left == 0 { reply(call.stream, .Touch) }
+        }
+    }
+}
+
+forward_local :: proc(bridge: ^Bridge, call: ^Local_Call) -> bool {
     if call.out_pos < call.out_len && call.fd >= 0 {
         body := call.output[call.out_pos:call.out_len]
         n := eco_write(call.fd, raw_data(body), c.int(len(body)))
@@ -233,125 +325,63 @@ forward_local :: proc(bridge: ^Bridge, call: ^Local_Call) -> bool {
     }
     if call.complete && (call.out_pos == call.out_len || call.fd < 0) {
         if !call.batch || call.fd < 0 { return false }
-        call.complete = false
+        detach_local_stream(call)
+        call.complete, call.repeated = false, false
         call.opened = time.tick_now()
     }
     if call.disconnecting && time.tick_since(call.opened) >= 2*time.Second { return false }
-    if call.query_id != 0 {
+    if call.stream == nil && call.waiting > 0 {
         if call.fd < 0 { return false }
-        retry_query(bridge, call)
+        open_local(bridge, call)
         return true
     }
     if call.stream == nil && !call.batch && time.tick_since(call.opened) >= 10*time.Second { return false }
-    if call.fd >= 0 && !call.complete && (call.stream == nil || ikcp_waitsnd(call.stream.kcp) < c.int(window_for(call.stream))) {
+    if call.fd >= 0 && !call.complete && call.waiting == 0 && (call.stream == nil || stream_ready(call.stream)) {
         // Header and body may arrive separately, even for localhost writes.
-        for _ in 0..<window_for(call.stream) {
+        for _ in 0..<CALL_QUEUE {
             message, ok := read_call_input(call)
             if !ok { disconnect_local(call); break }
             if message == nil { break }
-            if call.stream == nil {
-                op := Op(message[0])
-                if op == .Session && !call.batch && len(message) == 1 {
-                    call.batch = true
-                    call.out_len = frame_local(call.output[:], []byte{byte(Op.Ready)})
-                    call.out_pos = 0
-                    return true
-                }
-                if call.batch && op != .Ping && op != .Stat {
-                    local_failure(call, "local session accepts ping and stat")
-                    return true
-                }
-                if !connect_bridge(bridge) {
-                    local_failure(call, "cannot establish Noise session: no authenticated direct path")
-                    return true
-                }
-                if op == .Route {
-                    if len(message) != 1 {
-                        local_failure(call, "invalid route request")
-                        return true
-                    }
-                    // Route diagnostics stay local. Only a standard ping crosses the wire.
-                    call.route_started = time.tick_now()
-                    message[0], op = byte(Op.Ping), .Ping
-                }
-                if op == .Ping || op == .Stat {
-                    bridge.query_serial += 1
-                    if bridge.query_serial == 0 { bridge.query_serial = 1 }
-                    call.query_id = bridge.query_serial
-                    call.query_link = bridge.link
-                    call.query_len = len(message)
-                    call.query_attempts = 0
-                    call.redialed = false
-                    call.next_query = {}
-                    retry_query(bridge, call)
-                    return true
-                }
-                direct_only := !relay_allows(message)
-                if direct_only && using_relay(bridge.link) {
-                    local_failure(call, DIRECT_REQUIRED)
-                    return true
-                }
-                call.stream = new_stream(bridge.link, bridge.link.high_stream+1)
-                if call.stream == nil {
-                    local_failure(call, "no remote stream available")
-                    return true
-                }
-                call.stream.direct_only = direct_only
-                call.downloading = op == .Read || op == .Desktop_Capture || op == .Desktop_Query
-                call.stream.bulk = call.downloading || op == .Write
-                if op == .Desktop_Stream {
-                    call.video = new(Video_Receiver)
-                    call.video.codec = dw.stream_codec(message[1:])
-                }
+            if call.stream != nil {
+                if !send_message(call.stream, message[0], message[1:]) || !stream_ready(call.stream) { break }
+                continue
             }
-            if !send_message(call.stream, message[0], message[1:]) {
-                local_failure(call, "cannot queue request")
+            op := Op(message[0])
+            if op == .Session && !call.batch && len(message) == 1 {
+                call.batch = true
+                call.out_len, call.out_pos = frame_local(call.output[:], []byte{byte(Op.Ready)}), 0
                 return true
             }
-            if ikcp_waitsnd(call.stream.kcp) >= c.int(window_for(call.stream)) { break }
+            if call.batch && op != .Ping && op != .Stat {
+                local_failure(call, "local session accepts ping and stat")
+                return true
+            }
+            if op == .Route {
+                if len(message) != 1 { local_failure(call, "invalid route request"); return true }
+                // Route diagnostics stay local. Only a standard ping crosses the wire.
+                call.route_started = time.tick_now()
+                message[0] = byte(Op.Ping)
+            }
+            call.waiting = len(message)
+            open_local(bridge, call)
+            return true
         }
     }
     if call.stream == nil { return call.fd >= 0 }
-    // A download can lose its return path with no client data left for KCP to retransmit.
-    silent := time.tick_since(call.stream.last_seen)
-    interval := 10*time.Second
-    if call.downloading && call.out_pos == call.out_len && silent >= 500*time.Millisecond {
-        interval = 500*time.Millisecond
+    _ = stream_ready(call.stream)
+    for call.out_pos == call.out_len && !call.complete {
+        packet: [MESSAGE_MAX]byte = ---
+        message := read_message(call.stream, packet[:])
+        if message == nil { break }
+        relay_reply(call, message)
     }
-    if !call.complete && !call.disconnecting && time.tick_since(call.last_touch) >= interval &&
-       ikcp_waitsnd(call.stream.kcp) < c.int(window_for(call.stream)) {
-        call.last_touch = time.tick_now()
-        reply(call.stream, .Touch)
+    if call.stream.ended && !call.complete && bridge.link.id != 0 && call.out_pos == call.out_len {
+        local_failure(call, "the other computer ended this request; its outcome may be unknown")
     }
-    if silent >= ACTIVE_TIMEOUT {
-        local_failure(call, "remote stream timed out; result may be unknown")
-        return true
-    }
-    if call.out_pos == call.out_len {
-        packet: [MESSAGE_MAX]byte
-        message: []byte
-        if !call.disconnecting && call.video != nil && call.video.output_offset > 0 {
-            message = read_video_output(call.video, packet[:])
-        }
-        if message == nil { message = read_message(call.stream, packet[:]) }
-        if message == nil && !call.disconnecting && call.video != nil {
-            message = read_video_output(call.video, packet[:])
-        }
-        if message != nil {
-            op := Op(message[0])
-            call.complete = op == .Done || op == .Failure
-            if !call.disconnecting {
-                call.out_len = frame_local(call.output[:], message)
-                call.out_pos = 0
-            }
-        }
-    }
-    flush_stream(call.stream)
-    if call.disconnecting && call.complete { return false }
-    return true
+    return !(call.disconnecting && call.complete)
 }
 
-client_daemon :: proc(path: string, endpoint: net.Endpoint, own: ^ecdh.Private_Key, peer: ^ecdh.Public_Key, token: []byte) -> int {
+client_daemon :: proc(path: string, endpoint: net.Endpoint, own: tp.Key_Pair, peer: tp.Key, token: []byte) -> int {
     if !valid_local_path(path) { return error_exit("invalid or non-private IPC endpoint") }
     lock: c.int = -1
     when ODIN_OS != .Windows {
@@ -368,131 +398,67 @@ client_daemon :: proc(path: string, endpoint: net.Endpoint, own: ^ecdh.Private_K
     if listener < 0 { return error_exit("cannot listen on the local socket") }
     defer _ = eco_unlink(name)
     defer _ = eco_close(listener)
-    udp, err := net.make_unbound_udp_socket(family(endpoint))
-    if err != nil { return error_exit("cannot open UDP", err) }
-    udp_fd := eco_socket_fd(uintptr(udp))
-    if udp_fd < 0 { net.close(udp); return error_exit("cannot register UDP socket") }
-    defer _ = eco_close(udp_fd)
-    if eco_fd_setup(udp_fd, 1) < 0 { return error_exit("cannot configure UDP socket") }
+    bridge := new(Bridge)
+    defer free(bridge)
+    bridge.address, bridge.peer, bridge.claim = tp.address_from_endpoint(endpoint), peer, token
+    bridge.idle = time.tick_now()
+    valid_relay: bool
+    bridge.relay, valid_relay = relay_for_endpoint(endpoint)
+    if !valid_relay { return error_exit("invalid IPv4 relay configuration") }
+    any := net.Endpoint{address = net.IP4_Any}
+    if family(endpoint) == .IP6 { any.address = net.IP6_Any }
+    if !net_open(&bridge.net, any, {identity = own}) { return error_exit("cannot open UDP") }
+    defer net_close(&bridge.net)
+    defer mapping_end(&bridge.mapping)
+    defer for &call in bridge.calls { close_local(&call) }
+    if env("ECO_HOST") != "" && env("ECO_LAN") != "0" && lan_destination(endpoint).port != 0 &&
+       net.set_option(bridge.net.udp.socket, .Broadcast, true) == nil {
+        bridge.net.lan_port = u16(endpoint.port)
+    }
 
     _ = eco_ring_setup()
     defer eco_ring_close()
-    started := time.tick_now()
-    bridge := Bridge{endpoint = endpoint, udp = udp, udp_fd = udp_fd, own = own, peer = peer,
-                     idle = started, keepalive = started, token = token}
-    valid_relay: bool
-    bridge.relay, valid_relay = relay_for_endpoint(endpoint)
-    if !valid_relay {
-        return error_exit("invalid IPv4 relay configuration")
-    }
-    mapping: Port_Map
-    if env("ECO_PORTMAP") == "1" { bridge.relay.mapping = &mapping }
-    defer portmap_close(&mapping)
-    if env("ECO_HOST") != "" && env("ECO_LAN") != "0" && !bridge.relay.only {
-        lan := lan_destination(endpoint)
-        if lan.port != 0 && net.set_option(udp, .Broadcast, true) == nil { bridge.lan = lan }
-    }
-    defer {
-        relay_clear(&bridge.recovery)
-        for &call in bridge.calls { close_local(&call) }
-        for &link in bridge.links { if link != nil { close_client_link(&link) } }
-    }
-    packet: [MAX_PACKET+1]byte
-    scratch: [KCP_MTU]byte
     for eco_stopping() == 0 {
-        for _ in 0..<64 {
-            n, from, read_err := net.recv_udp(udp, packet[:])
-            if read_err != nil { break }
-            if bridge.relay.only && !same_endpoint(from, bridge.relay.endpoint) { continue }
-            if n >= HEADER_SIZE && packet[4] >= 128 && same_endpoint(from, bridge.relay.endpoint) {
-                relay_input(&bridge.recovery, packet[:n])
-                continue
-            }
-            if !TERMINAL_RELAY && same_endpoint(from, bridge.relay.endpoint) { continue }
-            header, ok := parse_header(packet[:n])
-            if !ok { continue }
-            for link in bridge.links {
-                if link == nil || header.id != link.id { continue }
-                if result := receive_record(link, header, from, packet[:n], scratch[:], false, udp);
-                   result != nil {
-                    if header.kind == .Desktop_Frame {
-                        receive_desktop_frame(&bridge, link, result)
-                    } else {
-                        receive_query_result(&bridge, link, result)
-                    }
-                }
-                break
-            }
-        }
+        _, _ = runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+        for event in tp.endpoint_update(&bridge.net.endpoint, seconds()) { bridge_event(bridge, event) }
+        now := time.tick_now()
+        tick_dial(bridge, now)
         for &call in bridge.calls {
             if call != nil { continue }
             fd := eco_accept_local(listener)
             if fd < 0 { break }
             call = new(Local_Call)
-            call.fd, call.opened, call.last_touch = fd, time.tick_now(), time.tick_now()
+            call.fd, call.opened = fd, now
         }
 
         fds, events: [66]c.int
-        fds[0], events[0] = udp_fd, POLL_READ
+        fds[0], events[0] = bridge.net.fd, POLL_READ
         fds[1], events[1] = listener, POLL_READ
         count := 2
         active := false
-        deadline: c.int = 1000
-        if link := bridge.link; link != nil &&
-           (link.closing || time.tick_since(link.seen) > 60*time.Second ||
-            time.tick_since(link.born) >= SESSION_LIFETIME-time.Minute ||
-            link.high_stream >= max(u32)-STREAM_HISTORY || link.send_number >= RECORD_LIMIT/2) {
-            bridge.link = nil
-        }
-        for &link in bridge.links {
-            if link != nil && link != bridge.link && !has_streams(link) && !has_pending_query(&bridge, link) {
-                close_client_link(&link)
-            }
-        }
+        deadline: c.int = 1000 if bridge.dialed == {} else 50
         for &call in bridge.calls {
             if call == nil { continue }
-            if !forward_local(&bridge, call) {
+            if !forward_local(bridge, call) {
                 close_local(&call)
                 continue
             }
-            if call.stream != nil || call.query_id != 0 {
-                active = true
-                deadline = min(deadline, 10)
-            } else if !call.batch || call.out_pos < call.out_len {
-                active = true
-            }
-            if call.fd >= 0 {
-                mask: c.int
-                if call.query_id == 0 && !call.complete && (call.stream == nil || ikcp_waitsnd(call.stream.kcp) < c.int(window_for(call.stream))) {
-                    mask |= POLL_READ
-                }
-                if call.out_pos < call.out_len { mask |= POLL_WRITE }
-                if mask != 0 {
-                    fds[count], events[count] = call.fd, mask
-                    count += 1
-                }
+            if call.stream != nil || call.waiting > 0 || !call.batch || call.out_pos < call.out_len { active = true }
+            if call.disconnecting { deadline = min(deadline, 50) }
+            if call.fd < 0 { continue }
+            mask: c.int
+            if !call.complete && call.waiting == 0 && (call.stream == nil || stream_ready(call.stream)) { mask |= POLL_READ }
+            if call.out_pos < call.out_len { mask |= POLL_WRITE }
+            if mask != 0 {
+                fds[count], events[count] = call.fd, mask
+                count += 1
             }
         }
-        if active {
-            bridge.idle = time.tick_now()
-        }
-        now := time.tick_now()
-        tick_keepalives(&bridge, now)
+        if active { bridge.idle = now }
         if !active && time.tick_since(bridge.idle) >= IDLE_LIFETIME { break }
-        for &link in bridge.links {
-            if link == nil { continue }
-            recover_path(&bridge, link, now)
-            if drain_pacer(link) { deadline = min(deadline, 1) }
-        }
-        _ = eco_poll(raw_data(fds[:]), raw_data(events[:]), c.int(count), deadline)
+        _ = eco_poll(raw_data(fds[:]), raw_data(events[:]), c.int(count), net_wait(&bridge.net, deadline))
     }
     return 0
-}
-
-close_client_link :: proc(slot: ^^Link) {
-    link := slot^
-    _ = send_record(link, .Close, []byte{0}, link.remote)
-    free_link(slot)
 }
 
 valid_local_path :: proc(path: string) -> bool {

@@ -26,9 +26,8 @@ Desktop_Call :: struct {
     response_len, offset: int,
     deadline, next_capture: time.Tick,
     interval: time.Duration,
-    frame_id, timestamp: u32,
+    sent, shown: int, // frames
     codec: dw.Codec,
-    flags: byte,
     force, control: bool,
     fragments: [dynamic]byte,
     // A video call owns the server's single streaming slot until disposal.
@@ -124,7 +123,6 @@ open_desktop :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body:
         fps := time.Duration(body[0])
         desktop.interval = (time.Second + fps - 1) / fps
     }
-    if call.op == .Desktop_Capture || call.op == .Desktop_Query { stream.bulk = true }
     begin_desktop_request(desktop)
     when ODIN_OS == .Linux {
         // The first request may need interactive approval from the Wayland portal.
@@ -135,7 +133,6 @@ open_desktop :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body:
 dispose_desktop :: proc(desktop: ^Desktop_Call) {
     if desktop.video_slot != nil {
         if stream := desktop.video_slot^; stream != nil && stream.link.binding.once & CAP_VIEW != 0 {
-            _ = send_record(stream.link,.Close,[]byte{0},stream.link.remote)
             stream.link.closing = true
         }
         desktop.video_slot^ = nil
@@ -156,7 +153,6 @@ begin_desktop_request :: proc(desktop: ^Desktop_Call) {
             desktop.request[4+12] = byte(desktop.force)
             desktop.force = false
         }
-        desktop.timestamp = tick_ms()
         if desktop.next_capture == {} ||
            time.tick_since(desktop.next_capture) >= desktop.interval {
             desktop.next_capture = now
@@ -176,13 +172,14 @@ desktop_poll_mask :: proc(desktop: ^Desktop_Call) -> c.int {
 pump_desktop :: proc(stream: ^Stream, call: ^Server_Call) -> bool {
     desktop := call.desktop
     if desktop.phase == .Waiting {
-        if desktop.control || time.tick_since(desktop.next_capture) < 0 { return false }
+        if desktop.control || time.tick_since(desktop.next_capture) < 0 || !video_has_room(stream, desktop) { return false }
         begin_desktop_request(desktop)
     }
     if desktop.phase == .Send_Frame {
-        if call.op == .Desktop_Stream { return false }
-        if call.op == .Desktop_Capture && !desktop.info_sent {
-            reply(stream, .Info, desktop.response[1:desktop.start])
+        if call.op != .Desktop_Query && !desktop.info_sent {
+            size: [4]byte
+            put_u32(size[:], u32(desktop.response_len-desktop.start))
+            reply(stream, .Info, size[:] if call.op == .Desktop_Stream else desktop.response[1:desktop.start])
             desktop.info_sent = true
             return true
         }
@@ -190,7 +187,9 @@ pump_desktop :: proc(stream: ^Stream, call: ^Server_Call) -> bool {
         end := min(desktop.offset+MESSAGE_MAX-1, len(payload))
         if end > desktop.offset { reply(stream, .Stdout, payload[desktop.offset:end]) }
         desktop.offset = end
-        if end == len(payload) { finish_call(stream, call, 0) }
+        if end < len(payload) { return true }
+        if call.op == .Desktop_Stream { desktop.phase, desktop.sent = .Waiting, desktop.sent+1 }
+        else { finish_call(stream, call, 0) }
         return true
     }
     if time.tick_since(desktop.deadline) >= 0 {
@@ -250,15 +249,12 @@ pump_desktop :: proc(stream: ^Stream, call: ^Server_Call) -> bool {
         case .Desktop_Stream:
             if desktop.codec == .Mjpeg {
                 error = dw.check_capture(desktop.capture, response[1:])
-                desktop.flags = dw.VIDEO_KEY
-            } else if len(response) == 1 && desktop.frame_id != 0 && desktop.request[4+12] == 0 {
-                // An idle acknowledgement consumes neither a frame ID nor a new capture interval.
+            } else if len(response) == 1 && desktop.sent != 0 && desktop.request[4+12] == 0 {
+                // Nothing changed.
                 desktop.phase = .Waiting
                 return true
             } else if !valid_video_response(desktop.codec, response) {
                 error = "invalid video helper reply"
-            } else {
-                desktop.flags = response[2]
             }
         case .Desktop_Input:
             if len(response) == 1 {
@@ -280,13 +276,11 @@ pump_desktop :: proc(stream: ^Stream, call: ^Server_Call) -> bool {
         }
         desktop.phase = .Send_Frame
         desktop.info_sent = false
-        desktop.frame_id += 1
-        desktop.deadline = time.tick_add(time.tick_now(), VIDEO_FRAME_LIFETIME)
     }
     return true
 }
 
-// One outstanding helper request per controller. KCP provides bounded backpressure.
+// One outstanding helper request per controller. The stream provides bounded backpressure.
 receive_control :: proc(stream: ^Stream, call: ^Server_Call, op: Op, body: []byte) {
     d := call.desktop
     if (op != .Input && op != .Arguments) || len(body) == 0 ||
