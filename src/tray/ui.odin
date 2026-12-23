@@ -201,6 +201,56 @@ draw_badges_left :: proc(a: ^App, start_x, y, h: int, badges: []Badge) -> int {
     return x
 }
 
+compact_badge_width :: proc(a: ^App, b: Badge) -> int {
+    tw := text_width(a, b.label, 0)
+    icon_w := 12 + (4 if b.label != "" else 0) if b.glyph != .None else 0
+    return 12 + icon_w + tw
+}
+
+draw_compact_badge :: proc(a: ^App, x, y, h: int, b: Badge) -> int {
+    bw := compact_badge_width(a, b)
+    fill(a, {x, y, bw, h}, b.bg, true, h/2)
+    cx := x + 6
+    if b.glyph != .None {
+        draw_glyph(a, b.glyph, cx, y + (h-12)/2, 12, b.fg)
+        cx += 16
+    }
+    if b.label != "" {
+        text(a, {cx, y, bw - (cx - x) - 4, h}, b.label, b.fg, 0)
+    }
+    return bw
+}
+
+draw_badges_clipped :: proc(a: ^App, start_x, y, max_w, h: int, badges: []Badge) -> int {
+    if len(badges) == 0 {
+        text(a, {start_x, y, max_w, h}, "—", dot_off, 0)
+        return start_x + 16
+    }
+    x, end_x := start_x, start_x + max_w
+    for b, i in badges {
+        bw := compact_badge_width(a, b)
+        more := len(badges) - i
+        overflow_w := 30 if more > 1 else 0
+        if i > 0 && x + bw + overflow_w > end_x {
+            _ = draw_compact_badge(a, x, y, h, {.None, fmt.tprintf("+%d", more), muted, control_bg})
+            return end_x
+        }
+        if x + bw > end_x {
+            avail := max(36, end_x - x)
+            fill(a, {x, y, avail, h}, b.bg, true, h/2)
+            cx := x + 6
+            if b.glyph != .None {
+                draw_glyph(a, b.glyph, cx, y + (h-12)/2, 12, b.fg)
+                cx += 16
+            }
+            text(a, {cx, y, avail - (cx - x) - 4, h}, b.label, b.fg, 0)
+            return end_x
+        }
+        x += draw_compact_badge(a, x, y, h, b) + 4
+    }
+    return x
+}
+
 field :: proc(a: ^App, r: Box, target: ^string, hint: string) {
     _ = hit_area(a,r,{kind=.Edit, field=target})
     focused := a.focus == target
@@ -708,7 +758,8 @@ device_page :: proc(a: ^App, y0: int, peer: ^eco.Trust_Entry, trusted: bool) -> 
     text(a, {58, y, w-256, 42}, name, ink, 2)
     button(a, {w-184, y, 148, 38}, "Back" if alias != "" else "All devices",
            {kind=.Host, key=alias} if alias != "" else {kind=.Page, index=int(Page.Devices)}, muted)
-    text(a, {58, y+38, w-256, 20}, fmt.tprintf("Key %s", key[:12]), muted, 0)
+    draw_glyph(a, .Arrow_Left, 58, y+41, 13, accent)
+    text(a, {76, y+38, w-274, 20}, fmt.tprintf("On this PC  ·  Key %s", key[:12]), muted, 0)
     y += 64
 
     if scope := a.status.once[key]; scope != "" {
@@ -889,32 +940,108 @@ host_address :: proc(h: eco.Host) -> string {
     return address if h.share=="" else fmt.tprintf("%s  /  %s",address,h.share)
 }
 
-device_list_row :: proc(a: ^App, y: int, name, subtitle: string, connected, limited, is_default: bool,
-                        badges: []Badge, intent: Intent) {
+peer_badges_table :: proc(a: ^App, peer: ^eco.Trust_Entry) -> []Badge {
+    badges := peer_badges(a, peer)
+    if len(badges) == 1 && badges[0].glyph == .None && badges[0].label == "No access" { return nil }
+    return badges
+}
+
+remote_badges :: proc(a: ^App, h: eco.Host) -> (badges: []Badge, limited: bool) {
+    out := make([dynamic]Badge, context.temp_allocator)
+    r := remote_allowed(a, h.name)
+    probed := remote_probed(a, h.name)
+    if r.known {
+        if r.full {
+            append(&out, Badge{.Monitor, "Full", accent, accent_bg})
+        } else {
+            if r.view { append(&out, Badge{.Eye, "Screen", accent, accent_bg}) }
+            if len(r.folders) == 1 {
+                append(&out, Badge{.Folder_Open, r.folders[0].name, accent, accent_bg})
+            } else if len(r.folders) > 1 {
+                append(&out, Badge{.Folder_Open, fmt.tprintf("%d folders", len(r.folders)), accent, accent_bg})
+            }
+        }
+        if r.agents != "" { append(&out, Badge{.Spark, "Agents", accent, accent_bg}) }
+        return out[:], r.limit != len(modes)-1 && (r.full || r.view)
+    }
+    if h.share != "" { append(&out, Badge{.Folder_Open, h.share, muted, control_bg}) }
+    has_t3 := a.joined == h.name
+    for entry in a.t3 { has_t3 ||= entry.host == h.name }
+    if has_t3 { append(&out, Badge{.Spark, "Agents", accent, accent_bg}) }
+    if len(out) == 0 {
+        if probed { append(&out, Badge{.None, "Offline", muted, control_bg}) }
+        else { append(&out, Badge{.Arrow_Right, "Ready", muted, control_bg}) }
+    }
+    return out[:], false
+}
+
+Device_Row :: struct {
+    name, subtitle: string,
+    connected, is_default: bool,
+    here_badges: []Badge,
+    here_limited: bool,
+    their_badges: []Badge,
+    their_limited: bool,
+    intent: Intent,
+}
+
+devices_table :: proc(a: ^App, y0: int, rows: []Device_Row) -> int {
     w := a.width
-    r := Box{36, y, w-72, 70}
-    hover := hit_area(a, r, intent)
-    if hover { fill(a, r, panel, true, 10) }
+    cw := w - 72
+    header_h :: 36
+    row_h :: 64
+    card_h := header_h + len(rows) * row_h
 
-    dot_color: u32 = accent if connected else (warn if limited else dot_off)
-    draw_dot(a, 54, y+24, 4, dot_color)
+    col1_x := 52
+    col1_w := max(172, (cw - 44) * 32 / 100)
+    col2_x := col1_x + col1_w + 10
+    col2_w := (cw - 44 - col1_w - 20) / 2
+    col3_x := col2_x + col2_w + 10
+    col3_w := (w - 64) - col3_x
 
-    right_x := w - 72
-    if limited {
-        draw_glyph(a, .Warn, right_x-16, y+27, 15, warn)
-        right_x -= 24
+    fill(a, {36, y0, cw, card_h}, panel, true, 12)
+    fill(a, {36, y0, cw, header_h}, panel_alt, true, 12)
+    // Square off the bottom corners of the header tint strip.
+    fill(a, {36, y0 + header_h - 12, cw, 12}, panel_alt)
+    fill(a, {36, y0 + header_h - 1, cw, 1}, line)
+
+    text(a, {col1_x, y0, col1_w, header_h}, "Device", muted, 0)
+    draw_glyph(a, .Arrow_Left, col2_x, y0 + 11, 13, accent)
+    text(a, {col2_x + 18, y0, col2_w - 18, header_h}, "On this PC", muted, 0)
+    draw_glyph(a, .Arrow_Right, col3_x, y0 + 11, 13, accent)
+    text(a, {col3_x + 18, y0, col3_w - 18, header_h}, "On their PC", muted, 0)
+
+    for dr, idx in rows {
+        ry := y0 + header_h + idx * row_h
+        if idx > 0 { fill(a, {52, ry, cw - 32, 1}, line) }
+        r := Box{36, ry, cw, row_h}
+        hover := hit_area(a, r, dr.intent)
+        if hover { fill(a, {38, ry + 2, cw - 4, row_h - 4}, hover_bg, true, 8) }
+
+        dot_color: u32 = accent if dr.connected else (warn if dr.here_limited else dot_off)
+        draw_dot(a, col1_x + 4, ry + 22, 4, dot_color)
+
+        nw := text_width(a, dr.name, 1)
+        name_max := max(70, col1_w - 18 - (60 if dr.is_default else 0))
+        text(a, {col1_x + 16, ry + 9, name_max, 24}, dr.name, accent if hover else ink)
+        if dr.is_default {
+            _ = draw_compact_badge(a, col1_x + 16 + min(nw, name_max) + 6, ry + 11, 20, {.None, "Default", accent, accent_bg})
+        }
+        text(a, {col1_x + 16, ry + 35, max(70, col1_w - 18), 18}, dr.subtitle, muted, 0)
+
+        // Direction 1: what this device can access on THIS PC.
+        here_w := col2_w - (20 if dr.here_limited else 0)
+        end2 := draw_badges_clipped(a, col2_x, ry + 20, here_w, 24, dr.here_badges)
+        if dr.here_limited { draw_glyph(a, .Warn, min(end2 + 2, col2_x + col2_w - 15), ry + 25, 14, warn) }
+
+        // Direction 2: what THIS PC can access on THEIR PC.
+        their_w := col3_w - (20 if dr.their_limited else 0)
+        end3 := draw_badges_clipped(a, col3_x, ry + 20, their_w, 24, dr.their_badges)
+        if dr.their_limited { draw_glyph(a, .Warn, min(end3 + 2, col3_x + col3_w - 15), ry + 25, 14, warn) }
+
+        draw_glyph(a, .Chevron_Right, w - 58, ry + 25, 14, accent if hover else muted)
     }
-    left_end := draw_badges_right(a, right_x, y+22, 26, badges)
-
-    nw := text_width(a, name, 1)
-    name_max := max(80, left_end - 76 - (68 if is_default else 0))
-    text(a, {68, y+11, name_max, 26}, name, accent if hover else ink)
-    if is_default {
-        _ = draw_badge(a, 68 + min(nw, name_max) + 8, y+13, 22, {.None, "Default", accent, accent_bg})
-    }
-    text(a, {68, y+39, max(80, left_end - 76), 20}, subtitle, muted, 0)
-    draw_glyph(a, .Chevron_Right, w-64, y+27, 15, accent if hover else muted)
-    fill(a, {52, y+69, w-104, 1}, line)
+    return y0 + card_h + 12
 }
 
 devices_page :: proc(a: ^App, y0: int) -> int {
@@ -931,45 +1058,62 @@ devices_page :: proc(a: ^App, y0: int) -> int {
     text(a, {36, y, w-340, 42}, "Devices", ink, 2)
     button(a, {w-312, y, 128, 40}, "Invite", {kind=.Invite})
     icon_button(a, {w-174, y, 138, 40}, .Plus, "Pair", {kind=.New}, ink, true)
-    y += 64
+    y += 60
+
+    rows := make([dynamic]Device_Row, context.temp_allocator)
     for h in a.hosts {
         key := a.peer_by_address[h.address]
         both := key != ""
         selected := a.current==h.name || strings.has_prefix(a.current,fmt.tprintf("%s/",h.name))
         connected := both && a.status.sessions[key] > 0
-        limited := false
-        badges := []Badge{{.None, "Outbound", muted, control_bg}}
+        here_badges: []Badge
+        here_limited := false
         if both {
             for &peer in a.peers {
                 if eco.hex_key(peer.key) == key {
-                    badges = peer_badges(a, &peer)
-                    limited = peer_is_limited(a, &peer)
+                    here_badges = peer_badges_table(a, &peer)
+                    here_limited = peer_is_limited(a, &peer)
                     break
                 }
             }
         }
-        device_list_row(a, y, h.name, host_address(h), connected, limited, selected, badges, {kind=.Host, key=h.name})
-        y += 70
+        their_badges, their_limited := remote_badges(a, h)
+        append(&rows, Device_Row{
+            name = h.name,
+            subtitle = host_address(h),
+            connected = connected,
+            is_default = selected,
+            here_badges = here_badges,
+            here_limited = here_limited,
+            their_badges = their_badges,
+            their_limited = their_limited,
+            intent = {kind=.Host, key=h.name},
+        })
     }
     for &peer in a.peers {
         if !eco.trust_active(&peer,eco.unix_now()) { continue }
         key := eco.hex_key(peer.key)
         if a.paired[key] { continue }
-        connected := a.status.sessions[key] > 0
-        limited := peer_is_limited(a, &peer)
-        info := fmt.tprintf("Inbound  ·  %s", key[:10])
-        device_list_row(a, y, eco.trust_label(&peer), info, connected, limited, false,
-                        peer_badges(a, &peer), {kind=.Select, key=key})
-        y += 70
+        append(&rows, Device_Row{
+            name = eco.trust_label(&peer),
+            subtitle = key[:12],
+            connected = a.status.sessions[key] > 0,
+            here_badges = peer_badges_table(a, &peer),
+            here_limited = peer_is_limited(a, &peer),
+            intent = {kind=.Select, key=key},
+        })
     }
-    if y == y0+64 {
+
+    if len(rows) > 0 {
+        y = devices_table(a, y, rows[:])
+    } else {
         fill(a, {36, y, w-72, 64}, panel, true, 12)
         draw_glyph(a, .Devices, 56, y+24, 17, muted)
         text(a, {84, y, w-140, 64}, "No paired devices", muted)
         y += 76
     }
-    if open_invites(a) > 0 { y = invite_rows(a,y+18) }
-    if len(a.jobs)>0 { y += 22; y = section_icon(a, y, .Terminal, "Active jobs") }
+    if open_invites(a) > 0 { y = invite_rows(a,y+14) }
+    if len(a.jobs)>0 { y += 18; y = section_icon(a, y, .Terminal, "Active jobs") }
     for job in a.jobs {
         row(a,y,fmt.tprintf("%s  %s","Terminal" if job.tty else "Job",job.id[:12]),
             fmt.tprintf("Owner %s",job.owner[:12]),"Details",{kind=.Inspect,key=job.path})
@@ -1058,20 +1202,20 @@ remote_page :: proc(a: ^App, y0: int) -> int {
             y += 48
             y = joined_banner(a,y,h.name)
 
-            // Permissions this PC gives to this device — prominent and direct for folder assignment.
+            // Direction 1: what this device is allowed on THIS PC.
             if key != "" {
-                y = section(a, y, fmt.tprintf("Allowed on this PC"))
+                y = section_icon(a, y, .Arrow_Left, "On this PC")
                 for &peer in a.peers {
                     if eco.hex_key(peer.key) != key { continue }
-                    card := Box{36, y, w-72, 74}
+                    card := Box{36, y, w-72, 72}
                     hover := hit_area(a, card, {kind=.Select, key=key})
                     fill(a, card, hover_bg if hover else panel, true, 12)
-                    _ = draw_badges_left(a, 54, y+13, 26, peer_badges(a, &peer))
+                    _ = draw_badges_left(a, 54, y+12, 26, peer_badges(a, &peer))
                     hint := "Edit full access, screen, shared folders & agents"
-                    text(a, {54, y+44, w-200, 20}, hint, muted, 0)
-                    text(a, {w-138, y, 66, 74}, "Edit", accent if hover else muted, 0, true)
-                    draw_glyph(a, .Chevron_Right, w-64, y+29, 15, accent if hover else muted)
-                    y += 88
+                    text(a, {54, y+43, w-200, 20}, hint, muted, 0)
+                    text(a, {w-138, y, 66, 72}, "Edit", accent if hover else muted, 0, true)
+                    draw_glyph(a, .Chevron_Right, w-64, y+28, 15, accent if hover else muted)
+                    y += 86
                     break
                 }
             }
@@ -1113,12 +1257,20 @@ agent_task :: proc(kind: Remote) -> bool {
 }
 
 remote_allowed :: proc(a: ^App, host: string) -> Allowed {
-    return parse_allowed(a.allowed) if a.allowed_host == host else Allowed{}
+    if a.allowed_host == host && a.allowed != "" { return parse_allowed(a.allowed) }
+    if entry, ok := a.remote_cache[host]; ok { return parse_allowed(entry.text) }
+    return {}
+}
+
+remote_probed :: proc(a: ^App, host: string) -> bool {
+    if a.allowed_host == host && a.allowed_known { return true }
+    if entry, ok := a.remote_cache[host]; ok { return entry.known }
+    return false
 }
 
 // Say what the owner of the other computer decided, in one line.
 allowed_line :: proc(a: ^App, host: string, r: Allowed) -> string {
-    if a.allowed_host != host || !a.allowed_known { return fmt.tprintf("Checking what %s allows you…",host) }
+    if !remote_probed(a, host) { return fmt.tprintf("Checking what %s allows you…",host) }
     if !r.known { return fmt.tprintf("%s did not answer. It may be off, or run an older Eco.",host) }
     line := ""
     if r.full { line = fmt.tprintf("%s gives you full access.",host) }
@@ -1138,7 +1290,7 @@ allowed_line :: proc(a: ^App, host: string, r: Allowed) -> string {
 }
 
 connect_section :: proc(a: ^App, y0: int, h: eco.Host, busy: bool) -> int {
-    y,w := section(a, y0, fmt.tprintf("Connect to %s", h.name)), a.width
+    y,w := section_icon(a, y0, .Arrow_Right, "On their PC"), a.width
     r := remote_allowed(a, h.name)
     y += 10 + paragraph(a, 36, y, w-72, allowed_line(a, h.name, r))
     ask := r.known

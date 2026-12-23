@@ -7,6 +7,8 @@ Glyph :: enum {
     None,
     Chevron_Right,
     Chevron_Down,
+    Arrow_Left,
+    Arrow_Right,
     Monitor,
     Eye,
     Folder,
@@ -113,6 +115,14 @@ draw_glyph :: proc(a: ^App, kind: Glyph, x, y, size: int, color: u32) {
     case .Chevron_Down:
         stroke_seg(a, ox, oy, sc, 3.2, 5.8, 8.0, 10.6, 1.75, color)
         stroke_seg(a, ox, oy, sc, 8.0, 10.6, 12.8, 5.8, 1.75, color)
+    case .Arrow_Left:
+        stroke_seg(a, ox, oy, sc, 13.2, 8.0, 3.2, 8.0, 1.55, color)
+        stroke_seg(a, ox, oy, sc, 7.2, 3.8, 3.0, 8.0, 1.55, color)
+        stroke_seg(a, ox, oy, sc, 3.0, 8.0, 7.2, 12.2, 1.55, color)
+    case .Arrow_Right:
+        stroke_seg(a, ox, oy, sc, 2.8, 8.0, 12.8, 8.0, 1.55, color)
+        stroke_seg(a, ox, oy, sc, 8.8, 3.8, 13.0, 8.0, 1.55, color)
+        stroke_seg(a, ox, oy, sc, 13.0, 8.0, 8.8, 12.2, 1.55, color)
     case .Monitor:
         stroke_seg(a, ox, oy, sc, 2.0, 2.5, 14.0, 2.5, 1.5, color)
         stroke_seg(a, ox, oy, sc, 14.0, 2.5, 14.0, 10.5, 1.5, color)

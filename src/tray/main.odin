@@ -24,6 +24,7 @@ when ODIN_OS == .Darwin {
 Page :: enum {Server, Shares, Devices}
 // Permissions that need a second click, with their consequences on screen.
 Confirm :: enum {None, Agents, Full, Watch, Invite}
+Remote_Cache :: struct {text: string, known: bool, next: u64}
 App :: struct {
     home, config_path, clients, server_key, client_key, desktop_path, focus_path: string,
     cfg: Config,
@@ -47,11 +48,12 @@ App :: struct {
     load_error: string,
     refresh, focus_check: u64,
     task, quotas: Task,
-    // What the owner of the open device allows this computer. Asked in the background.
+    // What remote devices allow this computer. Queried in the background.
     asking: Task,
     allowed_host, allowed: string,
     allowed_known: bool,
     ask_next: u64,
+    remote_cache: map[string]Remote_Cache,
     // Screen Recording and Accessibility on macOS, checked only when a device needs them.
     checking: Task,
     mac_known, mac_screen, mac_input: bool,

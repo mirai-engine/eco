@@ -140,7 +140,10 @@ close_bench :: proc(b: ^Bench) {
     if b.app == nil { return }
     enter(b)
     stop(&b.app.task.process)
+    stop(&b.app.asking.process)
     stop_server(b.app)
+    for k, v in b.app.remote_cache { delete(k); delete(v.text) }
+    delete(b.app.remote_cache)
     destroy_icon(&b.app.icon)
     for font in b.app.fonts { t.CloseFont(font) }
     t.DestroyRendererTextEngine(b.app.engine)
@@ -306,7 +309,11 @@ ui_cleanup_and_folder_assignment :: proc(t_: ^testing.T) {
     testing.expect(t_, eco.trust_cli({"add", eco.servers_path(), k_mac, "192.168.1.42:8443"}) == 0)
     testing.expect(t_, eco.host_cli({"add", "studio", "192.168.1.20:8443"}) == 0)
     testing.expect(t_, eco.host_cli({"add", "macbook", "192.168.1.42:8443"}) == 0)
+    testing.expect(t_, eco.host_cli({"add", "office-pc", "192.168.1.88:8443"}) == 0)
     testing.expect(t_, eco.use_cli({"--default", "studio"}) == 0)
+    // Simulate background-probed remote permissions for studio and macbook; office-pc stays unprobed.
+    set_remote_cache(b.app, "studio", "--pc\trwxtvg\t0\n--limit\tRun\t0\n", max(u64))
+    set_remote_cache(b.app, "macbook", "work\trw\t0\n--agents\tcodex,claude\t0\t\n--limit\tRun\t0\n", max(u64))
 
     testing.expect(t_, eco.policy_cli({"share", "add", "mirai", mirai_dir}) == 0)
     testing.expect(t_, eco.policy_cli({"share", "preset", "mirai", "rw", "0"}) == 0)
@@ -347,9 +354,15 @@ ui_cleanup_and_folder_assignment :: proc(t_: ^testing.T) {
     step(&b)
     shoot(&b, "folders")
 
-    // Devices tab.
+    // Devices tab (directional table: Device | On this PC | On their PC).
     press(&b, .Page, int(Page.Devices))
     step(&b)
+    studio_b, _ := remote_badges(b.app, b.app.hosts[0])
+    mac_b, _ := remote_badges(b.app, b.app.hosts[1])
+    office_b, _ := remote_badges(b.app, b.app.hosts[2])
+    testing.expect(t_, len(studio_b) == 1 && studio_b[0].label == "Full", "studio remote Full badge")
+    testing.expect(t_, len(mac_b) == 2 && mac_b[0].label == "work" && mac_b[1].label == "Agents", "macbook remote folder + agents")
+    testing.expect(t_, len(office_b) == 1 && office_b[0].label == "Ready", "unprobed outbound host shows Ready")
     shoot(&b, "devices-list")
 
     // Host overview view (two-way device).

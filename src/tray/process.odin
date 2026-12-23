@@ -237,31 +237,79 @@ parse_allowed :: proc(text: string) -> (r: Allowed) {
     return
 }
 
+set_remote_cache :: proc(a: ^App, host, text: string, next: u64) {
+    if existing, ok := &a.remote_cache[host]; ok {
+        replace(&existing.text, text)
+        existing.known = true
+        existing.next = next
+        return
+    }
+    a.remote_cache[strings.clone(host)] = Remote_Cache{
+        text = strings.clone(text),
+        known = true,
+        next = next,
+    }
+}
+
 poll_allowed :: proc(a: ^App, now: u64) {
     task := &a.asking
-    open := a.visible && a.page == .Devices && a.host != "" && a.peer == "" && !a.adding
+    on_host := a.visible && a.page == .Devices && a.host != "" && a.peer == "" && !a.adding
+    on_list := a.visible && a.page == .Devices && a.host == "" && a.peer == "" && !a.adding && !a.inviting
     if task.process != nil {
         code: c.int
         drain(task)
         done := s.WaitProcess(task.process, false, &code)
         if done { drain(task) }
-        if done && task.host == a.host {
+        if done {
             answer := string(task.bytes[:task.used]) if code == 0 else ""
-            if answer != a.allowed || !a.allowed_known || a.allowed_host != a.host { a.dirty = true }
-            replace(&a.allowed_host, a.host)
-            replace(&a.allowed, answer)
-            a.allowed_known, a.ask_next = true, now+15000
+            prev := a.remote_cache[task.host]
+            if answer != prev.text || !prev.known { a.dirty = true }
+            set_remote_cache(a, task.host, answer, now + (15000 if on_host && task.host == a.host else 30000))
+            if task.host == a.host {
+                if answer != a.allowed || !a.allowed_known || a.allowed_host != a.host { a.dirty = true }
+                replace(&a.allowed_host, a.host)
+                replace(&a.allowed, answer)
+                a.allowed_known, a.ask_next = true, now+15000
+            }
+            s.DestroyProcess(task.process)
+            task.process = nil
+        } else if (!on_host && !on_list) || (on_host && task.host != a.host) {
+            stop(&task.process)
         }
-        if done { s.DestroyProcess(task.process); task.process = nil }
-        else if !open || task.host != a.host { stop(&task.process) }
         return
     }
-    if !open || a.allowed_host == a.host && now < a.ask_next { return }
-    if a.allowed_host != a.host { a.allowed_known = false }
+    target := ""
+    if on_host {
+        if a.allowed_host != a.host || now >= a.ask_next {
+            target = a.host
+            if a.allowed_host != a.host {
+                if cached, ok := a.remote_cache[a.host]; ok && cached.known {
+                    replace(&a.allowed_host, a.host)
+                    replace(&a.allowed, cached.text)
+                    a.allowed_known = true
+                    if now < cached.next { a.ask_next = cached.next; return }
+                } else {
+                    a.allowed_known = false
+                }
+            }
+        }
+    } else if on_list {
+        for h in a.hosts {
+            cached, ok := a.remote_cache[h.name]
+            if !ok || now >= cached.next { target = h.name; break }
+        }
+    }
+    if target == "" { return }
     task.used = 0
-    task.process = spawn(a, .Query, {eco.sibling("eco"), "--host", a.host, "--pc", "permissions"})
-    replace(&task.host, a.host)
-    if task.process == nil { replace(&a.allowed_host, a.host); a.allowed_known, a.ask_next = true, now+15000 }
+    task.process = spawn(a, .Query, {eco.sibling("eco"), "--host", target, "--pc", "permissions"})
+    replace(&task.host, target)
+    if task.process == nil {
+        set_remote_cache(a, target, "", now+30000)
+        if target == a.host {
+            replace(&a.allowed_host, a.host)
+            a.allowed_known, a.ask_next = true, now+15000
+        }
+    }
 }
 
 // Both wait out a server restart, on this computer or on the other one.
