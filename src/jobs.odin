@@ -25,6 +25,7 @@ foreign platform {
 JOB_ID :: 16
 JOB_HEADER :: JOB_ID
 JOB_OUTPUT_MAX :: 64*1024*1024
+JOB_SEND_MAX :: 1119 // what a job that an earlier Eco started still takes
 
 scope_key :: proc(path: string) -> [32]byte {
     return blake3.hash(transmute([]byte)path)

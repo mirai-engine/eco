@@ -213,7 +213,7 @@ dispatch_platform :: proc(args: []string) -> int {
         }
         return serve(endpoint, own, args[3], args[4], access, policy, jobs)
     case "client":
-        return client_daemon(args[1], endpoint, own, peer, token)
+        return client_daemon(args[1], endpoint, own, peer, connection_claim(CLAIM_DISCOVERY, token))
     case "ping-early":
         any := net.Endpoint{address = net.IP4_Any}
         if family(endpoint) == .IP6 { any.address = net.IP6_Any }
@@ -222,7 +222,7 @@ dispatch_platform :: proc(args: []string) -> int {
         if !net_open(n, any, {identity = own}) { return error_exit("cannot open UDP") }
         defer net_close(n)
         start := time.tick_now()
-        c, _ := tp.endpoint_connect(&n.endpoint, {peer = peer, claim = token, addresses = {tp.address_from_endpoint(endpoint)}})
+        c, _ := tp.endpoint_connect(&n.endpoint, {peer = peer, claim = connection_claim(CLAIM_STRICT, token), addresses = {tp.address_from_endpoint(endpoint)}})
         for eco_stopping() == 0 {
             for event in tp.endpoint_update(&n.endpoint, seconds()) {
                 if event.connection != c { continue }
@@ -517,7 +517,7 @@ command_cli :: proc(args: []string, agent_share := "") -> int {
         if len(args) != 3 && !(len(args) == 4 && args[3] == "--enter") { return error_exit(USAGE) }
         if !decode_key(args[1], job_data[:JOB_ID]) { return error_exit("expected a 32-character job id") }
         n := len(args[2]) + int(len(args) == 4)
-        if n == 0 || n > len(job_data)-JOB_ID { return error_exit("invalid terminal input length") }
+        if n == 0 || n > JOB_SEND_MAX { return error_exit("invalid terminal input length") }
         copy(job_data[JOB_ID:], args[2])
         if len(args) == 4 { job_data[JOB_ID+n-1] = '\r' }
         payload, op = job_data[:JOB_ID+n], .Job_Send

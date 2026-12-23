@@ -381,7 +381,7 @@ forward_local :: proc(bridge: ^Bridge, call: ^Local_Call) -> bool {
     return !(call.disconnecting && call.complete)
 }
 
-client_daemon :: proc(path: string, endpoint: net.Endpoint, own: tp.Key_Pair, peer: tp.Key, token: []byte) -> int {
+client_daemon :: proc(path: string, endpoint: net.Endpoint, own: tp.Key_Pair, peer: tp.Key, claim: []byte) -> int {
     if !valid_local_path(path) { return error_exit("invalid or non-private IPC endpoint") }
     lock: c.int = -1
     when ODIN_OS != .Windows {
@@ -400,7 +400,7 @@ client_daemon :: proc(path: string, endpoint: net.Endpoint, own: tp.Key_Pair, pe
     defer _ = eco_close(listener)
     bridge := new(Bridge)
     defer free(bridge)
-    bridge.address, bridge.peer, bridge.claim = tp.address_from_endpoint(endpoint), peer, token
+    bridge.address, bridge.peer, bridge.claim = tp.address_from_endpoint(endpoint), peer, claim
     bridge.idle = time.tick_now()
     valid_relay: bool
     bridge.relay, valid_relay = relay_for_endpoint(endpoint)

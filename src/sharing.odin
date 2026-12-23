@@ -20,6 +20,16 @@ client_grant :: proc() -> ([]byte, bool) {
     return token, err == nil && len(token) > 0 && token[0] == 1
 }
 
+CLAIM_DISCOVERY :: u8(0)
+CLAIM_STRICT :: u8(1)
+
+connection_claim :: proc(kind: u8, token: []byte) -> []byte {
+    claim := make([]byte, 1+len(token))
+    claim[0] = kind
+    copy(claim[1:], token)
+    return claim
+}
+
 Binding :: struct {
     policy, clients: string,
     key, fingerprint: [32]byte,
@@ -65,8 +75,10 @@ server_policy :: proc(s: ^Server) -> (Sharing, bool) {
     return p, ok && (p.enabled || !s.policy_required)
 }
 
-authorize :: proc(s: ^Server, peer: [32]byte, token: []byte, b: ^Binding) -> (Grant, c.int) {
+authorize :: proc(s: ^Server, peer: [32]byte, claim: []byte, b: ^Binding) -> (Grant, c.int) {
     b^ = Binding{policy = s.policy_file, clients = s.clients, key = peer}
+    if len(claim) == 0 || claim[0] > 1 { return {}, -1 }
+    token, discovery := claim[1:], claim[0] == CLAIM_DISCOVERY
     if !trust_permits(s.clients, b.key[:]) { return {}, -1 }
     p, ok := server_policy(s)
     if !ok { return {}, -1 }
@@ -79,7 +91,7 @@ authorize :: proc(s: ^Server, peer: [32]byte, token: []byte, b: ^Binding) -> (Gr
     if b.length != 0 {
         if g.mask == 0 {
             i := peer_index(&p, b.key)
-            if s.controlled && i >= 0 && !p.peers[i].trusted {
+            if discovery && s.controlled && i >= 0 && !p.peers[i].trusted {
                 return Grant{scope = "."}, -1
             }
             return {}, -1
@@ -91,7 +103,7 @@ authorize :: proc(s: ^Server, peer: [32]byte, token: []byte, b: ^Binding) -> (Gr
     if s.policy.required {
         if g.mask != SHARE_ALL {
             i := peer_index(&p, b.key)
-            if s.controlled && i >= 0 && !p.peers[i].trusted {
+            if discovery && s.controlled && i >= 0 && !p.peers[i].trusted {
                 return Grant{scope = "."}, -1
             }
             return {}, -1
@@ -100,7 +112,7 @@ authorize :: proc(s: ^Server, peer: [32]byte, token: []byte, b: ^Binding) -> (Gr
         if g.scope == "." && g.mask == CAP_ALL { g.mask |= CAP_VIEW }
     }
     // A guest without a selection has a discovery-only link and no filesystem handle.
-    if g.mask == 0 { return Grant{scope = "."}, -1 }
+    if g.mask == 0 { return Grant{scope = "." if discovery else ""}, -1 }
     return g, open_scope(s.root, g)
 }
 

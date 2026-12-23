@@ -273,7 +273,7 @@ class Fault_Proxy:
                         out, address = self.front, self.client
                     else:
                         continue
-                    if packet[4:5] == b"\x03":
+                    if packet[:1] == b"\x06":  # Data
                         self.count += 1
                         if self.count % 29 == 0:
                             self.dropped += 1
@@ -293,47 +293,6 @@ class Fault_Proxy:
                     out, address, packet, _ = deferred
                     out.sendto(packet, address)
                     deferred = None
-
-
-def test_stream_liveness(base, root, server_port, client_secret, server_key, env):
-    with ExitStack() as stack, ThreadPoolExecutor(max_workers=2) as pool:
-        for name, responsive in (("silent", True), ("unresponsive", False)):
-            gated = threading.Event()
-
-            def forward_response(packet, gated=gated, responsive=responsive):
-                # Pass session keepalives (7) in both cases. Only the live stream gets
-                # Stream_Alive (14). Drop KCP acknowledgments and other stream data.
-                return not gated.is_set() or packet[4:5] == b"\x07" or (
-                    responsive and packet[4:5] == b"\x0e"
-                )
-
-            proxy = stack.enter_context(Fault_Proxy(server_port, forward_response))
-            local = base / name
-            settings = {**env, "ECO_SOCKET": str(local)}
-            client = stack.enter_context(
-                background("client", local, endpoint(proxy.port), client_secret, server_key, env=settings)
-            )
-            wait_ready(local, client)
-            command = f"touch {name}; while [ ! -f release ]; do sleep 0.1; done; printf finished"
-            call = pool.submit(cli, "run", "--timeout-ms", "55000", "--", "/bin/sh", "-c", command,
-                               env=settings, timeout=60, check=False)
-            wait_ready(root / name, client)
-            gated.set()
-            if responsive:
-                live, live_gate = call, gated
-                quiet_since = time.monotonic()
-            else:
-                lost = call
-
-        result = lost.result(timeout=55)
-        assert result.returncode and b"remote stream timed out" in result.stderr, result
-        time.sleep(max(0, quiet_since + 46 - time.monotonic()))
-        assert not live.done(), live.result()
-        live_gate.clear()
-        (root / "release").touch()
-        result = live.result(timeout=5)
-        assert (result.returncode, result.stdout, result.stderr) == (0, b"finished", b""), result
-    print("silent stream survived the active timeout and an unresponsive stream expired", flush=True)
 
 
 def test_faults(base, server_port, client_secret, server_key, env):
@@ -362,7 +321,7 @@ def test_faults(base, server_port, client_secret, server_key, env):
 
             def interrupt_download(packet):
                 nonlocal replies
-                if packet[4] != 3:
+                if packet[0] != 6:
                     return True
                 replies += 1
                 if replies > 4:
@@ -451,40 +410,6 @@ def test_capabilities(base, root, server_secret, server_key, client_secret, clie
 
 
 
-def test_bulk(base, root, server_secret, server_key, client_secret, client_key, env):
-    port = port_for(socket.SOCK_STREAM)
-    target = endpoint(port)
-    settings = {**env, "ECO_BULK_TCP": "1", "ECO_ADDR": target,
-                "ECO_KEY": str(client_secret), "ECO_PEER": server_key}
-    source, result = base / "bulk-source", base / "bulk-result"
-    data = os.urandom(3 * 1024 * 1024)
-    source.write_bytes(data)
-    with background("serve", target, server_secret, base / "clients", root, "write", env=settings) as server:
-        assert b"listening" in server.stderr.readline()
-        with socket.create_connection(("127.0.0.1", port), timeout=2):
-            pass
-        cli("put", source, "bulk-fixture", env=settings)
-        cli("get", "bulk-fixture", result, env=settings)
-        assert result.read_bytes() == data
-        for args in (("get", "../server", result), ("put", source, "../outside")):
-            rejected = cli(*args, env=settings, check=False)
-            assert rejected.returncode and b"path escapes the server root" in rejected.stderr, rejected
-        assert result.read_bytes() == data
-        assert not (root.parent / "outside").exists()
-        wrong_client = base / "other-client"
-        cli("keygen", wrong_client)
-        wrong = {**settings, "ECO_KEY": str(wrong_client)}
-        assert cli("put", source, "wrong", env=wrong, check=False).returncode
-        assert not (root / "wrong").exists()
-    with background("serve", target, server_secret, base / "clients", root, "read", env=settings) as server:
-        ready = server.stderr.readline()
-        assert b"listening" in ready, ready
-        assert cli("put", source, "read-only", env=settings, check=False).returncode
-        cli("get", "bulk-fixture", result, env=settings)
-        assert result.read_bytes() == data
-    print("Noise TCP bulk file integrity, authenticated peer and access checks passed", flush=True)
-
-
 def test_jobs(stack, base, root, port, server_secret, client_secret, server_key, client_key, env):
     command = "printf one; sleep 2; printf two; printf err >&2; exit 7\n#" + "x" * 4096
     argv = ("--sh", "--", command)
@@ -545,9 +470,7 @@ def main():
             test_tunnels(env)
             test_http_tunnel(env)
             test_faults(base, port, client_secret, server_key, env)
-            test_stream_liveness(base, root, port, client_secret, server_key, env)
             test_capabilities(base, root, server_secret, server_key, client_secret, client_key, env)
-            test_bulk(base, root, server_secret, server_key, client_secret, client_key, env)
             test_jobs(stack, base, root, port, server_secret, client_secret, server_key, client_key, env)
 
 

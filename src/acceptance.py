@@ -562,7 +562,7 @@ TOGETHER = [idle, silent_command, lost_path, *[interrupted(c, o) for o in (0, 10
             half_close, cancel("put"), cancel("get"), server_restart, rejected_keys, hostile_path, nat(False), nat(True),
             small_packets, screen, existing("smoke.py"), existing("relay_test.py"), existing("shares_test.py"),
             existing("pty_job_test.py"), existing("shell_test.py"), existing("tools_test.py"),
-            existing("extended_test.py", "--any-transport")]
+            existing("extended_test.py")]
 
 
 def main():

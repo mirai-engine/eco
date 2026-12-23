@@ -665,6 +665,8 @@ process_stream :: proc(server: ^Server, slot: ^^Stream) -> bool {
 }
 
 // Who may connect. The transport asks for the handshake and again when the other end has proved itself.
+// A claim is a byte and a grant. The byte says whether a guest without rights here may still connect, to ask
+// for some.
 admits :: proc(data: rawptr, peer: tp.Key, claim: []u8) -> bool {
     binding: Binding
     grant, scope := authorize(cast(^Server)data, peer, claim, &binding)
@@ -762,9 +764,26 @@ serve :: proc(endpoint: net.Endpoint, own: tp.Key_Pair, clients: string,
     server.policy, server.root_path, server.jobs = policy, root, jobs
     if !ecdh.private_key_set_bytes(&server.own, .X25519, server.identity.private[:]) { return error_exit("invalid identity") }
     defer ecdh.private_key_clear(&server.own)
+    server.relayed = relay.address.kind != .None
+    desc := tp.Endpoint_Desc{identity = own, authorize = {server, admits}, max_connections = LINKS_MAX, max_per_key = LINKS_MAX}
+    server.local.pairing, server.internet.net.pairing = server, server
+    if !net_open(&server.local, endpoint, desc) {
+        exit := error_exit("cannot listen on UDP. The port may be in use")
+        probe, probe_err := net.make_bound_udp_socket(endpoint.address, endpoint.port)
+        if probe_err == nil { net.close(probe) }
+        return EXIT_ADDRESS_IN_USE if probe_err == net.Bind_Error.Address_In_Use else exit
+    }
+    defer net_close(&server.local)
+    if server.relayed {
+        server.internet.config = relay
+        outside := net.Endpoint{address = endpoint.address}
+        if !net_open(&server.internet.net, outside, desc) { return error_exit("cannot bind relay socket") }
+        if relay.mapped { mapping_begin(&server.internet.mapping, &server.internet.net) }
+    }
+    defer net_close(&server.internet.net)
+    defer mapping_end(&server.internet.mapping)
     server.policy_file = policy_path()
     server.listen = endpoint
-    server.relayed = relay.address.kind != .None
     server.policy_required = env("ECO_POLICY") != ""
     if _, valid := server_policy(server); !valid { return error_exit("invalid or missing policy") }
     if path := os.get_env("ECO_DESKTOP_SOCKET", context.temp_allocator); path != "" {
@@ -784,23 +803,6 @@ serve :: proc(endpoint: net.Endpoint, own: tp.Key_Pair, clients: string,
     when ODIN_OS == .Linux {
         if !server.controlled && !start_pair_console(server.pairing) { return error_exit("cannot read pairing answers from the console") }
     }
-    desc := tp.Endpoint_Desc{identity = own, authorize = {server, admits}, max_connections = LINKS_MAX, max_per_key = LINKS_MAX}
-    server.local.pairing, server.internet.net.pairing = server, server
-    if !net_open(&server.local, endpoint, desc) {
-        exit := error_exit("cannot listen on UDP. The port may be in use")
-        probe, probe_err := net.make_bound_udp_socket(endpoint.address, endpoint.port)
-        if probe_err == nil { net.close(probe) }
-        return EXIT_ADDRESS_IN_USE if probe_err == net.Bind_Error.Address_In_Use else exit
-    }
-    defer net_close(&server.local)
-    if server.relayed {
-        server.internet.config = relay
-        outside := net.Endpoint{address = endpoint.address}
-        if !net_open(&server.internet.net, outside, desc) { return error_exit("cannot bind relay socket") }
-        if relay.mapped { mapping_begin(&server.internet.mapping, &server.internet.net) }
-    }
-    defer net_close(&server.internet.net)
-    defer mapping_end(&server.internet.mapping)
     defer for &link in server.links { if link != nil { close_link(&link) } }
 
     children := eco_child_events()
