@@ -46,7 +46,8 @@ static void commands(Viewer *v) {
         int code = 0;
         if (sscanf(line, "%31s %1023[^\n]", word, rest) < 1) continue;
         if (!strcmp(word, "shot")) { SDL_strlcpy(shot, rest, sizeof(shot)); v->dirty = 1; continue; }
-        SDL_Event ev = {0};
+        SDL_Event ev;
+        SDL_zero(ev);  // {0} clears only the first member of a union
         sscanf(rest, "%f %f", &x, &y);
         sscanf(rest, "%d", &code);
         if (!strcmp(word, "quit")) ev.type = SDL_EVENT_QUIT;

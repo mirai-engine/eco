@@ -114,7 +114,7 @@ void eco_sni_update(Indicator *s, const guint32 *pixels, const char *toggle,
     if (!s->desktop) {
         DbusmenuMenuitem *root = dbusmenu_menuitem_new();
         s->toggle = add(s, root, toggle, 1);
-        s->desktop = add(s, root, "Control Desktop", 0);
+        s->desktop = add(s, root, "Open the screen of", 0);
         add(s, root, "Quit", 3);
         dbusmenu_server_set_root(s->menu, root);
         g_object_unref(root);

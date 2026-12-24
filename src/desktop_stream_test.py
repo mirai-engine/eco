@@ -165,10 +165,14 @@ def viewer(env, stack, probe, codec, mode="control"):
                     probe.x.XQueryPointer(display_ptr, C.c_ulong(probe.x.XDefaultRootWindow(display_ptr)), C.byref(root),
                                           C.byref(child), *(C.byref(spare, 4 * i) for i in range(5)))
                     probe.x.XSetInputFocus(display_ptr, child, 1, 0)
+                    # Where the X server says that screen ends is not always where Xvfb was told to end it.
+                    x, y, size = C.c_int(), C.c_int(), [C.c_uint() for _ in range(4)]
+                    probe.x.XGetGeometry(display_ptr, child, C.byref(C.c_ulong()), C.byref(x), C.byref(y),
+                                         *(C.byref(value) for value in size))
                     probe.x.XSync(display_ptr, 0)
                     time.sleep(0.2)
                     probe.events(0.1)
-                    xtest.XTestFakeMotionEvent(display_ptr, 0, 513, 320, 0)
+                    xtest.XTestFakeMotionEvent(display_ptr, 0, x.value + size[0].value // 2, y.value + size[1].value // 2, 0)
                     for down in (1, 0):
                         xtest.XTestFakeButtonEvent(display_ptr, 1, down, 0)
                         xtest.XTestFakeKeyEvent(display_ptr, 38, down, 0)  # Xvfb's A key
