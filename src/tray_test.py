@@ -221,6 +221,9 @@ def main():
         assert f"once\t{key}\t--watch" in eco("control", "status")
         assert f"peer\t{key}\tguest\tnone" in eco("access", "list")
 
+        # What is chosen on the page while something is allowed once stays once.
+        eco("control", "end-once", key)
+
         # The page of the device: the second one of the list, under the headings.
         ui.click(left+300, top+48+4+24+3+46+23)
         rows = top+48+26+3+20
