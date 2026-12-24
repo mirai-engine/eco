@@ -74,11 +74,12 @@ header :: proc(a: ^App, title := "", color: u32 = 0) {
         draw_logo(a, len(a.devices) > 0 && a.broken == "")
         return
     }
-    hover := hit_area(a, {8, 6, 32, HEADER-12}, {kind = .Page})
-    if hover { fill(a, {12, HEADER/2-H/2, H, H}, control_bg, R) }
-    icon(a, .Back, 17, HEADER/2, ink if hover else muted)
-    x := 44
-    if color != 0 { dot(a, 48, HEADER/2, 3, color); x = 60 }
+    x := a.side
+    hover := hit_area(a, {x+8, 6, 32, HEADER-12}, {kind = .Page})
+    if hover { fill(a, {x+12, HEADER/2-H/2, H, H}, control_bg, R) }
+    icon(a, .Back, x+17, HEADER/2, ink if hover else muted)
+    x += 44
+    if color != 0 { dot(a, x+4, HEADER/2, 3, color); x += 16 }
     text(a, {x, 0, a.width-x-M, HEADER}, title, ink, .Title)
 }
 
@@ -410,42 +411,32 @@ folder_menu :: proc(a: ^App, y: int, key: string, has: []Folder) {
 }
 
 // macOS keeps two switches of its own. Mention them only when a device needs them and they are off.
-MAC_TITLE :: "macOS also has to let Eco share this screen"
-mac_missing :: proc(a: ^App) -> bool { return mac_rows(a) > 0 }
+MAC_TITLE :: "Allow Eco in macOS"
 
 mac_needs :: proc(a: ^App) -> (screen, input: bool) {
     watch, control := screen_devices(a)
     return ODIN_OS == .Darwin && a.mac_known && watch && !a.mac_screen, ODIN_OS == .Darwin && a.mac_known && control && !a.mac_input
 }
 
-mac_rows :: proc(a: ^App) -> int { screen, input := mac_needs(a); return int(screen)+int(input) }
+mac_missing :: proc(a: ^App) -> bool { screen, input := mac_needs(a); return screen || input }
 
-// Only the first one that is missing stands out.
-MAC_ROW :: 32
-mac_switches :: proc(a: ^App, p: ^Pane, x, y0, end: int, size := Size.Body) {
+// They have the names that macOS gives them.
+mac_left :: proc(a: ^App, p: ^Pane, right: ^int, y: int) {
     screen, input := mac_needs(a)
-    y, style := y0, Style.Primary
-    for missing, i in ([2]bool{screen, input}) {
-        if !missing { continue }
-        right := end
-        button_left(p, &right, y+MAC_ROW/2, "Settings" if a.mac_asked[i] else "Allow", {kind = .MacAllow, index = i, key = "input" if i == 1 else "screen"}, style)
-        text(p, {x, y, right-x, MAC_ROW}, "Accessibility, for mouse and keyboard" if i == 1 else "Screen Recording", size = size)
-        y += MAC_ROW
-        style = .Normal
-    }
+    if input { button_left(p, right, y, "Accessibility", {kind = .MacAllow, index = 1, key = "input"}) }
+    if screen { button_left(p, right, y, "Screen Recording", {kind = .MacAllow, index = 0, key = "screen"}) }
 }
 
 // On the list, and on the page of a device that needs it.
 mac_card :: proc(a: ^App, y: int, key: string) -> int {
-    rows := mac_rows(a)
-    if key != "" { if r := device_access(a, key); r.screen == .None && !r.full { rows = 0 } }
-    if rows == 0 { return y }
-    height := ROW+MAC_ROW*rows+2*PAD
-    fill(a, {M, y, a.width-2*M, height}, warn_bg, CARD_R)
-    icon(a, .Warn, X, y+PAD+ROW/2, warn)
-    text(a, {L, y+PAD, a.width-X-L, ROW}, MAC_TITLE, warn)
-    mac_switches(a, a, L, y+PAD+ROW-2, a.width-X)
-    return y+height+GAP
+    if !mac_missing(a) { return y }
+    if key != "" { if r := device_access(a, key); r.screen == .None && !r.full { return y } }
+    fill(a, {M, y, a.width-2*M, ROW}, card, CARD_R)
+    icon(a, .Warn, X, y+ROW/2, warn)
+    right := a.width-X
+    mac_left(a, a, &right, y+ROW/2)
+    text(a, {L, y, right-L, ROW}, MAC_TITLE)
+    return y+ROW+GAP
 }
 
 trouble_card :: proc(a: ^App, y: int) -> int {
@@ -453,10 +444,10 @@ trouble_card :: proc(a: ^App, y: int) -> int {
     right := a.width-X
     room := right-L-button_width(a, "Try again")-8-(button_width(a, "Change address")+8 if a.trouble_address else 0)
     height := max(ROW+2*PAD, paragraph(a, 0, 0, room, a.trouble, draw = false)+20)
-    fill(a, {M, y, a.width-2*M, height}, warn_bg, CARD_R)
+    fill(a, {M, y, a.width-2*M, height}, card, CARD_R)
     button_left(a, &right, y+height/2, "Try again", {kind = .Start})
     if a.trouble_address { button_left(a, &right, y+height/2, "Change address", {kind = .Page, index = int(Page.Settings), field = &a.draft_address}) }
     icon(a, .Warn, X, y+height/2, warn)
-    _ = wrapped(a, L, y+(height-max(H, height-20))/2, room, a.trouble, warn)
+    _ = wrapped(a, L, y+(height-max(H, height-20))/2, room, a.trouble, ink)
     return y+height+GAP
 }

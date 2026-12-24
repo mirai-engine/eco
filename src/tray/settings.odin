@@ -8,16 +8,17 @@ import eco ".."
 
 // Over the list only its mark, before the title.
 draw_logo :: proc(a: ^App, list: bool) {
-    logo, mark := s.FRect{px(a, 13), px(a, 10), px(a, 78), px(a, 28)}, s.FRect{0, 0, f32(a.icon.logo.w)*0.36, f32(a.icon.logo.h)}
+    logo, mark := s.FRect{px(a, a.side+13), px(a, 10), px(a, 78), px(a, 28)}, s.FRect{0, 0, f32(a.icon.logo.w)*0.36, f32(a.icon.logo.h)}
     if !list { _ = s.RenderTexture(a.renderer, a.icon.logo, nil, &logo); return }
     logo.w *= 0.36
     _ = s.RenderTexture(a.renderer, a.icon.logo, &mark, &logo)
-    text(a, {48, 0, 120, HEADER}, "Devices", ink, .Title)
+    text(a, {a.side+48, 0, 120, HEADER}, "Devices", ink, .Title)
 }
 
 draw :: proc(a: ^App) {
     if !measure(a) { return }
     if a.menu == .None { a.cover = {} }
+    when ODIN_OS == .Darwin { a.side = int(eco_mac_header_start()) }
     fill(a, {0, 0, a.width, a.height}, bg)
     d := find_device(a, a.device) if a.page == .Device else nil
     toast := 20+paragraph(a, 0, 0, a.width-2*M, a.message, draw = false) if a.message != "" else 0

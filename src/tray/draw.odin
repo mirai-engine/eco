@@ -24,7 +24,6 @@ muted      :: 0x93a9a8
 accent     :: 0x7cebc6
 chosen     :: 0x8af0ce
 warn       :: 0xe8b873
-warn_bg    :: 0x2c281f
 danger     :: 0xff9c9c
 switch_off :: 0x506667
 
@@ -253,7 +252,10 @@ button :: proc(p: ^Pane, r: Box, label: string, intent: Intent, style := Style.N
     hover := hit_area(p, grow(r), intent)
     fg: u32 = ink
     switch style {
-    case .Normal: fill(p, r, hover_bg if hover else control_bg, R)
+    case .Normal:
+        under: u32 = hover_bg if hover else control_bg
+        if p.base == POPUP_BG { under = mix(ink, POPUP_BG, 0.2 if hover else 0.11) } // the popup is lighter than a card
+        fill(p, r, under, R)
     case .Primary: fill(p, r, 0x90ffdf if hover else accent, R); fg = bg
     case .Danger: fg = 0xffc4c4 if hover else danger
     case .Quiet: fg = ink if hover else muted

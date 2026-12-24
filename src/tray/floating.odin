@@ -287,11 +287,13 @@ popup_place :: proc(p: ^Pane, height: int) {
 // The owner allowed the screen, and macOS has a switch of its own for it.
 draw_mac_popup :: proc(a: ^App) {
     p := &a.popup
-    popup_place(p, 8+H+MAC_ROW*mac_rows(a)+8)
+    popup_place(p, 8+H+8+H+EDGE)
     if !begin_float(p, POPUP_BG, CARD_R) { return }
-    text(p, {EDGE, 8, POPUP_W-2*EDGE-ICON-4, H}, MAC_TITLE, warn)
+    icon(p, .Warn, EDGE, 8+H/2, warn)
+    text(p, {EDGE+ICON+8, 8, POPUP_W-2*EDGE-2*ICON-12, H}, MAC_TITLE)
     right := POPUP_W-EDGE
     cross_left(p, &right, 8+H/2, {kind = .MacLater})
-    mac_switches(a, p, EDGE, 8+H, POPUP_W-EDGE, .Small)
+    right = POPUP_W-EDGE
+    mac_left(a, p, &right, 8+H+8+H/2)
     end_float(p)
 }

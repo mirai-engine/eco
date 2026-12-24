@@ -1,5 +1,6 @@
 package tray
 
+import "base:runtime"
 import "core:c"
 import "core:fmt"
 import "core:mem/virtual"
@@ -21,6 +22,8 @@ when ODIN_OS == .Darwin {
         eco_mac_settings :: proc "c" (page: i32) ---
         eco_mac_panel :: proc "c" () -> rawptr ---
         eco_mac_front :: proc "c" (panel: rawptr) ---
+        eco_mac_header :: proc "c" (window: rawptr, height: i32, empty: proc "c" (x, y: i32) -> i32) ---
+        eco_mac_header_start :: proc "c" () -> i32 ---
     }
 }
 
@@ -95,6 +98,7 @@ App :: struct {
     focus: ^string,
     enter: Intent,
     scroll, bottom: int,
+    side: int, // what the buttons of the window take of the header, on macOS
 }
 
 // What the policy, the owner's list and the pinned servers say about one computer.
@@ -174,6 +178,17 @@ scale_window :: proc(a: ^App) {
     _ = s.SetWindowMinimumSize(a.window, i32(460*a.window_scale), i32(340*a.window_scale))
     if ratio != 1 { _ = s.SetWindowSize(a.window, i32(f32(a.width)*a.window_scale*ratio), i32(f32(a.height)*a.window_scale*ratio)) }
     a.dirty = true
+}
+
+// On macOS the header is the title bar too. A press on what is empty in it moves the window,
+// unless it has to close something first.
+framed: ^App
+header_empty :: proc "c" (x, y: i32) -> i32 {
+    context = runtime.default_context()
+    a := framed
+    if a.menu != .None || a.confirm != .None { return 0 }
+    _, found := hit_at(a, int(x), int(y))
+    return i32(!found)
 }
 
 // The window that an event is about. Without one it is Eco's own.
@@ -422,6 +437,14 @@ main :: proc() {
                                   &a.window, &a.renderer) { fatal("Eco cannot open a window here.") }
     defer close_pane(&a.pane)
     if !open_pane(&a.pane) || !init_icon(&a) { fatal("Eco cannot find a font for its window.") }
+    when ODIN_OS == .Darwin {
+        framed = &a
+        window := s.GetPointerProperty(s.GetWindowProperties(a.window), s.PROP_WINDOW_COCOA_WINDOW_POINTER, nil)
+        if window != nil {
+            eco_mac_header(window, HEADER, header_empty)
+            _ = s.SetWindowSize(a.window, 600, 500)
+        }
+    }
     scale_window(&a)
     if a.window_scale > 1 { _ = s.SetWindowPosition(a.window, s.WINDOWPOS_CENTERED, s.WINDOWPOS_CENTERED) }
     open_floating(&a)

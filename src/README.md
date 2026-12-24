@@ -389,8 +389,8 @@ the agent file that earlier versions used and keeps your choice.
 | macOS asks for | When | Needed for |
 | --- | --- | --- |
 | Local Network | You allow connections or connect to a computer on your network | Reaching your other computers |
-| Screen Recording | You press **Allow** after letting a device watch or control this screen | That device seeing this screen |
-| Accessibility | You press **Allow** after letting a device control this screen | That device using the mouse and keyboard |
+| Screen Recording | You press **Screen Recording** in Eco after letting a device watch or control this screen | That device seeing this screen |
+| Accessibility | You press **Accessibility** in Eco after letting a device control this screen | That device using the mouse and keyboard |
 | Desktop, Documents and similar folders | A device or agent first opens a file there | Only folders you share or full access |
 
 Controlling another computer and using its agents need neither Screen Recording nor
