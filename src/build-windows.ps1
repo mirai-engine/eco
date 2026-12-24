@@ -28,11 +28,18 @@ try {
         throw 'Run this build in an x64 Visual Studio developer shell.'
     }
     $null = New-Item -ItemType Directory -Force -Path '.eco-deps', '.eco-deps/windows_amd64', 'bin'
+    # FFmpeg is a separate download: see desktop_media.h.
+    $DelayMedia = @('delayimp.lib', '/DELAYLOAD:avcodec-62.dll', '/DELAYLOAD:avutil-60.dll', '/DELAYLOAD:swscale-9.dll')
+    if ($Desktop -or $Viewer) {
+        # stb image headers; build.sh pins the same revision.
+        Get-Dependency stb 'https://github.com/nothings/stb.git' '6b5799bae8a1fe3792691ef4b72ae26434c3e799'
+    }
     if ($Viewer) {
-        Invoke-Checked cl.exe @('/nologo', '/O2', '/MD', '/std:c11', '/LD', 'src/desktop_viewer.c',
+        Invoke-Checked cl.exe (@('/nologo', '/O2', '/MD', '/std:c11', '/D_CRT_SECURE_NO_WARNINGS', '/external:I', '.eco-deps/stb',
+                                '/external:W0', '/LD', 'src/desktop_viewer.c',
                                 '/Fo.eco-deps/windows_amd64/desktop_viewer.obj', '/Febin/eco-viewer.dll',
-                                '/link', 'SDL3.lib', 'avcodec.lib', 'avutil.lib', 'swscale.lib',
-                                '/IMPLIB:.eco-deps/windows_amd64/eco-viewer.lib')
+                                '/link', 'SDL3.lib', 'SDL3_ttf.lib', 'avcodec.lib', 'avutil.lib', 'swscale.lib',
+                                '/IMPLIB:.eco-deps/windows_amd64/eco-viewer.lib') + $DelayMedia)
         return
     }
     Get-Dependency blake3 'https://github.com/mirai-engine/odin-blake3.git' 'd937acf940a85fa26b2ec207df51b9bda04f6c20'
@@ -48,8 +55,6 @@ try {
     Invoke-Checked lib.exe (@('/nologo', '/out:.eco-deps/eco_platform.lib') + $Objects)
     $Compiler = if ($env:ODIN) { $env:ODIN } else { 'odin' }
     if ($Desktop) {
-        # stb_image_write for the helper; build.sh pins the same revision.
-        Get-Dependency stb 'https://github.com/nothings/stb.git' '6b5799bae8a1fe3792691ef4b72ae26434c3e799'
         $Image = '.eco-deps/windows_amd64/desktop_image.obj'
         Invoke-Checked cl.exe @('/nologo', '/O2', '/MT', '/std:c11', '/D_CRT_SECURE_NO_WARNINGS',
                                 '/external:I', '.eco-deps/stb', '/external:W0', '/c', 'src/desktop_image.c',
@@ -63,7 +68,7 @@ try {
         Invoke-Checked lib.exe (@('/nologo', '/out:.eco-deps/eco_desktop.lib', $Image) + $Objects)
         $DesktopLinker = '-extra-linker-flags:user32.lib gdi32.lib shcore.lib ws2_32.lib advapi32.lib ' +
                          'bcrypt.lib iphlpapi.lib userenv.lib ole32.lib d3d11.lib dxgi.lib dxguid.lib ' +
-                         'avcodec.lib avutil.lib swscale.lib'
+                         'avcodec.lib avutil.lib swscale.lib ' + ($DelayMedia -join ' ')
         Invoke-Checked $Compiler @('build', 'src/desktop_helper', '-target:windows_amd64', '-subsystem:windows',
                                    $DesktopLinker, '-o:speed', '-out:bin/eco-desktop.exe')
         return

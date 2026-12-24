@@ -231,7 +231,7 @@ raise_limit :: proc(a: ^App, mode: int) {
 
 open_desktop :: proc(a: ^App, kind: Remote, host: string) {
     mode := "view" if kind == .View else "control"
-    detach(a,{eco.sibling("eco"),"--host",host,"--pc","desktop",mode,"--fps","60","--codec","hevc"})
+    detach(a,{eco.sibling("eco"),"--host",host,"--pc","desktop",mode})
 }
 
 Allowed :: struct {

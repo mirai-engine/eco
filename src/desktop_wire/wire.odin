@@ -701,7 +701,8 @@ parse_cli :: proc(args: []string, allocator := context.allocator) -> (request: R
             b := buffer[:VIDEO_SIZE]
             encode_capture(b, capture)
             b[1], b[4], b[5] = byte(Action.Video), byte(codec), byte(fps)
-            b[12], b[13] = 0, byte(quality)
+            // A viewer shows what it gets. A pipe holds the codec it was started for.
+            b[12], b[13] = 0 if verb == "stream" else VIDEO_ADAPT, byte(quality)
             put_u32(b[8:], u32(bitrate))
             append(&out, byte(fps))
             append(&out, ..b)

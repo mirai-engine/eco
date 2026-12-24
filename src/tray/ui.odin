@@ -29,23 +29,13 @@ danger     :: 0xff9c9c
 dot_off    :: 0x506667
 
 open_fonts :: proc(a: ^App) -> bool {
-    paths := []string{eco.env("ECO_TRAY_FONT"), "/usr/share/fonts/inter/InterVariable.ttf",
-        "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/usr/share/fonts/noto/NotoSans-Regular.ttf", "/usr/share/fonts/noto/NotoSans[wght].ttf", "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/TTF/Hack-Regular.ttf"}
-    when ODIN_OS == .Darwin { paths = {paths[0], "/System/Library/Fonts/Helvetica.ttc"} }
-    when ODIN_OS == .Windows { paths = {paths[0], fmt.tprintf("%s/Fonts/segoeui.ttf", eco.env("WINDIR"))} }
-    for path in paths {
-        if path == "" || !os.exists(path) { continue }
-        for &font in a.fonts {
-            font = t.OpenFont(z(path), 15)
-            if font == nil { return false }
-            t.SetFontHinting(font, .LIGHT)
-        }
-        return true
+    path := eco.ui_font()
+    for &font in a.fonts {
+        font = t.OpenFont(z(path), 15)
+        if font == nil { return false }
+        t.SetFontHinting(font, .LIGHT)
     }
-    return false
+    return true
 }
 
 inside :: proc(r: Box, x, y: int) -> bool {

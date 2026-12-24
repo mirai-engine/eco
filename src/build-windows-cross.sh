@@ -1,11 +1,15 @@
 #!/bin/sh
 # Produce Windows x64 PEs using the LLVM-MinGW UCRT toolchain and Odin: bin/eco.exe, or
-# bin/eco-desktop.exe with `desktop`, bin/eco-tray.exe and bin/eco-launcher.exe with `tray`.
+# bin/eco-desktop.exe with `desktop`, bin/eco-viewer.dll with `viewer`, bin/eco-tray.exe and
+# bin/eco-launcher.exe with `tray`.
 set -eu
-if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && [ "$2" != desktop ] && [ "$2" != tray ]; }; then
-    printf 'usage: %s /absolute/path/to/llvm-mingw/bin [desktop|tray]\n' "$0" >&2
+case "$#:${2:-}" in
+1: | 2:desktop | 2:viewer | 2:tray) ;;
+*)
+    printf 'usage: %s /absolute/path/to/llvm-mingw/bin [desktop|viewer|tray]\n' "$0" >&2
     exit 2
-fi
+    ;;
+esac
 toolchain=$(cd "$1" && pwd)
 mode=${2:-}
 cd "$(dirname "$0")/.."
@@ -13,6 +17,21 @@ cd "$(dirname "$0")/.."
 target=.eco-deps/windows_amd64
 mkdir -p "$target" bin
 compiler="$toolchain/x86_64-w64-mingw32-clang"
+if [ "$mode" = desktop ] || [ "$mode" = viewer ]; then
+    : "${FFMPEG_ROOT:?set FFMPEG_ROOT to the Windows FFmpeg SDK (include and lib)}"
+    ./src/build.sh desktop-deps
+    # FFmpeg is a separate download: see desktop_media.h.
+    ffmpeg="-L$FFMPEG_ROOT/lib -lavcodec -lavutil -lswscale -ldelayimp"
+    for dll in "$FFMPEG_ROOT"/bin/avcodec-*.dll "$FFMPEG_ROOT"/bin/avutil-*.dll "$FFMPEG_ROOT"/bin/swscale-*.dll; do
+        ffmpeg="$ffmpeg -Wl,--delayload,$(basename "$dll")"
+    done
+fi
+if [ "$mode" = viewer ]; then
+    : "${SDL3_ROOT:?set SDL3_ROOT to the Windows SDL3 and SDL3_ttf SDK (include and lib)}"
+    # shellcheck disable=SC2086
+    exec "$compiler" -std=c11 -O2 -Wall -Wextra -Werror -shared -isystem .eco-deps/stb -isystem "$FFMPEG_ROOT/include" \
+        -isystem "$SDL3_ROOT/include" src/desktop_viewer.c -o bin/eco-viewer.dll -L"$SDL3_ROOT/lib" -lSDL3_ttf -lSDL3 $ffmpeg
+fi
 for source in src/platform_windows_io.c src/platform_windows_fs.c \
               src/platform_windows_process.c; do
     "$compiler" -O2 -Wall -Wextra -Werror -Wno-unused-parameter -c "$source" \
@@ -24,8 +43,6 @@ done
 cp "$target/eco_platform.lib" .eco-deps/eco_platform.lib
 program=eco
 if [ "$mode" = desktop ]; then
-    : "${FFMPEG_ROOT:?set FFMPEG_ROOT to the Windows FFmpeg SDK (include and lib)}"
-    ./src/build.sh desktop-deps
     for source in desktop_encoder desktop_dxgi; do
         "$compiler" -O2 -std=c11 -Wall -Wextra -Werror -isystem "$FFMPEG_ROOT/include" \
             -c "src/$source.c" -o "$target/$source.obj"
@@ -66,7 +83,7 @@ if [ "$mode" = desktop ]; then
     # calls wmain.
     "$compiler" -municode -Wl,--subsystem,windows -o bin/eco-desktop.exe "$target/eco-desktop.obj" \
         "$target/cross_crt.obj" .eco-deps/eco_desktop.lib -luser32 -lgdi32 -lshcore -ldxgi -ldxguid -ld3d11 \
-        -L"$FFMPEG_ROOT/lib" -lavcodec -lavutil -lswscale $libraries
+        $ffmpeg $libraries
 elif [ "$mode" = tray ]; then
     "$compiler" -municode -Wl,--subsystem,windows -o bin/eco-tray.exe "$target/eco-tray.obj" \
         "$target/cross_crt.obj" "$target/eco_platform.lib" -L"$SDL3_ROOT/lib" -lSDL3_ttf -lSDL3 \
@@ -78,5 +95,5 @@ else
     mkdir -p bin/eco-agents
     cp src/agents/*.py bin/eco-agents/
     "$compiler" -municode -Wl,--subsystem,console -o bin/eco.exe "$target/eco.obj" \
-        "$target/cross_crt.obj" "$target/eco_platform.lib" $libraries
+        "$target/cross_crt.obj" "$target/eco_platform.lib" -luser32 $libraries
 fi

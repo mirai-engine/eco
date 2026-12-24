@@ -1,4 +1,7 @@
+import CoreImage
 import Dispatch
+import Foundation
+import VideoToolbox
 
 struct VideoHistory {
     enum Plan { case key, delta, idle }
@@ -20,15 +23,150 @@ struct VideoHistory {
     }
 }
 
+// One way to encode the pictures, fixed once its first keyframe came out.
+final class VideoEncoder {
+    struct Kind { let codec: UInt8, hardware: Bool }
+    static let jpeg: UInt8 = 1, h264: UInt8 = 2, hevc: UInt8 = 3
+
+    let kind: Kind
+    private var codec: UInt8 { kind.codec }
+    private var session: VTCompressionSession?
+    private var fps: Int
+    private let quality: Double
+    private let output = DispatchSemaphore(value: 0)
+    private var result: [UInt8]?
+
+    // Adapting goes on to the other codec and then to JPEG, which needs no encoder.
+    static func kinds(_ codec: UInt8, adapt: Bool) -> [Kind] {
+        if codec == jpeg { return [Kind(codec: jpeg, hardware: false)] }
+        let codecs = adapt ? [codec, h264 + hevc - codec] : [codec]
+        return codecs.flatMap { [Kind(codec: $0, hardware: true), Kind(codec: $0, hardware: false)] } +
+               (adapt ? [Kind(codec: jpeg, hardware: false)] : [])
+    }
+
+    // The first of them that turns this picture into a keyframe.
+    static func open(_ kinds: [Kind], fps: Int, kbps: Int, quality: Int, image: CVPixelBuffer) -> (VideoEncoder, [UInt8])? {
+        for kind in kinds {
+            if let encoder = VideoEncoder(kind, fps: fps, kbps: kbps, quality: quality, width: CVPixelBufferGetWidth(image),
+                                          height: CVPixelBufferGetHeight(image)),
+               let frame = encoder.encode(image, key: true) { return (encoder, frame) }
+        }
+        return nil
+    }
+
+    init?(_ kind: Kind, fps: Int, kbps: Int, quality: Int, width: Int, height: Int) {
+        self.kind = kind
+        self.fps = fps
+        self.quality = Double(quality) / 100
+        if kind.codec == Self.jpeg { return }
+        let spec = [kind.hardware ? kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder :
+                        kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: kind.hardware] as CFDictionary
+        let status = VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height),
+            codecType: kind.codec == Self.h264 ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC,
+            encoderSpecification: spec, imageBufferAttributes: nil, compressedDataAllocator: nil,
+            outputCallback: { ref, _, status, _, sample in
+                guard let ref else { return }
+                let encoder = Unmanaged<VideoEncoder>.fromOpaque(ref).takeUnretainedValue()
+                defer { encoder.output.signal() }
+                if status == noErr, let sample { encoder.result = encoder.annexB(sample) }
+            }, refcon: Unmanaged.passUnretained(self).toOpaque(), compressionSessionOut: &session)
+        guard status == noErr, let session,
+              VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering,
+                                   value: kCFBooleanFalse) == noErr,
+              setRate(fps: fps, kbps: kbps) else { return nil }
+        // Not every encoder knows this one.
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        guard VTCompressionSessionPrepareToEncodeFrames(session) == noErr else { return nil }
+    }
+
+    deinit { if let session { VTCompressionSessionInvalidate(session) } }
+
+    func setRate(fps: Int, kbps: Int) -> Bool {
+        self.fps = fps
+        guard let session else { return true }
+        return VTSessionSetProperties(session, propertyDictionary: [
+            kVTCompressionPropertyKey_ExpectedFrameRate: fps,
+            kVTCompressionPropertyKey_MaxKeyFrameInterval: 2 * fps,
+            kVTCompressionPropertyKey_AverageBitRate: kbps * 1000,
+        ] as CFDictionary) == noErr
+    }
+
+    // Codec, whether it is a keyframe, and the picture. Nil when the encoder failed.
+    func encode(_ image: CVPixelBuffer, key: Bool) -> [UInt8]? {
+        guard let session else {
+            guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+                  let data = Self.context.jpegRepresentation(of: CIImage(cvPixelBuffer: image), colorSpace: space, options: [
+                      CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): quality]),
+                  data.count <= 4 * 1024 * 1024 else { return nil }
+            return [codec, 1] + data
+        }
+        // A frame counter divided by a changing frame rate can move backwards.
+        let pts = CMClockGetTime(CMClockGetHostTimeClock())
+        result = nil
+        guard VTCompressionSessionEncodeFrame(session, imageBuffer: image, presentationTimeStamp: pts,
+                  duration: CMTime(value: 1, timescale: Int32(fps)),
+                  frameProperties: [kVTEncodeFrameOptionKey_ForceKeyFrame: key] as CFDictionary,
+                  sourceFrameRefcon: nil, infoFlagsOut: nil) == noErr,
+              VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: pts) == noErr,
+              output.wait(timeout: .now() + 3) == .success, let result, !key || result[1] == 1 else { return nil }
+        return result
+    }
+
+    private static let context = CIContext()
+
+    private func annexB(_ sample: CMSampleBuffer) -> [UInt8]? {
+        guard let format = sample.formatDescription, let block = sample.dataBuffer else { return nil }
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+            as? [[CFString: Any]]
+        let key = (attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) != true
+        let prefix: [UInt8] = [0, 0, 0, 1]
+        var bytes: [UInt8] = [codec, key ? 1 : 0]
+        var lengthSize: Int32 = 0
+        var count = 0, index = 0
+        repeat {
+            var pointer: UnsafePointer<UInt8>?
+            var length = 0
+            let status = codec == 2 ?
+                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex: index,
+                    parameterSetPointerOut: &pointer, parameterSetSizeOut: &length, parameterSetCountOut: &count,
+                    nalUnitHeaderLengthOut: &lengthSize) :
+                CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, parameterSetIndex: index,
+                    parameterSetPointerOut: &pointer, parameterSetSizeOut: &length, parameterSetCountOut: &count,
+                    nalUnitHeaderLengthOut: &lengthSize)
+            guard status == noErr, let pointer, (1...4).contains(lengthSize) else { return nil }
+            if key {
+                bytes += prefix
+                bytes.append(contentsOf: UnsafeBufferPointer(start: pointer, count: length))
+            }
+            index += 1
+        } while key && index < count
+        let size = CMBlockBufferGetDataLength(block)
+        guard size > 0, size <= 4 * 1024 * 1024 else { return nil }
+        var raw = [UInt8](repeating: 0, count: size)
+        guard raw.withUnsafeMutableBytes({ dest in
+            CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: size, destination: dest.baseAddress!)
+        }) == noErr else { return nil }
+        var pos = 0
+        while pos < size {
+            guard size - pos >= Int(lengthSize) else { return nil }
+            var length = 0
+            for _ in 0..<Int(lengthSize) { length = length * 256 + Int(raw[pos]); pos += 1 }
+            guard length > 0, length <= size - pos else { return nil }
+            bytes += prefix
+            bytes += raw[pos..<(pos + length)]
+            pos += length
+        }
+        return bytes.count <= 4 * 1024 * 1024 + 2 ? bytes : nil
+    }
+}
+
 #if !ECO_VIDEO_TEST
 import AppKit
 import Carbon.HIToolbox
 import CoreGraphics
 import Darwin
-import Foundation
 import ImageIO
 import ScreenCaptureKit
-import VideoToolbox
 import UniformTypeIdentifiers
 
 // Desktop protocol v2; constants come from desktop_ipc.h and the math matches desktop_wire.
@@ -209,16 +347,13 @@ private struct Layout {
 private final class VideoFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private var stream: SCStream?
     private var settings: SCStreamConfiguration?
-    private var encoder: VTCompressionSession?
+    private var encoder: VideoEncoder?
     private var config: [UInt8] = []
     private let lock = NSCondition()
     private var latest: CVPixelBuffer?
     private var generation: UInt64 = 0
     private var history = VideoHistory()
     private var stopped = false
-    private var codec: UInt8 = 0
-    private let output = DispatchSemaphore(value: 0)
-    private var result: [UInt8]?
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         lock.lock()
@@ -244,7 +379,6 @@ private final class VideoFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unch
     func close() {
         if let stream { stream.stopCapture(completionHandler: nil) }
         stream = nil
-        if let encoder { VTCompressionSessionInvalidate(encoder) }
         encoder = nil
     }
 
@@ -271,99 +405,25 @@ private final class VideoFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unch
         stream = capture
         try await capture.startCapture()
         self.settings = settings
-
-        codec = r[4]
-        let spec = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true] as CFDictionary
-        let status = VTCompressionSessionCreate(allocator: nil, width: Int32(w), height: Int32(h),
-            codecType: codec == 2 ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC,
-            encoderSpecification: spec, imageBufferAttributes: nil, compressedDataAllocator: nil,
-            outputCallback: { ref, _, status, _, sample in
-                guard let ref else { return }
-                let feed = Unmanaged<VideoFeed>.fromOpaque(ref).takeUnretainedValue()
-                defer { feed.output.signal() }
-                if status == noErr, let sample { feed.result = feed.annexB(sample) }
-            }, refcon: Unmanaged.passUnretained(self).toOpaque(), compressionSessionOut: &encoder)
-        guard status == noErr, let encoder else { throw DesktopError("VideoToolbox hardware encoder unavailable") }
-        let properties: [CFString: Any] = [
-            kVTCompressionPropertyKey_RealTime: true,
-            kVTCompressionPropertyKey_AllowFrameReordering: false,
-            kVTCompressionPropertyKey_ExpectedFrameRate: Int(r[5]),
-            kVTCompressionPropertyKey_MaxKeyFrameInterval: 2 * Int(r[5]),
-            kVTCompressionPropertyKey_AverageBitRate: Int(get32(r, 8)) * 1000,
-        ]
-        guard VTSessionSetProperties(encoder, propertyDictionary: properties as CFDictionary) == noErr,
-              VTCompressionSessionPrepareToEncodeFrames(encoder) == noErr else {
-            throw DesktopError("cannot configure low-latency VideoToolbox")
-        }
         config = Array(r.prefix(12))
     }
 
-    private func annexB(_ sample: CMSampleBuffer) -> [UInt8]? {
-        guard let format = sample.formatDescription, let block = sample.dataBuffer else { return nil }
-        let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
-            as? [[CFString: Any]]
-        let key = (attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) != true
-        let prefix: [UInt8] = [0, 0, 0, 1]
-        var bytes: [UInt8] = [codec, key ? 1 : 0]
-        var lengthSize: Int32 = 0
-        var count = 0, index = 0
-        repeat {
-            var pointer: UnsafePointer<UInt8>?
-            var length = 0
-            let status = codec == 2 ?
-                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex: index,
-                    parameterSetPointerOut: &pointer, parameterSetSizeOut: &length, parameterSetCountOut: &count,
-                    nalUnitHeaderLengthOut: &lengthSize) :
-                CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, parameterSetIndex: index,
-                    parameterSetPointerOut: &pointer, parameterSetSizeOut: &length, parameterSetCountOut: &count,
-                    nalUnitHeaderLengthOut: &lengthSize)
-            guard status == noErr, let pointer, (1...4).contains(lengthSize) else { return nil }
-            if key {
-                bytes += prefix
-                bytes.append(contentsOf: UnsafeBufferPointer(start: pointer, count: length))
-            }
-            index += 1
-        } while key && index < count
-        let size = CMBlockBufferGetDataLength(block)
-        guard size > 0, size <= 4 * 1024 * 1024 else { return nil }
-        var raw = [UInt8](repeating: 0, count: size)
-        guard raw.withUnsafeMutableBytes({ dest in
-            CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: size, destination: dest.baseAddress!)
-        }) == noErr else { return nil }
-        var pos = 0
-        while pos < size {
-            guard size - pos >= Int(lengthSize) else { return nil }
-            var length = 0
-            for _ in 0..<Int(lengthSize) { length = length * 256 + Int(raw[pos]); pos += 1 }
-            guard length > 0, length <= size - pos else { return nil }
-            bytes += prefix
-            bytes += raw[pos..<(pos + length)]
-            pos += length
-        }
-        return bytes.count <= 4 * 1024 * 1024 + 2 ? bytes : nil
-    }
-
     private func updateRate(_ r: [UInt8]) async throws {
-        guard let stream, let settings, let encoder, config.count == 12,
+        guard let stream, let settings, config.count == 12,
               r[0..<5].elementsEqual(config[0..<5]),
               r[6..<8].elementsEqual(config[6..<8]) else { throw DesktopError.invalid }
         let fps = Int(r[5])
         settings.minimumFrameInterval = CMTime(value: 1, timescale: Int32(fps))
         try await stream.updateConfiguration(settings)
-        let rates: [CFString: Any] = [
-            kVTCompressionPropertyKey_ExpectedFrameRate: fps,
-            kVTCompressionPropertyKey_MaxKeyFrameInterval: 2 * fps,
-            kVTCompressionPropertyKey_AverageBitRate: Int(get32(r, 8)) * 1000
-        ]
-        guard VTSessionSetProperties(encoder, propertyDictionary: rates as CFDictionary) == noErr
-        else { throw DesktopError("cannot update video rate") }
+        // One that cannot change its rate is replaced by the next frame.
+        if let encoder, !encoder.setRate(fps: fps, kbps: Int(get32(r, 8))) { self.encoder = nil }
         config = Array(r.prefix(12))
         history = VideoHistory()
     }
 
     func frame(_ r: [UInt8]) throws -> [UInt8] {
-        guard r.count == 14, get16(r, 2) <= dimMax, (2...3).contains(r[4]), (1...60).contains(r[5]),
-              Int(r[6]) <= monitorsMax, r[7] <= 1, (100...200000).contains(get32(r, 8)), r[12] <= 1,
+        guard r.count == 14, get16(r, 2) <= dimMax, (1...3).contains(r[4]), (1...60).contains(r[5]),
+              Int(r[6]) <= monitorsMax, r[7] <= 1, (100...200000).contains(get32(r, 8)), r[12] <= 3,
               (1...100).contains(r[13]) else { throw DesktopError.invalid }
         if !config.elementsEqual(r.prefix(12)) {
             let ready = DispatchSemaphore(value: 0)
@@ -380,31 +440,27 @@ private final class VideoFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unch
             ready.wait()
             _ = try box.value.get()
         }
-        guard let encoder else { throw DesktopError.invalid }
         lock.lock()
         let deadline = Date(timeIntervalSinceNow: 3)
         while latest == nil && !stopped && lock.wait(until: deadline) {}
         let image = stopped ? nil : latest
         let captured = generation
         lock.unlock()
-        guard let image else { throw DesktopError("no ScreenCaptureKit frame") }
+        guard let image else { throw DesktopError("the screen sends no picture") }
         let now = DispatchTime.now()
-        let plan = history.plan(captured, force: r[12] != 0, now: now)
+        let plan = history.plan(captured, force: r[12] & 1 != 0, now: now)
         if plan == .idle { return [] }
-        let props = [kVTEncodeFrameOptionKey_ForceKeyFrame: plan == .key] as CFDictionary
-        // A frame counter divided by a changing frame rate can move backwards.
-        let pts = CMClockGetTime(CMClockGetHostTimeClock())
-        let duration = CMTime(value: 1, timescale: Int32(r[5]))
-        result = nil
-        guard VTCompressionSessionEncodeFrame(encoder, imageBuffer: image, presentationTimeStamp: pts,
-              duration: duration, frameProperties: props,
-              sourceFrameRefcon: nil, infoFlagsOut: nil) == noErr,
-              VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: pts) == noErr,
-              output.wait(timeout: .now() + 3) == .success, let result,
-              plan != .key || result[1] == 1 else {
+        var result = encoder?.encode(image, key: plan == .key)
+        if result == nil {
             history = VideoHistory()
-            throw DesktopError("VideoToolbox failed to produce a frame")
+            guard let (opened, first) = VideoEncoder.open(VideoEncoder.kinds(r[4], adapt: r[12] & 2 != 0),
+                fps: Int(r[5]), kbps: Int(get32(r, 8)), quality: Int(r[13]), image: image) else {
+                encoder = nil
+                throw DesktopError("no encoder for this codec and size; try --codec mjpeg")
+            }
+            (encoder, result) = (opened, first)
         }
+        guard let result else { throw DesktopError.invalid }
         history.sent(captured, key: result[1] == 1, now: now)
         return result
     }

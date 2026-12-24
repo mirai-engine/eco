@@ -337,7 +337,7 @@ allow_command :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call) -> b
 
 open_operation :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body: []byte) {
     if link_relayed(stream.link) {
-        if !relay_allows(call.op) { fail_call(stream, call, RELAY_REFUSED); return }
+        if !relay_allows(call.op) { fail_call(stream, call, RELAY_SCREEN if desktop_op(call.op) else RELAY_REFUSED); return }
         call.relayed = time.tick_add(time.tick_now(), -RELAY_GRACE) // it began so
     }
     if call.op == .Agent { open_agent(server, stream, call, body); return }

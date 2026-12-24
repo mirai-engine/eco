@@ -20,7 +20,7 @@ dependency() {
     git -C "$dir" checkout -q --detach "$revision"
 }
 
-# stb_image_write for the Linux and Windows desktop helper; build-windows.ps1 pins the same.
+# stb_image_write for the Linux and Windows desktop helper and stb_image for the viewer; build-windows.ps1 pins the same.
 desktop_dependencies() {
     dependency stb https://github.com/nothings/stb.git 6b5799bae8a1fe3792691ef4b72ae26434c3e799
 }
@@ -46,10 +46,11 @@ desktop_library() {
 
 if [ "${1:-}" = viewer ]; then
     shift
+    desktop_dependencies
     suffix=so
     if [ "$(uname -s)" = Darwin ]; then suffix=dylib; fi
-    exec "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -shared -fPIC src/desktop_viewer.c \
-        $(pkg-config --cflags --libs sdl3 libavcodec libavutil libswscale) -o "bin/eco-viewer.$suffix" "$@"
+    exec "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -isystem .eco-deps/stb -shared -fPIC src/desktop_viewer.c \
+        $(pkg-config --cflags --libs sdl3 sdl3-ttf libavcodec libavutil libswscale) -o "bin/eco-viewer.$suffix" "$@"
 fi
 
 if [ "${1:-}" = desktop-deps ]; then

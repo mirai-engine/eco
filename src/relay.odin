@@ -24,7 +24,8 @@ RELAY_FILE_MAX :: 256 << 10
 RELAY_GRACE :: 3*time.Second // for a direct path to come back before a call is refused that was there before
 RELAY_CODE :: 1 // of a stream that ended for this
 RELAY_REFUSED :: "no direct path to that computer: through the coordinator Eco carries commands, terminals, jobs and files up to 256 KiB, " +
-                 "and no desktop images, larger files or tunnels"
+                 "and no larger files or tunnels"
+RELAY_SCREEN :: "no direct path to that computer, and the coordinator does not carry its screen"
 
 // Whether a call may go by way of the coordinator, whose bandwidth is somebody's and shared: what is small or that
 // a person reads. moved is what it has carried of a file.

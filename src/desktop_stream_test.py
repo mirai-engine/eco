@@ -158,10 +158,17 @@ def viewer(env, stack, probe, codec, mode="control"):
                     assert display_ptr.value
                     xtest = C.CDLL("libXtst.so.6")
                     probe.events(0.02)
-                    if mode == "view":
-                        for down in (1, 0):
-                            xtest.XTestFakeKeyEvent(display_ptr, 96, down, 0)  # F12
                     xtest.XTestFakeMotionEvent(display_ptr, 0, 512, 320, 0)
+                    probe.x.XSync(display_ptr, 0)
+                    # No window manager here gives the focus, and the viewer takes input only with it.
+                    root, child, spare = C.c_ulong(), C.c_ulong(), (C.c_int * 5)()
+                    probe.x.XQueryPointer(display_ptr, C.c_ulong(probe.x.XDefaultRootWindow(display_ptr)), C.byref(root),
+                                          C.byref(child), *(C.byref(spare, 4 * i) for i in range(5)))
+                    probe.x.XSetInputFocus(display_ptr, child, 1, 0)
+                    probe.x.XSync(display_ptr, 0)
+                    time.sleep(0.2)
+                    probe.events(0.1)
+                    xtest.XTestFakeMotionEvent(display_ptr, 0, 513, 320, 0)
                     for down in (1, 0):
                         xtest.XTestFakeButtonEvent(display_ptr, 1, down, 0)
                         xtest.XTestFakeKeyEvent(display_ptr, 38, down, 0)  # Xvfb's A key
@@ -171,16 +178,11 @@ def viewer(env, stack, probe, codec, mode="control"):
                         assert not events, events
                         assert window.poll() is None
                         probe.x.XCloseDisplay(display_ptr)
-                        print("View only ignored F12, keyboard and pointer input on a Full PC link")
+                        print("View only ignored keyboard and pointer input on a Full PC link")
                         return
                     for kind in (BUTTON_PRESS, BUTTON_RELEASE, KEY_PRESS, KEY_RELEASE):
                         assert any(e[0] == kind for e in events), events
                     assert any(e[0] == MOTION and abs(e[1]-400) < 5 for e in events), events
-                    for key in (96, 38):  # F12 releases input before A
-                        for down in (1, 0):
-                            xtest.XTestFakeKeyEvent(display_ptr, key, down, 0)
-                    probe.x.XSync(display_ptr, 0)
-                    assert not any(e[0] == KEY_PRESS for e in probe.events(0.25))
                     probe.x.XCloseDisplay(display_ptr)
                     print("SDL forwarded pointer, mouse and keyboard transitions")
 

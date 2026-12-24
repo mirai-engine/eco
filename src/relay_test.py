@@ -99,9 +99,10 @@ def relayed(server, client, stale, hub_port, work):
         # What is large does not, and says why.
         for command in (("get", "big", here / "copy"), ("put", here / "big", "copy"), ("read", "big"),
                         ("desktop", "stream"), ("desktop", "capture")):
+            reason = b"the coordinator does not carry its screen" if command[0] == "desktop" else refusal
             start = time.monotonic()
             error = rejected(env, *HOST, *command)
-            assert refusal in error and time.monotonic() - start < 9, (command, error)
+            assert reason in error and time.monotonic() - start < 9, (command, error)
         assert not (here / "copy").exists() and not (work / "copy").exists()
         assert not list(work.glob(".eco-part-*"))
         assert nats.stats()["direct"] == 0

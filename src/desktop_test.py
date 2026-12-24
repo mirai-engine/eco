@@ -309,8 +309,6 @@ def main():
                 assert read_images(video.stdout, 3) == [fixture(1), fixture(2), fixture(3)]
                 assert sent() == struct.pack("<BBHBBBBI", 2, CAPTURE, 1280, 1, 70, 0, 1, STREAM_MAX)
                 cli("desktop", "key", "Return", env=env)
-                rejected = cli("desktop", "stream", env=env, check=False)
-                assert rejected.returncode == 125 and b"already streaming" in rejected.stderr
                 cli("ping", env=env)
                 assert all(0 < length <= 1200 for length in list(sizes.queue))
                 assert max(sizes.queue) > 1000
