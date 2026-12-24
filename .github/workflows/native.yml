@@ -1,5 +1,10 @@
 name: Native release builds
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version of Eco.app, as x.y.z
+        type: string
 
 permissions:
   contents: read
@@ -21,6 +26,8 @@ jobs:
           dirname "$(find "$PWD" -type f -name odin -print -quit)" >> "$GITHUB_PATH"
           brew install sdl3 sdl3_ttf ffmpeg
       - name: Build and check Apple Silicon binaries
+        env:
+          ECO_VERSION: ${{ inputs.version }}
         run: |
           odin version
           ./src/build.sh
@@ -39,8 +46,15 @@ jobs:
           python3 -B src/pty_job_test.py
           python3 -B src/agents_test.py
           otool -L bin/eco bin/eco-tray bin/eco-desktop bin/eco-viewer.dylib
+          if [ -n "$ECO_VERSION" ]; then
+              export ECO_BUILD="$(echo "$ECO_VERSION" | awk -F. '{print $1*1000000 + $2*1000 + $3}')"
+          fi
           ./src/build.sh app
           ./bin/Eco.app/Contents/MacOS/eco help
+          ditto -c -k --keepParent bin/Eco.app Eco.app.zip
+          for file in bin/Eco.app/Contents/Frameworks/* bin/Eco.app/Contents/MacOS/*; do
+              otool -l "$file" | awk '/minos/ {print $2}'
+          done | sort | uniq -c
           python3 -B src/macos_app_test.py
           python3 -B src/macos_login_test.py
           python3 -B src/macos_ui_test.py
@@ -48,7 +62,9 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: macos-arm64
-          path: macos-arm64.tar.gz
+          path: |
+            macos-arm64.tar.gz
+            Eco.app.zip
           if-no-files-found: error
 
   windows:
