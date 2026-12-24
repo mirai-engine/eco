@@ -152,6 +152,24 @@ def own_window(library):
         assert direct or r.up() == [] and r.wait() == -1, "a window that opened under a waiting click"
 
 
+def over(library):
+    """What waits when the session ends never happens, and nothing stays borrowed."""
+    r = Remote(library)
+    r.move(50, 50)
+    r.seen = OWNER
+    r.down()
+    r.up()
+    r.down()
+    library.eco_pointer_cancel(C.byref(r.p))
+    r.seen = 0
+    assert r.up() == [] and r.tick(300) == [] and r.wait() == -1
+    r.down()
+    r.up()
+    r.down()
+    library.eco_pointer_cancel(C.byref(r.p))
+    assert r.up() == [] and r.tick(40) == [(BACK,)] and r.wait() == -1
+
+
 def direct(library):
     r = Remote(library, True)
     assert r.move(1, 2) == [(MOVE, 1, 2)] and r.down() == [(DOWN, LEFT, 1)] and r.move(3, 4) == [(MOVE, 3, 4)]
@@ -246,7 +264,7 @@ def main():
                         "-isystem", ROOT / ".eco-deps" / "stb", ROOT / "src" / "desktop_pointer.c", "-o", path, "-lm"],
                        check=True)
         library = C.CDLL(str(path))
-        for check in (clicks, drags, scrolls, owner, own_window, direct, noise, picture):
+        for check in (clicks, drags, scrolls, owner, own_window, over, direct, noise, picture):
             check(library)
     print("Remote pointer: clicks, drags, long presses, scrolling, a busy owner, Eco's windows and the picture passed")
 

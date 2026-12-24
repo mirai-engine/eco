@@ -102,7 +102,11 @@ release_control :: proc(helper: ^Helper, conn: ^Connection) {
 }
 
 end_session :: proc(helper: ^Helper, conn: ^Connection) {
-    if conn.control { release_control(helper, conn) }
+    if conn.control {
+        // A click that waits for the owner's button must not land once the session is over.
+        eco_pointer_cancel(&helper.pointer)
+        release_control(helper, conn)
+    }
     if conn.encoder != nil { eco_encoder_close(conn.encoder) }
     when ODIN_OS == .Windows {
         if conn.encoder != nil || (len(conn.request) >= 2 && dw.Action(conn.request[1]) == .Video) {
@@ -142,8 +146,9 @@ control_event :: proc(helper: ^Helper, conn: ^Connection, request: []byte) -> st
         free_slot^ = {keys[0], resolved}
     case:
         p, _ := dw.decode_pointer(request)
-        if error := pointer_action(helper, p, true); error != "" { return error }
+        // Before the action, which can fail with the button already down.
         if action == .Mouse_Down { conn.buttons += {p.button} }
+        if error := pointer_action(helper, p, true); error != "" { return error }
         if action == .Mouse_Up { conn.buttons -= {p.button} }
     }
     return ""

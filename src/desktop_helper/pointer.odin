@@ -42,6 +42,7 @@ foreign desktop {
     eco_pointer_scroll :: proc(p: ^Pointer, dx, dy: c.int, seen: Seen_Set, now: i64, out: [^]Pointer_Step) -> c.int ---
     eco_pointer_tick :: proc(p: ^Pointer, seen: Seen_Set, now: i64, out: [^]Pointer_Step) -> c.int ---
     eco_pointer_commit :: proc(p: ^Pointer, seen: Seen_Set, now: i64, out: [^]Pointer_Step) -> c.int ---
+    eco_pointer_cancel :: proc(p: ^Pointer) ---
     eco_pointer_release :: proc(p: ^Pointer, out: [^]Pointer_Step) -> c.int ---
     eco_pointer_wait :: proc(p: ^Pointer, now: i64) -> c.int ---
     eco_pointer_target :: proc(p: ^Pointer, x, y: ^f64) ---
@@ -51,6 +52,8 @@ foreign desktop {
 
 // How long the pointer of single commands stays on the screen.
 POINTER_LINGER :: 3*time.Second
+// How long a button that a single command pressed stays down without another one.
+HOLD_LINGER :: 30*time.Second
 OWNER_WAIT :: 500*time.Millisecond
 OWNER_BUSY :: "the mouse of that computer is in use"
 OWN_WINDOW :: "Eco's own windows take no remote input"
@@ -117,6 +120,7 @@ pump_pointer :: proc(helper: ^Helper, connections: []Connection, timeout: c.int)
         name = string(connection.label[:connection.label_len])
     }
     used := helper.pointer_used != {}
+    if used && !controlled && p.held != 0 && time.tick_since(helper.pointer_used) >= HOLD_LINGER { release_held(helper) }
     ended := helper.controlled && !controlled
     helper.controlled = controlled
     if used && !controlled && p.held == 0 && (ended || time.tick_since(helper.pointer_used) >= POINTER_LINGER) {

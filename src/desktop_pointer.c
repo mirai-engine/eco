@@ -147,6 +147,8 @@ int eco_pointer_commit(EcoPointer *p, int seen, long long now, EcoPointerStep *o
     return settle(p, seen, now, 1, out);
 }
 
+void eco_pointer_cancel(EcoPointer *p) { forget(p); }
+
 int eco_pointer_release(EcoPointer *p, EcoPointerStep *out) {
     int n = 0;
     for (int button = 0; button < 3; button++) {

@@ -40,6 +40,8 @@ int eco_pointer_scroll(EcoPointer *p, int dx, int dy, int seen, long long now, E
 int eco_pointer_tick(EcoPointer *p, int seen, long long now, EcoPointerStep *out);
 // Stops waiting to see what a press becomes: a key follows, or the caller already knows.
 int eco_pointer_commit(EcoPointer *p, int seen, long long now, EcoPointerStep *out);
+// Drops what still waits: whoever made it may do nothing more.
+void eco_pointer_cancel(EcoPointer *p);
 int eco_pointer_release(EcoPointer *p, EcoPointerStep *out);
 // Milliseconds until the next tick, or -1.
 int eco_pointer_wait(const EcoPointer *p, long long now);

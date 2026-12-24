@@ -858,6 +858,8 @@ private final class RemotePointer: @unchecked Sendable {
 
     private func rest() {
         guard controllers.isEmpty, DispatchTime.now() >= used + 3 else { return }
+        // A button that a single command pressed does not stay down for good.
+        if state.held != 0, DispatchTime.now() >= used + 30 { release() }
         if state.held != 0 { queue.asyncAfter(deadline: .now() + 1) { self.rest() } }
         else { DispatchQueue.main.async { Overlay.shared.hide() } }
     }
@@ -865,7 +867,9 @@ private final class RemotePointer: @unchecked Sendable {
     func attach(_ input: Input, name: String) { controllers.append((ObjectIdentifier(input), name)) }
     func detach(_ input: Input) {
         controllers.removeAll { $0.id == ObjectIdentifier(input) }
-        if controllers.isEmpty { DispatchQueue.main.async { Overlay.shared.hide() } }
+        guard controllers.isEmpty else { return }
+        if state.held != 0 { queue.asyncAfter(deadline: .now() + 3) { self.rest() } }
+        DispatchQueue.main.async { Overlay.shared.hide() }
     }
 
     func start() {
@@ -887,6 +891,7 @@ private final class RemotePointer: @unchecked Sendable {
     func commit() throws {
         if state.pressed != 0 { try run { eco_pointer_commit(&$0, $1, $2, &$3) } }
     }
+    func cancel() { eco_pointer_cancel(&state) }
     func release() {
         try? run { state, _, _, steps in eco_pointer_release(&state, &steps) }
     }
@@ -1210,7 +1215,7 @@ private func servePeer(_ fd: Int32, screen: Screen, input: Input, inputQueue: Di
     var controller: Input?
     defer {
         feed.close()
-        if let controller { inputQueue.sync { controller.releaseAll(); controller.remote.detach(controller) } }
+        if let controller { inputQueue.sync { controller.remote.cancel(); controller.releaseAll(); controller.remote.detach(controller) } }
         Darwin.close(fd)
     }
     while let header = readExactly(fd, length: 4) {
