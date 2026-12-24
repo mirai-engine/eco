@@ -257,7 +257,7 @@ int eco_pointer_draw(const char *name, int arrow, double scale, unsigned *out, i
     enum { GLYPHS = 28 };
     const double left = ECO_POINTER_TIP + 14, top = ECO_POINTER_TIP + 15, tall = 20, pad = 7;
     const stbtt_fontinfo *font = *name ? load_font() : NULL;
-    int glyphs[GLYPHS], count = 0, lead, size_x0, size_y0, size_x1, size_y1;
+    int glyphs[GLYPHS], count = 0, lead, size_x0, size_y0, size_x1, size_y1 = 0;
     double at[GLYPHS + 1], em = 0, text = 0;
     if (font) {
         em = stbtt_ScaleForMappingEmToPixels(font, (float)(12*scale));

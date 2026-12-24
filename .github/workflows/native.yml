@@ -158,11 +158,13 @@ jobs:
           ./src/build.sh viewer
           ./src/build.sh tray
           ./bin/eco help
-          ./src/build.sh test
+          failed=
+          ./src/build.sh test || failed=odin
           for test in desktop_pointer tools relay desktop_viewer shares unattended pty_job agents workspace \
                       desktop_x11 desktop_stream tray lan; do
-              python3 -B "src/${test}_test.py"
+              timeout 300 python3 -B "src/${test}_test.py" || failed="$failed $test"
           done
+          test -z "$failed"
           ldd bin/eco bin/eco-tray bin/eco-desktop bin/eco-viewer.so
           tar -czf linux-amd64.tar.gz -C bin eco eco-agents eco-tray eco-desktop eco-viewer.so
           CHECK
