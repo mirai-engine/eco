@@ -154,12 +154,10 @@ jobs:
           set -eux
           odin version
           ./src/build.sh
-          ./src/build.sh desktop
-          ./src/build.sh viewer
-          ./src/build.sh tray
-          ./bin/eco help
           failed=
-          ./src/build.sh test || failed=odin
+          for part in desktop viewer tray; do ./src/build.sh $part || failed="$failed $part"; done
+          ./bin/eco help
+          ./src/build.sh test || failed="$failed odin"
           for test in desktop_pointer tools relay desktop_viewer shares unattended pty_job agents workspace \
                       desktop_x11 desktop_stream tray lan; do
               timeout 300 python3 -B "src/${test}_test.py" || failed="$failed $test"
