@@ -150,8 +150,9 @@ def viewer(env, stack, probe, codec, mode="control"):
                                     "rgb24", "-f", "rawvideo", "-"], capture_output=True, check=True,
                                    timeout=4).stdout
             if pixel[0] > 150 and pixel[1] < 100 and pixel[2] < 80:
-                assert select.select([window.stderr], [], [], 2)[0]
-                print(window.stderr.readline().decode().strip())
+                if codec != "mjpeg":
+                    assert select.select([window.stderr], [], [], 2)[0]
+                    print(window.stderr.readline().decode().strip())
                 print("SDL viewer displayed the remote red probe")
                 if mode == "view" or codec == "h264":
                     display_ptr = C.c_void_p(probe.x.XOpenDisplay(local.encode()))

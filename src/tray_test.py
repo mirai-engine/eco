@@ -162,7 +162,7 @@ def main():
                                          "--nofork", "--print-address=1", stdout=subprocess.PIPE))
         env["DBUS_SESSION_BUS_ADDRESS"] = bus.stdout.readline().decode().strip()
         watcher = Watcher(env["DBUS_SESSION_BUS_ADDRESS"])
-        xvfb = stack.enter_context(child("Xvfb", "-displayfd", "1", "-screen", "0", "2000x700x24",
+        xvfb = stack.enter_context(child("Xvfb", "-displayfd", "1", "-screen", "0", "1280x1024x24",
                                           "-nolisten", "tcp", stdout=subprocess.PIPE))
         env["DISPLAY"] = ":" + xvfb.stdout.readline().decode().strip()
         ui = Display(env["DISPLAY"])
@@ -180,7 +180,7 @@ def main():
         assert menu["Open the screen of"][1][0][1]["label"] == "lab"
         # The window is in the middle, and a request at the right of it.
         page, card, primary, popup, pill = 0x0b1415, 0x122022, 0x7cebc6, 0x143630, 0x28524a
-        left, top = (2000-600)//2, (700-500)//2
+        left, top = (1280-600)//2, (1024-500)//2
         shown = lambda: ui.find(page, left+200, top+460, left+230, top+490)
         watcher.call(ITEM, "Activate", "(ii)", 0, 0)
         wait(shown)
@@ -197,9 +197,9 @@ def main():
         def answer(color=primary):
             """Presses the button of the request, once it takes clicks."""
             wait(lambda: watcher.badge() == "ffffba53")
-            spot = wait(lambda: ui.find(color, 1590, 12, 1990, 320))
+            spot = wait(lambda: ui.find(color, 950, 12, 1270, 320))
             ui.click(*spot)
-            wait(lambda: not ui.find(popup, 1590, 12, 1990, 320))
+            wait(lambda: not ui.find(popup, 950, 12, 1270, 320))
 
         pair = stack.enter_context(child(BINARY, "pair", address, "guest", env=client, stdout=subprocess.PIPE, text=True))
         wait(lambda: watcher.badge() == "ffffba53")
