@@ -340,6 +340,15 @@ def two_way():
         screen("none")
         assert ended(video)
         assert no_right in rejected(left,*mac,"desktop","info") and rows(right,"screen") == []
+        # A viewer that takes the place of one that was seen, and shows nothing itself, leaves once used.
+        ask(left,mac,right,"--watch","once")
+        video = stream()
+        assert read_images(video.stdout,1)
+        helper.mode = "stale"
+        rejected(left,*mac,"desktop","stream","6")
+        helper.mode = ""
+        assert ended(video)
+        wait_for(lambda: rows(right,"once") == [],8)
 
         # Always.
         ask(left,mac,right,"--watch","always")

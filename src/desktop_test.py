@@ -327,9 +327,23 @@ def main():
                 video.terminate()
                 video.wait(timeout=5)
 
-        with subprocess.Popen(command, env=env, stdout=subprocess.PIPE) as video:
+        with subprocess.Popen(command, env=env, stdout=subprocess.PIPE) as video, socket.socket(socket.AF_UNIX) as control:
             try:
                 assert read_images(video.stdout, 1)
+                control.settimeout(4)
+                control.connect(str(local))
+                send_message(control, 31, bytes([2, 14]))
+                assert read_message(control) == bytes([39])
+                # The same device again takes the place of its video, and of the keys and buttons it holds.
+                with subprocess.Popen(command, env=env, stdout=subprocess.PIPE) as again:
+                    try:
+                        assert read_images(again.stdout, 1)
+                        assert read_message(control) == bytes([38]) + b"this device opened the screen again"
+                        video.stdout.read()
+                        assert video.wait(timeout=5)
+                    finally:
+                        again.terminate()
+                        again.wait(timeout=5)
             finally:
                 video.terminate()
                 video.wait(timeout=5)

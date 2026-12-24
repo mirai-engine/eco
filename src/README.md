@@ -934,7 +934,7 @@ bin/eco desktop stream 4 | ffplay -f mjpeg -i -
 | `view`, `control`, `stream --fps N` | `[--codec h264\|hevc\|mjpeg] [--bitrate KBPS] [--monitor ID] [--max-dim N] [--no-cursor]` |
 | `move X Y` | pointer flags |
 | `click X Y [left\|right\|middle]` | `[--count 1\|2\|3]`, `--double`, `--triple`, `[--mods MODS]`, pointer flags |
-| `mouse-down`, `mouse-up` | `[X Y] [BUTTON]`, pointer flags; without a point they act where the remote pointer is |
+| `mouse-down`, `mouse-up` | `[X Y] [BUTTON]`, pointer flags; without a point they act where the remote pointer is. A button left down goes up 30 seconds after the last command |
 | `drag X1 Y1 X2 Y2 [BUTTON]` | `[--mods MODS]`, pointer flags |
 | `scroll [X Y] DX DY` | notches, \|DX\|, \|DY\| <= 100; `[--mods MODS]`, pointer flags |
 | `type TEXT` | up to 4096 bytes of UTF-8; newline is Return and tab is Tab |
@@ -999,8 +999,8 @@ clipboard to the remote clipboard (128 KiB maximum). Then use the remote paste s
 work there shows a note over the video. When control is refused or taken away the video goes on, and the
 window asks for control again every two seconds.
 
-One stream can run per host. A device that opens another one takes the place of its own, and other devices
-are refused until it ends.
+One stream can run per host. A device that opens another one takes the place of its own, which also ends the
+mouse and keyboard session it had, and other devices are refused until it ends.
 Input events use a stream of their own and one helper connection. Keys and mouse buttons
 held by that connection are released when it closes.
 

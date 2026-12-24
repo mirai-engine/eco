@@ -9,6 +9,7 @@ DESKTOP_STREAM_MAX :: dw.DESKTOP_STREAM_MAX
 DESKTOP_TIMEOUT :: 8*time.Second
 HELPER_WAIT :: 10*time.Second // it starts when the owner first allows the screen
 FIRST_TIMEOUT :: 20*time.Second // opening the capture and trying the encoders takes a while
+SCREEN_AGAIN :: "this device opened the screen again"
 HELPER_ABSENT :: "desktop helper not running"
 
 #assert(int(Op.Desktop_Capture) == int(dw.Call.Capture) && int(Op.Desktop_Stream) == int(dw.Call.Stream) &&
@@ -130,8 +131,17 @@ open_desktop :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body:
         }
         // A device that comes again, also after losing its connection, takes its own place.
         previous := cast(^Server_Call)old.application
+        screen_left(previous.desktop, old.link)
         previous.desktop.video_slot = nil
-        fail_call(old, previous, "this device opened the screen again")
+        fail_call(old, previous, SCREEN_AGAIN)
+        // Its mouse and keyboard too. A lost connection would hold them until it times out.
+        for link in server.links {
+            if link == nil || link.client_key != stream.link.client_key { continue }
+            for other in link.streams {
+                control := cast(^Server_Call)other.application if other != nil else nil
+                if control != nil && !control.done && control.op == .Desktop_Control { fail_call(other, control, SCREEN_AGAIN) }
+            }
+        }
     }
     desktop := new(Desktop_Call)
     desktop.phase, desktop.socket = .Connecting, server.desktop_socket
@@ -193,11 +203,15 @@ connect_helper :: proc(stream: ^Stream, call: ^Server_Call) -> bool {
     return true
 }
 
+// A screen allowed once that was seen is not any more. end_screen_once does the rest.
+screen_left :: proc(desktop: ^Desktop_Call, link: ^Link) {
+    b := &link.binding
+    if b.once != 0 && b.once & CAP_ALL == 0 && (desktop.arrived || b.left != {}) { b.left = time.tick_now() }
+}
+
 dispose_desktop :: proc(desktop: ^Desktop_Call) {
     if desktop.video_slot != nil {
-        if b := &desktop.video_slot^.link.binding; b.once != 0 && b.once & CAP_ALL == 0 && (desktop.arrived || b.left != {}) {
-            b.left = time.tick_now()
-        }
+        screen_left(desktop, desktop.video_slot^.link)
         desktop.video_slot^ = nil
     }
     delete(desktop.request)
