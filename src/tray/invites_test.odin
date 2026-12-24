@@ -15,21 +15,21 @@ import eco ".."
 offers :: proc(t: ^testing.T) {
     o := OFFER_DEFAULT
     g, ok := offer_grant(&o)
-    testing.expect(t, ok && g == {kind = .Agents, what = "codex,claude,agy", ttl = 7*24*3600} && offer_mask(g) == 0)
-    o.agents, o.period = 1<<1, 0
+    testing.expect(t, ok && g == {kind = .Agents, what = "codex,claude,agy"})
+    o.agents = 1<<1
     g, ok = offer_grant(&o)
-    testing.expect(t, ok && g == {kind = .Agents, what = "claude", no_usage = true, ttl = 12*3600})
-    testing.expect_value(t, invite_summary(g), "Claude Code in any folder   ·   for 12h")
+    testing.expect(t, ok && g == {kind = .Agents, what = "claude", no_usage = true})
+    testing.expect_value(t, invite_summary(g), "Claude Code in any folder")
     o.agents = 1<<OFFER_LIMITS
     _, ok = offer_grant(&o)
     testing.expect(t, !ok, "no agent")
-    o.kind, o.period = .Share, 3
+    o.kind = .Share
     _, ok = offer_grant(&o)
     testing.expect(t, !ok, "no folder")
     o.share, o.rights = "docs", 2
     g, ok = offer_grant(&o)
     testing.expect(t, ok && g == {kind = .Share, what = "docs", mask = eco.CAP_READ|eco.CAP_WRITE|eco.CAP_RUN})
-    testing.expect_value(t, invite_summary(g), "Folder docs, read, write, run   ·   always")
+    testing.expect_value(t, invite_summary(g), "Folder docs, read, write, run")
     // The network and the GPU are for programs, and off until the owner turns them on.
     o.extras = eco.CAP_NET
     g, _ = offer_grant(&o)
@@ -39,14 +39,14 @@ offers :: proc(t: ^testing.T) {
     testing.expect_value(t, g.mask, eco.CAP_READ|eco.CAP_WRITE)
     o.kind = .Workspace
     g, ok = offer_grant(&o)
-    testing.expect(t, ok && g == {kind = .Workspace, mask = eco.WORKSPACE_RIGHTS|eco.CAP_NET} && offer_mask(g) == g.mask)
-    testing.expect_value(t, invite_summary(g), "Sandbox workspace, read, write, run, network   ·   always")
+    testing.expect(t, ok && g == {kind = .Workspace, mask = eco.WORKSPACE_RIGHTS|eco.CAP_NET})
+    testing.expect_value(t, invite_summary(g), "Sandbox workspace, read, write, run, network")
     o.extras = 0
     g, _ = offer_grant(&o)
     testing.expect_value(t, g.mask, eco.WORKSPACE_RIGHTS)
     o.kind = .Full
     g, ok = offer_grant(&o)
-    testing.expect(t, ok && g == {kind = .Full} && offer_mask(g) == eco.SHARE_ALL)
+    testing.expect(t, ok && g == {kind = .Full})
     testing.expect_value(t, one_line("  eco-invite-1:ab\r\ncd\n"), "eco-invite-1:abcd")
 }
 
@@ -68,7 +68,7 @@ open_bench :: proc(b: ^Bench, t: ^testing.T, base, name: string) -> bool {
     if err != nil { return false }
     ep, _ := net.bound_endpoint(socket)
     net.close(socket)
-    conf := fmt.tprintf("listen_addr=127.0.0.1:%d\nroot_path=%s\naccess_mode=read\nagent_command=claude\nterminal_command=true\n", ep.port, b.home)
+    conf := fmt.tprintf("listen_addr=127.0.0.1:%d\nroot_path=%s\nagent_command=claude\nterminal_command=true\n", ep.port, b.home)
     if !eco.save_private(fmt.tprintf("%s/tray.conf", b.home), transmute([]byte)conf) { return false }
     b.app = new(App)
     a := b.app
@@ -201,7 +201,6 @@ a_friend_joins_with_one_paste :: proc(t_: ^testing.T) {
     testing.expect(t_, !shown(owner.app, .CreateInvite), "no folder was chosen")
     press(&owner, .OfferKind, 0)
     press(&owner, .OfferAgent, 2)
-    press(&owner, .OfferPeriod, 3)
     replace(&owner.app.offer.name, "tomas")
     press(&owner, .CreateInvite)
     step(&owner)
@@ -251,7 +250,7 @@ a_friend_joins_with_one_paste :: proc(t_: ^testing.T) {
     peer := &owner.app.peers[0]
     testing.expect(t_, eco.trust_label(peer) == "tomas" && access_summary(owner.app, peer) == "Agents")
     grant := owner.app.policy.peers[0].agents
-    testing.expect(t_, grant.providers == "codex,claude" && grant.share == "" && grant.expiry == 0 && !grant.no_usage)
+    testing.expect(t_, grant.providers == "codex,claude" && grant.share == "" && !grant.no_usage)
 
     // Any folder is a choice of its own on the page of a device.
     key := eco.hex_key(peer.key)
@@ -277,7 +276,6 @@ a_friend_joins_with_one_paste :: proc(t_: ^testing.T) {
     press(&owner, .CreateInvite)
     step(&owner)
     testing.expect_value(t_, open_invites(owner.app), 1)
-    if !settle(&owner, proc(a: ^App) -> bool { return a.status.mode == "Run" }) { return }
     enter(&friend)
     replace(&friend.app.invite_input, owner.app.invite_code)
     dispatch(friend.app, {kind = .Join})
@@ -342,13 +340,6 @@ ui_cleanup_and_folder_assignment :: proc(t_: ^testing.T) {
     }
     start_server(b.app)
     if !settle(&b, proc(a: ^App) -> bool { return a.status.mode != "" }) { return }
-    // Raise limit to Everything so permissions render cleanly without forced warnings, then test UI.
-    b.app.cfg.mode = "run"
-    _ = save_config(b.app.config_path, b.app.cfg)
-    stop_server(b.app)
-    start_server(b.app)
-    if !settle(&b, proc(a: ^App) -> bool { return a.status.mode == "Run" }) { return }
-
     k_studio := "1111111111111111111111111111111111111111111111111111111111111111"
     k_mac    := "2222222222222222222222222222222222222222222222222222222222222222"
     k_guest  := "3333333333333333333333333333333333333333333333333333333333333333"
@@ -363,19 +354,19 @@ ui_cleanup_and_folder_assignment :: proc(t_: ^testing.T) {
     testing.expect(t_, eco.host_cli({"add", "office-pc", "192.168.1.88:8443"}) == 0)
     testing.expect(t_, eco.use_cli({"--default", "studio"}) == 0)
     // Simulate background-probed remote permissions for studio and macbook; office-pc stays unprobed.
-    set_remote_cache(b.app, "studio", "--pc\trwxtvg\t0\n--limit\tRun\t0\n", max(u64))
-    set_remote_cache(b.app, "macbook", "work\trw\t0\n--agents\tcodex,claude\t0\t\n--limit\tRun\t0\n", max(u64))
+    set_remote_cache(b.app, "studio", "--pc\trwxtvgc\n", max(u64))
+    set_remote_cache(b.app, "macbook", "work\trw\n--agents\tcodex,claude\t\n", max(u64))
 
     testing.expect(t_, eco.policy_cli({"share", "add", "mirai", mirai_dir}) == 0)
-    testing.expect(t_, eco.policy_cli({"share", "preset", "mirai", "rw", "0"}) == 0)
+    testing.expect(t_, eco.policy_cli({"share", "preset", "mirai", "rw"}) == 0)
     testing.expect(t_, eco.policy_cli({"share", "add", "docs", docs_dir}) == 0)
     testing.expect(t_, eco.policy_cli({"share", "add", "assets", assets_dir}) == 0)
 
-    testing.expect(t_, eco.policy_cli({"access", "set", k_studio, "trusted"}) == 0)
+    testing.expect(t_, eco.policy_cli({"access", "set", k_studio, "full"}) == 0)
     testing.expect(t_, eco.policy_cli({"access", "set", k_mac, "guest"}) == 0)
-    testing.expect(t_, eco.policy_cli({"access", "view", k_mac, "allow"}) == 0)
+    testing.expect(t_, eco.policy_cli({"access", "screen", k_mac, "watch"}) == 0)
     testing.expect(t_, eco.policy_cli({"access", "grant", k_mac, "mirai", "rw"}) == 0)
-    testing.expect(t_, eco.agent_admin("macbook", {"allow", "--for", "always"}, k_mac, "") == 0)
+    testing.expect(t_, eco.agent_admin("macbook", {"allow"}, k_mac, "") == 0)
     testing.expect(t_, eco.policy_cli({"access", "set", k_guest, "guest"}) == 0)
     testing.expect(t_, eco.policy_cli({"access", "grant", k_guest, "docs", "r"}) == 0)
 
@@ -388,20 +379,20 @@ ui_cleanup_and_folder_assignment :: proc(t_: ^testing.T) {
     testing.expect(t_, !b.app.settings, "Advanced starts collapsed")
     testing.expect(t_, !shown(b.app, .Select), "Settings must not duplicate device list")
     testing.expect(t_, shown(b.app, .Settings), "Advanced header is shown")
-    testing.expect(t_, !shown(b.app, .Mode) && !shown(b.app, .SaveRelay), "Advanced body hidden when collapsed")
+    testing.expect(t_, !shown(b.app, .SaveRelay), "Advanced body hidden when collapsed")
     shoot(&b, "settings-collapsed")
 
     // Expand Advanced cleanly inline.
     press(&b, .Settings)
     step(&b)
     testing.expect(t_, b.app.settings, "Advanced expands")
-    testing.expect(t_, shown(b.app, .Save) && shown(b.app, .Mode) && shown(b.app, .SaveRelay), "Advanced controls visible")
+    testing.expect(t_, shown(b.app, .Save) && shown(b.app, .SaveRelay), "Advanced controls visible")
     shoot(&b, "settings-expanded")
 
     // Collapse Advanced cleanly again.
     press(&b, .Settings)
     step(&b)
-    testing.expect(t_, !b.app.settings && !shown(b.app, .Mode), "Advanced collapses cleanly")
+    testing.expect(t_, !b.app.settings && !shown(b.app, .SaveRelay), "Advanced collapses cleanly")
 
     // Folders tab.
     press(&b, .Page, int(Page.Shares))
@@ -411,9 +402,9 @@ ui_cleanup_and_folder_assignment :: proc(t_: ^testing.T) {
     // Devices tab (directional table: Device | On this PC | On their PC).
     press(&b, .Page, int(Page.Devices))
     step(&b)
-    studio_b, _ := remote_badges(b.app, b.app.hosts[0])
-    mac_b, _ := remote_badges(b.app, b.app.hosts[1])
-    office_b, _ := remote_badges(b.app, b.app.hosts[2])
+    studio_b := remote_badges(b.app, b.app.hosts[0])
+    mac_b := remote_badges(b.app, b.app.hosts[1])
+    office_b := remote_badges(b.app, b.app.hosts[2])
     testing.expect(t_, len(studio_b) == 1 && studio_b[0].label == "Full", "studio remote Full badge")
     testing.expect(t_, len(mac_b) == 2 && mac_b[0].label == "work" && mac_b[1].label == "Agents", "macbook remote folder + agents")
     testing.expect(t_, len(office_b) == 1 && office_b[0].label == "Ready", "unprobed outbound host shows Ready")

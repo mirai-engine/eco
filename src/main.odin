@@ -23,18 +23,23 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   use [--default] HOST[/SHARE] | use [--default] --clear | status | whoami
   share add NAME PATH | share remove NAME | share list
                                      removing a workspace also deletes its files
-  share preset NAME RIGHTS TTL_SECONDS
+  share preset NAME RIGHTS           what a request for the folder gets.
                                      RIGHTS are letters of rwxtgn: read, write, run, tunnel, GPU, and n for
                                      outbound network of what runs there, which is off without it
-  access set CLIENT_PUB trusted|guest | access grant CLIENT_PUB SHARE RIGHTS [TTL_SECONDS]
+  access set CLIENT_PUB full|guest   full is every file, commands and the screen. guest is what else you gave
+  access screen CLIENT_PUB none|watch|control
+                                     control adds mouse, keyboard and clipboard. Below control also ends full
+  access grant CLIENT_PUB SHARE RIGHTS
   access revoke CLIENT_PUB SHARE | access list [CLIENT_PUB]
-  control status | sessions | pending | reload | approve CODE trusted|guest | deny CODE
-  shares                             list authorized share names, rights and seconds left
+  control status | sessions | pending | reload | approve CODE full|guest | deny CODE
+  shares                             list authorized share names and rights
   permissions                        list everything that computer allows this one
-  request NAME|--pc|--view           request a folder, full access or screen viewing
-  access view CLIENT_PUB allow|revoke
-  control allow-share TICKET [once|always] | reject-share TICKET | end-once CLIENT_PUB
-  control allow-agents TICKET once|12h|1d|1w|always PROVIDERS usage|no-usage
+  request NAME|--watch|--control|--pc
+                                     request a folder, to watch or control the screen, or full access
+  control screen CLIENT_PUB none|watch|control
+                                     as access screen, at once on the sessions it has now
+  control allow-share TICKET once|always | reject-share TICKET | end-once CLIENT_PUB
+  control allow-agents TICKET once|always PROVIDERS usage|no-usage
   control reject-agents TICKET | end-agents CLIENT_PUB
   keygen KEY                         create a 0600 X25519 key and print its public key
   serve UDP KEY CLIENTS ROOT [read|write|run|tunnel] [ISSUER_PUBLIC_KEY]
@@ -44,7 +49,7 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   invite [lan|internet|cancel]       create or cancel a five-minute pairing code
   join [NAME [LAN_PORT]]             enter the other computer's code on stdin
   invite create [--agents codex,claude,agy [--no-usage] | --workspace [RIGHTS] | --share NAME RIGHTS | --full]
-                [--for 12h|1d|1w|always] [--expires 1h|24h|7d|SECONDS] [--name NAME] [--address IP:PORT]
+                [--expires 1h|24h|7d|SECONDS] [--name NAME] [--address IP:PORT]
                                      print a code that pairs one computer by itself, once. --workspace makes
                                      an empty folder for it, RIGHTS rwx, that nobody has to share before
   invite join [CODE|- [NAME]] [--replace-coordinator]
@@ -59,7 +64,7 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   --map                              request temporary UDP mapping via PCP or NAT-PMP
   agents [--json]                    discover allowed agents on --host NAME
   agents request                     ask --host NAME to share agents for --share LOCAL_FOLDER
-  agents allow [--for 12h|1d|1w|always] [--no-usage] [codex] [claude] [agy] | agents revoke
+  agents allow [--no-usage] [codex] [claude] [agy] | agents revoke
                                      let the paired device --host NAME use the agents of THIS computer
                                      on any of its folders, or only on --share NAME
   acp codex|claude|agy               serve ACP with the agents of --host NAME. The tools run here, in the
@@ -95,7 +100,7 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   desktop capture [--monitor ID] [--max-dim N] [--format jpeg|png] [--quality Q] [--no-cursor] [--meta]
   desktop stream [FPS] [--monitor ID] [--max-dim N] [--quality Q] [--no-cursor]
   desktop stream|view|control [--fps 1..60] [--codec h264|hevc|mjpeg] [--bitrate KBPS] [--monitor ID] [--max-dim N]
-                                     view is passive; control and clipboard require Full PC
+                                     view is passive; control needs permission for mouse, keyboard and clipboard
   desktop move X Y | click X Y [left|right|middle] [--count 1|2|3|--double|--triple]
           mouse-down|mouse-up [X Y] [BUTTON] | drag X1 Y1 X2 Y2 [BUTTON] | scroll [X Y] DX DY
                                      pointer commands take [--monitor ID] [--max-dim N]
@@ -475,7 +480,7 @@ command_cli :: proc(args: []string, agent_share := "") -> int {
         }
         op, payload = Op(desktop.call), command_data
     case "request":
-        if len(args) != 2 || !valid_request(args[1]) { return error_exit("expected a folder, --pc or --view") }
+        if len(args) != 2 || !valid_request(args[1]) { return error_exit("expected a folder, --watch, --control or --pc") }
         op, payload = .Request_Share, transmute([]byte)args[1]
     case "agent-channel":
         if len(args) != 1 || env("ECO_SHARE") != "" { return error_exit(USAGE) }

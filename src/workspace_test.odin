@@ -18,22 +18,21 @@ workspaces_are_shares_that_eco_owns :: proc(t: ^testing.T) {
 
     guest, owner: [32]byte = 1, 2
     name := "workspace-0123456789ab"
-    head := fmt.tprintf("%sworkspace\t%s\trwx\t0\n", POLICY_HEADER, name)
-    text := fmt.tprintf("%speer\t%s\tguest\npeer\t%s\ttrusted\ngrant\t%s\t%s\trwxn\t100\n", head, hex_key(guest), hex_key(owner), hex_key(guest), name)
+    head := fmt.tprintf("%sworkspace\t%s\trwx\n", POLICY_HEADER, name)
+    text := fmt.tprintf("%speer\t%s\tguest\tnone\npeer\t%s\tfull\tnone\ngrant\t%s\t%s\trwxn\n", head, hex_key(guest), hex_key(owner), hex_key(guest), name)
     p, ok := parse_policy(text)
     testing.expect(t, ok)
     if !ok { return }
     path := fmt.tprintf("%s/workspaces/%s", dir, name)
     testing.expect_value(t, policy_text(&p), text)
-    testing.expect_value(t, policy_text(&p, "", "share"), fmt.tprintf("share\t%s\t%s\trwx\t0\tworkspace\n", name, path))
-    testing.expect_value(t, share_grant(&p, guest, name, 99), Grant{path, 100, WORKSPACE_RIGHTS|CAP_NET})
-    testing.expect_value(t, share_grant(&p, guest, name, 100), Grant{})
+    testing.expect_value(t, policy_text(&p, "", "share"), fmt.tprintf("share\t%s\t%s\trwx\tworkspace\n", name, path))
+    testing.expect_value(t, share_grant(&p, guest, name), Grant{path, 0, WORKSPACE_RIGHTS|CAP_NET})
     // Not even full access gets a tunnel out of one.
-    testing.expect_value(t, share_grant(&p, owner, name, 0).mask, SHARE_ALL&~CAP_TUNNEL)
-    for bad in ([]string{"workspace\tw\n", "workspace\tw\trwx\n", "workspace\tw\trwxt\t0\n", "workspace\tw\trwxv\t0\n",
-                         "workspace\tw\t\t0\n", "workspace\tw\trwx\t5\n", "workspace\t../w\trwx\t0\n", "workspace\t.\trwx\t0\n",
-                         "workspace\tw\trwx\t0\t/etc\n", fmt.tprintf("workspace\t%s\trwx\t0\n", name),
-                         fmt.tprintf("share\t%s\t%s\n", name, dir), fmt.tprintf("peer\t%s\tguest\ngrant\t%s\t%s\trwt\t0\n", hex_key(guest), hex_key(guest), name)}) {
+    testing.expect_value(t, share_grant(&p, owner, name).mask, WORKSPACE_RIGHTS|CAP_GPU)
+    for bad in ([]string{"workspace\tw\n", "workspace\tw\trwxt\n", "workspace\tw\trwxv\n", "workspace\tw\trwxc\n",
+                         "workspace\tw\t\n", "workspace\tw\trwx\t0\n", "workspace\t../w\trwx\n", "workspace\t.\trwx\n",
+                         "workspace\tw\trwx\t/etc\n", fmt.tprintf("workspace\t%s\trwx\n", name),
+                         fmt.tprintf("share\t%s\t%s\tr\n", name, dir), fmt.tprintf("peer\t%s\tguest\tnone\ngrant\t%s\t%s\trwt\n", hex_key(guest), hex_key(guest), name)}) {
         _, parsed := parse_policy(fmt.tprintf("%s%s", head, bad))
         testing.expectf(t, !parsed, "accepted %q", bad)
     }

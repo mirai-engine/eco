@@ -20,7 +20,7 @@ agent_request_cli :: proc(host, share: string) -> int {
     }
     p, loaded := load_policy(policy_path())
     i := peer_index(&p, key)
-    if !loaded || !p.enabled || i < 0 || share_grant(&p, key, share, unix_now()).mask == 0 {
+    if !loaded || !p.enabled || i < 0 || share_grant(&p, key, share).mask == 0 {
         return error_exit("give this device access to that local folder first")
     }
     expected := fmt.tprintf("%s:%s", t.identity, t.pin)
@@ -70,17 +70,13 @@ request_agents :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, name: st
         fail_call(stream, call, "open Eco Control on the agent computer to receive requests")
         return
     }
-    if _, pending := pending_access(s, key); pending != nil {
-        fail_call(stream, call, "a request from this identity is already pending")
-        return
-    }
     p, ok := server_policy(s)
     i := peer_index(&p, key)
     if !ok || !p.enabled || i < 0 {
         fail_call(stream, call, "only paired devices can request agents")
         return
     }
-    if agent_active(p.peers[i].agents, unix_now()) || link.binding.agent_once.host[0] != 0 {
+    if p.peers[i].agents != {} || link.binding.agent_once.host[0] != 0 {
         fail_call(stream, call, "agents already approved. Add them to T3 Code or revoke the previous approval first")
         return
     }
@@ -89,13 +85,12 @@ request_agents :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, name: st
         fail_call(stream, call, "pair both ways with the server identities first")
         return
     }
-    queue_access(call, name)
+    queue_access(s, stream, call, name)
     call.request.return_len = copy(call.request.return_host[:], host)
-    call.request.previous = agent_fingerprint(p.peers[i].agents)
 }
 
 // Only the private controller of the agent computer chooses the providers,
-// duration and whether subscription statistics are visible.
+// how long and whether subscription statistics are visible.
 agent_decision :: proc(s: ^Server, args: []string) -> string {
     stream, call := pending_access(s)
     if call == nil || call.op != .Request_Agents || len(args) < 2 ||
@@ -106,11 +101,10 @@ agent_decision :: proc(s: ^Server, args: []string) -> string {
     }
     if args[0] != "allow-agents" || len(args) != 5 || !valid_providers(args[3]) ||
        (args[4] != "usage" && args[4] != "no-usage") {
-        return "error\texpected a duration, providers and usage or no-usage\n"
+        return "error\texpected once or always, providers and usage or no-usage\n"
     }
     once := args[2] == "once"
-    ttl, parsed := agent_duration(args[2])
-    if !once && !parsed { return "error\tinvalid approval duration\n" }
+    if !once && args[2] != "always" { return "error\texpected once or always\n" }
     lock := config_lock(s.policy_file)
     if lock < 0 { return "error\tpolicy busy\n" }
     defer close_fd(&lock)
@@ -123,7 +117,7 @@ agent_decision :: proc(s: ^Server, args: []string) -> string {
        !agent_connection(s, stream) || !binding_valid(&link.binding, true) ||
        host == "" || host != string(q.return_host[:q.return_len]) ||
        time.tick_since(call.deadline) >= 0 || link.binding.agent_once.host[0] != 0 ||
-       agent_fingerprint(p.peers[i].agents) != q.previous || agent_active(p.peers[i].agents, unix_now()) {
+       p.peers[i].agents != {} {
         fail_call(stream, call, "access changed, request agents again")
         return "error\taccess changed\n"
     }
@@ -139,7 +133,6 @@ agent_decision :: proc(s: ^Server, args: []string) -> string {
         copy(a.share[:], g.share)
         a.no_usage = g.no_usage
     } else {
-        if ttl != 0 { g.expiry = unix_now()+ttl }
         p.peers[i].agents = g
         if !save_policy(s.policy_file, &p) { return "error\tcannot save agent access\n" }
     }

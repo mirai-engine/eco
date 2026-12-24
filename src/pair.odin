@@ -494,7 +494,7 @@ remember_guest :: proc(key: [32]byte, label: string) -> bool {
     if !ok { return false }
     clients := fmt.tprintf("%s/clients",eco_home())
     if peer_index(&policy,key) >= 0 && trust_permits(clients,key[:]) { return true }
-    set_peer(&policy,key,false)
+    set_peer(&policy,key)
     return save_policy(path,&policy) && trust_put(clients,trust_entry(key[:],label),false)
 }
 

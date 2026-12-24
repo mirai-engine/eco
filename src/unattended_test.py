@@ -86,8 +86,8 @@ class Lab(Pair):
         wait_ready(Path(spec["socket"]), process)
         return process
 
-    def key_of(self, env):
-        return cli("--host", "casa", "--pc", "whoami", env=env).stdout.decode().split("identity\t")[1].split("\n")[0]
+    def key_of(self, env, name="casa"):
+        return cli("--host", name, "--pc", "whoami", env=env).stdout.decode().split("identity\t")[1].split("\n")[0]
 
 
 class Unattended(unittest.TestCase):
@@ -116,14 +116,14 @@ class Unattended(unittest.TestCase):
         trusted = lab.peers.read_bytes()
         code = lab.invite("--name", "tomas")
         row = output(lab.host, "invite", "list").rstrip("\n").split("\t")
-        self.assertEqual(row[2:], ["tomas", "agents", "codex,claude,agy", "usage", "604800"])
+        self.assertEqual(row[2:], ["tomas", "agents", "codex,claude,agy", "usage"])
         self.assertTrue(86390 < int(row[1]) <= 86400)
         kept = (lab.base / "casa/invites.conf").read_text()
         self.assertEqual((lab.base / "casa/invites.conf").stat().st_mode & 0o777, 0o600)
 
         friend = lab.new("mac")
         name, grant = lab.join(friend, code)
-        self.assertEqual((name, grant), ("casa", ["agents", "codex,claude,agy", "usage", "604800"]))
+        self.assertEqual((name, grant), ("casa", ["agents", "codex,claude,agy", "usage"]))
         self.assertEqual(output(friend, "relay", "status"), f"{lab.friend_relay}\t{lab.hubkey}\n")
         self.assertEqual(lab.peers.read_bytes(), trusted, "the trust store of the coordinator is its owner's")
         self.assertEqual(output(lab.host, "invite", "list"), "")
@@ -133,10 +133,9 @@ class Unattended(unittest.TestCase):
         key = lab.key_of(friend)
         self.assertIn(f"{key}\ttomas\t", output(lab.host, "trust", "list", lab.base / "casa/clients"))
         policy = output(lab.host, "access", "list", key).splitlines()
-        self.assertEqual(policy[0], f"peer\t{key}\tguest")
+        self.assertEqual(policy[0], f"peer\t{key}\tguest\tnone")
         agents = policy[1].split("\t")
-        self.assertEqual(agents[:1] + agents[4:6] + agents[7:], ["agents", "codex,claude,agy", "", "usage"])
-        self.assertTrue(604700 < int(agents[6]) - time.time() <= 604800)
+        self.assertEqual(agents[:1] + agents[4:], ["agents", "codex,claude,agy", "", "usage"])
         self.assertEqual(len(policy), 2)
         # Nothing on the disk of either opens the invite.
         token = base64.urlsafe_b64decode(code.split(":")[1] + "==")[1:17]
@@ -162,8 +161,8 @@ class Unattended(unittest.TestCase):
     def test_by_the_relay_when_nothing_else_gets_through(self):
         lab = self.lab(nat=True)
         friend = lab.new("mac")
-        self.assertEqual(lab.join(friend, lab.invite("--agents", "claude", "--no-usage", "--for", "12h"))[1],
-                         ["agents", "claude", "no-usage", "43200"])
+        self.assertEqual(lab.join(friend, lab.invite("--agents", "claude", "--no-usage"))[1],
+                         ["agents", "claude", "no-usage"])
         self.assertEqual(lab.nats.stats()["direct"], 0)
         self.assertIn("casa\t192.0.2.", output(friend, "host", "list"))
         lab.daemon(friend, "casa")
@@ -240,23 +239,22 @@ class Unattended(unittest.TestCase):
         rejected(lab.host, "invite", "create", "--full", "--share", "docs", "r")
         rejected(lab.host, "invite", "create", "--agents", "bash")
         friend = lab.new("mac")
-        self.assertEqual(lab.join(friend, lab.invite("--share", "docs", "rw", "--for", "1d"), "office"),
-                         ("office", ["share", "docs", "rw", "86400"]))
+        self.assertEqual(lab.join(friend, lab.invite("--share", "docs", "rw"), "office"),
+                         ("office", ["share", "docs", "rw"]))
         lab.daemon(friend, "office")
         self.assertEqual(output(friend, "--host", "office", "read", "seed"), "hello")
         rejected(friend, "--host", "office", "run", "--", "/usr/bin/true")
         rejected(friend, "--host", "office", "--pc", "list", ".")
-        # A device that is here already gets no more than its owner can take back, nor loses what it has.
-        code = lab.invite("--full", "--for", "12h")
-        self.assertIn("already paired there", self.failure(lab, friend, code))
-        self.assertEqual(len(output(lab.host, "invite", "list").splitlines()), 1)
+        # Full access goes on top of what a device has, and takes none of it.
+        folders = output(lab.host, "access", "list", lab.key_of(friend, "office")).splitlines()[1:]
+        self.assertEqual(lab.join(friend, lab.invite("--full"), "office")[1], ["full", "", ""])
+        rows = output(lab.host, "access", "list", lab.key_of(friend, "office")).splitlines()
+        self.assertEqual((rows[0].split("\t")[2:], rows[1:]), (["full", "none"], folders))
+        rejected(lab.host, "invite", "create", "--full", "--for", "12h")
         other = lab.new("full")
-        self.assertEqual(lab.join(other, code), ("casa", ["full", "", "", "43200"]))
+        self.assertEqual(lab.join(other, lab.invite("--full")), ("casa", ["full", "", ""]))
         lab.daemon(other, "casa")
         self.assertEqual(output(other, "--host", "casa", "-c", "printf ran"), "ran")
-        rows = output(lab.host, "trust", "list", lab.base / "casa/clients").splitlines()
-        ends = int(next(r for r in rows if "\tfull\t" in r).split("\t")[3])
-        self.assertTrue(43100 < ends - time.time() <= 43200)
 
     def test_only_who_the_coordinator_trusts_brings_others(self):
         lab = self.lab()

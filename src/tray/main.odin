@@ -77,18 +77,14 @@ App :: struct {
     confirm: Confirm,
     choosing_agent_folder: bool,
     t3: []T3_Entry,
-    raise_requested: bool,
-    raise_at, connect_at: u64,
-    connect_host, host_label: string,
-    connect_kind: Remote,
+    host_label: string,
     agent_ticket: [32]byte,
     agent_mask: u8,
-    agent_period, manual_period: int,
+    agent_period: int,
     manual_share: string,
     manual_one: bool, // only the folder that manual_share names
     notice_until: u64,
     rights: u8,
-    ttl: int,
     page: Page,
     focus: ^string,
     width, height, scroll, bottom, mx, my, top: int,
@@ -281,7 +277,6 @@ run :: proc(a: ^App) {
         watch_children(a)
         poll_task(a)
         poll_control(a, now)
-        apply_later(a, now)
         poll_allowed(a, now)
         when ODIN_OS == .Darwin {
             if eco_mac_reopened() != 0 { show(a, true) }

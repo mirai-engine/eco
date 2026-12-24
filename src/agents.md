@@ -42,7 +42,7 @@ T3 Code on Tomas's computer now has **Claude · esteban**, **Codex · esteban** 
 
 If two devices use the same name, or a device that paired in one direction chose another one,
 `agents allow` prints the paired devices. Its public key also works after `--host`.
-Add `--for 12h`, `1d` or `1w` for a temporary permission, and `agents revoke` ends it.
+`agents revoke` ends the permission.
 
 To limit the agents to one shared folder that Eco itself enforces, use `--share` as described
 in [One shared folder](#one-shared-folder).
@@ -93,10 +93,9 @@ eco access list
 
 Use the tray's **Devices → casa → What you allow casa → mirai** or grant the guest
 the minimum rights needed. Set `CASA_PUB` to the `peer` field above. For example, to allow
-read, write and scoped command execution for one hour, use
-`eco access grant "$CASA_PUB" mirai rwx 3600`. Use the listener's Run mode for commands.
-For file-only work use `r` or `rw` and the corresponding listener mode. A timed or persistent
-grant is required. **Allow once** does not survive client reconnections.
+read, write and scoped command execution, use
+`eco access grant "$CASA_PUB" mirai rwx`. Use the listener's Run mode for commands.
+For file-only work use `r` or `rw`. A saved grant is required. **Allow once** does not survive client reconnections.
 
 On the **agent computer**, the listener can stay in Read mode. Agents are a permission of their
 own. The other computer needs no share there, and it can also have full access or watch the
@@ -114,27 +113,23 @@ In **Devices → casa → Use the agents of casa in T3 Code**, choose **Ask to u
 local folder. The equivalent CLI is `eco --host casa --share mirai agents request`.
 The request travels on the device connection. Only the folder name is sent. Keep the
 command running until the other computer responds or cancel it. The listener holds the
-request for up to five minutes. A device can have one outstanding request for agents,
-a folder or desktop access at a time.
+request for up to five minutes. A newer request of the device, for agents, a folder or the
+screen, replaces it.
 
 On the **agent computer**, open Eco Control when its icon turns amber. Check the
 requesting device and folder. Select Codex, Claude Code or Antigravity in any combination.
 **Share limits** controls access to subscription statistics. Sending prompts can spend
-quota even when this switch is off. Choose a duration and approve or deny the request.
+quota even when this switch is off. Choose **Once** or **Always** and approve or deny the request.
 An approval covers the selected agents for that device and folder. It adds no file,
 desktop or shell permissions on either computer.
 
 | Duration | Effect |
 | --- | --- |
 | Once | Held in memory for this authenticated connection, which can carry multiple prompts. A new connection requires approval. |
-| 12 hours, 1 day, 1 week | 12, 24 or 168 hours from approval on the agent computer. Reconnecting preserves the original deadline. |
 | Always | Saved until you revoke it or remove the device. |
 
-Timed grants stop active agent channels at expiry. Already completed actions and quota
-consumed remain in effect. Each side manages its own deadline. If the folder expires first,
-the project computer rejects new prompts and the folder listener withdraws tool access.
-Quota discovery can continue until the separate agent permission expires. Request again
-after expiry or revoke the current approval before changing folders.
+If the folder grant ends first, the project computer rejects new prompts and the folder listener
+withdraws tool access. Revoke the current approval before changing folders.
 
 With a private `ECO_CONTROL_SOCKET` configured on the listener and in the owner's terminal,
 the owner can use the same approval flow from the CLI. Copy the ticket from the
@@ -142,25 +137,24 @@ the owner can use the same approval flow from the CLI. Copy the ticket from the
 
 ```sh
 eco control pending
-eco control allow-agents "$TICKET" 12h codex,claude,agy usage
+eco control allow-agents "$TICKET" always codex,claude,agy usage
 ```
 
-Duration values are `once`, `12h`, `1d`, `1w` and `always`. Use `no-usage` to withhold
+It lasts `once` or `always`. Use `no-usage` to withhold
 limits. To decline, run `eco control reject-agents "$TICKET"`. To end a one-connection
 grant, run `eco control end-agents "$MAC_PUB"` with the requesting device's public key.
 
 ### Preauthorize an unattended agent computer
 
 On the agent computer, **Devices → mac → What you allow mac → Let it use them…** lets
-you select a duration for all three CLIs and usage reporting. Under **Its folder**
-choose **Any folder**, or **Only one folder** and enter `mirai`. The default in this dialog is 12 hours.
-For specific providers use `eco --host mac --share mirai agents allow --for 1d --no-usage codex claude`.
-The CLI's `--for` accepts `12h`, `1d`, `1w` or `always`. Omitting it retains the original
-permanent CLI grant. Omitting `--no-usage` enables limits. Each manual grant replaces the
+you allow all three CLIs and usage reporting. Under **Its folder**
+choose **Any folder**, or **Only one folder** and enter `mirai`.
+For specific providers use `eco --host mac --share mirai agents allow --no-usage codex claude`.
+Omitting `--no-usage` enables limits. Each manual grant replaces the
 previous policy for this guest. An empty folder or omitted `--share` lets it use the agents on
 **any** of its folders. An interactive request always specifies a folder.
 `eco access list` shows saved
-`agents` records including expired ones. No agent access exists by default.
+`agents` records. No agent access exists by default.
 
 On the project computer, use **Devices → casa → Check availability** or run the following commands.
 
@@ -329,5 +323,4 @@ For a custom endpoint, set `ECO_CONTROL_SOCKET` in the terminal too. Revoking a 
 grant closes active channels on the next policy check. Changing full access keeps it. Forgetting the
 device clears it. Other work open on the same connection continues. Revoke the independent project grant on the project
 computer with `eco access revoke "$CASA_PUB" mirai`. Stopping a session cannot undo completed
-writes or quota consumption. Before returning to Eco 0.11, remove all `agents` grants with
-this build. Earlier versions reject policy files with the new record type.
+writes or quota consumption.

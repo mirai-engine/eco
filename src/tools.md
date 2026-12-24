@@ -18,9 +18,10 @@ All nine tools require a direct path. Check `eco --host lab route` for `udp` bef
 
 3. For Computer Use, launch `eco --host lab tools` with an alias that has no default share.
    The remote host needs the [desktop helper](README.md#desktop-control) and Run mode.
-   View only allows inspection and capture. Full PC allows input, including actions in any
-   focused application. Only connect trusted clients. Screenshots and file contents can be
-   sent to the model provider by your MCP client.
+   Permission to watch allows inspection and capture. Permission to control allows input, including
+   actions in any focused application. Without full access, Eco Control has to be open there.
+   Only connect trusted clients. Screenshots and file contents can be sent to the model provider by
+   your MCP client.
 
 `--host` is mandatory. The shell selection and saved default cannot choose the host. An alias's
 default share applies unless overridden by `--share`. The server rejects `--pc`. Each call checks

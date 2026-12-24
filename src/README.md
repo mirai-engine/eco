@@ -88,23 +88,23 @@ Substitute the client's 64-character public key for each key variable.
 eco share add alpha /srv/projects/alpha
 eco share add beta /srv/projects/beta
 eco share list
-eco access set "$OWNER_KEY" trusted
+eco access set "$OWNER_KEY" full
 eco access set "$GUEST_KEY" guest
-eco access grant "$GUEST_KEY" alpha rwxg 3600
+eco access screen "$GUEST_KEY" watch                       # or control, or none
+eco access grant "$GUEST_KEY" alpha rwxg
 eco access grant "$GUEST_KEY" beta r
 eco access list "$GUEST_KEY"
 eco serve 192.0.2.10:8443 server.key clients /srv/private-root run
 ```
 
 Pair clients or add them to `clients` with `eco trust add`. Both trust and policy must permit the
-operation. A trusted peer can select any share or use the ordinary server root with no selection.
+operation. A peer with full access can select any share or use the ordinary server root with no selection.
 The latter allows unconfined execution in `run` mode. A guest without a selected share can ping
 and list grants. A paired key missing from an enabled policy has the same discovery-only access.
-A named selection confines commands even for a trusted peer. The listener mode still limits all
+A named selection confines commands even with full access. The listener mode still limits all
 operations. An issuer-required listener uses signed grants and rejects named selections.
 
-`eco shares` prints only authorized names, rights and whole seconds remaining, separated by tabs.
-Zero means no expiry. It never sends directory paths. The name travels in the encrypted handshake.
+`eco shares` prints only authorized names and rights, separated by tabs. It never sends directory paths. The name travels in the encrypted handshake.
 Native file operations reject absolute paths, parent traversal, symlinks and Windows reparse points.
 A share name or host alias uses 1–64 ASCII letters, digits, dots, underscores or hyphens. A single
 dot, consecutive dots and an initial double hyphen are reserved.
@@ -118,6 +118,11 @@ dot, consecutive dots and an initial double hyphen are reserved.
 | `g` | Allow GPU interfaces for scoped execution with `x` |
 | `n` | Let scoped execution with `x` [connect to other computers](#network-of-scoped-commands). Off unless you add it |
 
+The screen is a permission of the device, separate from its folders. `watch` permits monitor information,
+captures and video. `control` adds the mouse, the keyboard and the clipboard, and gives no terminal and no
+files. Full access includes all of it. `eco access list` shows a row per peer with `full` or `guest` and the
+screen permission, and a row per folder. See [Desktop control](#desktop-control).
+
 No default, preset or role includes `n`. Forwarding extends beyond the folder. Keep server keys, policy,
 job storage and control sockets outside writable shares. Use separate, non-overlapping project
 trees. A command can print its working directory. Discovery hides paths, execution does not.
@@ -128,14 +133,14 @@ eco access revoke "$GUEST_KEY" beta
 eco share remove beta
 ```
 
-A grant replaces the existing rights and TTL for that key and share. Omit the positive TTL in
-seconds for permanent access. Setting a peer's role clears that peer's folder grants. Removing a share
-clears its grants too. The server checks changes on new operations and periodically revalidates
-active sessions and jobs. Expiry and revocation terminate affected sessions. Reconnect after a
+A grant replaces the existing rights for that key and share, and lasts until you change it. `access set KEY
+full` and `guest` keep the folder grants and the screen permission, so turning full access off returns to
+them. `access screen KEY` with `none` or `watch` also turns full access off. Removing a share clears its grants. The server checks changes on new operations and periodically revalidates
+active sessions and jobs. Revocation terminates affected sessions. Reconnect after a
 change. Jobs are separated by client and scope.
 
-`ECO_HOME/policy.conf` starts with `eco-policy-v1` and contains tab-separated share, workspace, peer and
-grant records. An Eco from before workspaces and `n` rejects a policy that uses them. `eco access list` shows absolute Unix expiry seconds. The CLI locks updates and
+`ECO_HOME/policy.conf` starts with `eco-policy-v2` and contains tab-separated share, workspace, peer, agents
+and grant records. The CLI locks updates and
 atomically replaces the file. With no policy file, ordinary trust-store access applies. Creating
 the first policy enables explicit access for all peers. Set `ECO_POLICY` to a dedicated file to
 require it at startup. An invalid policy, or removal of a policy already loaded by a running
@@ -147,8 +152,8 @@ A workspace is an empty folder that Eco makes for one guest, to work on this com
 files. An [invite](#invite-a-friend) makes it at the moment it is used:
 
 ```sh
-eco invite create --workspace --for 1w --name ana          # rwx: read, write and run, offline
-eco invite create --workspace rwxng --for 12h              # with network and GPU
+eco invite create --workspace --name ana                   # rwx: read, write and run, offline
+eco invite create --workspace rwxng                        # with network and GPU
 eco share list                                             # its name is workspace-INVITE_ID
 eco share remove workspace-INVITE_ID                       # ends the access and deletes the files
 ```
@@ -158,7 +163,7 @@ It is `ECO_HOME/workspaces/NAME`, private to your account, and works as any othe
 nothing else of `ECO_HOME`. A workspace never has `t`, screen or an unconfined command. The other computer saves
 it as the folder of that host, so `eco --host NAME run …` works there at once.
 
-Revoking the access or reaching its end stops what runs there and keeps the files, so you can still take the
+Revoking the access stops what runs there and keeps the files, so you can still take the
 result or give access again. Only removing the workspace deletes them, without following links. If something
 cannot be deleted, such as folders more than 100 levels deep, the command says so with the path, and the
 access has ended anyway. There is no disk quota.
@@ -166,19 +171,17 @@ access has ended anyway. There is no disk quota.
 ### Requesting a named share
 
 The owner adds a folder and chooses the permissions applied on approval. The tray asks the
-owner to choose one connection or permanent access. The folder itself never expires.
+owner to choose once or always.
 **Allow once** applies to the requesting authenticated connection only. The local client
 daemon can reuse the connection between commands and exits after two idle minutes. Reconnecting
-requires approval again. Persistent jobs and separate TCP transfers require persistent or timed
-grants. Use the foreground terminal and regular UDP transfers for a session-only approval.
-The CLI default is read access for one hour. A preset can last 3600, 21600 or 86400 seconds,
-or 0 for no expiry.
-The preset is stored as optional rights and duration columns on the share record. It does not
-change existing grants. The listener's access mode still limits operations.
+requires approval again. Persistent jobs and separate TCP transfers require a saved
+grant. Use the foreground terminal and regular UDP transfers for a session-only approval.
+The CLI default is read access. The preset is a column of the share record and does not change
+existing grants. The listener's access mode still limits operations.
 
 ```sh
 eco share add mirai /srv/projects/mirai
-eco share preset mirai rw 3600
+eco share preset mirai rw
 ```
 
 Pair as a guest and ask for a name provided by the owner. On the requesting machine run
@@ -190,8 +193,8 @@ eco --host studio --share mirai list .
 
 The request waits on the authenticated connection for up to five minutes. Canceling or
 disconnecting drops the outstanding request when the server observes the cancellation or
-stream timeout. Each device key can have one outstanding request. The owner sees the oldest
-one first. The tray and local control endpoint can approve or deny it. The server checks the
+stream timeout. A newer request of the same device replaces its pending one. Among devices, the owner
+sees the oldest one first. The tray and local control endpoint can approve or deny it. The server checks the
 ticket, folder, preset and guest identity at approval. A missing share cannot be approved.
 Use a separate paired key per agent if they must have independent grants. A host alias, a
 display label and a selected model do not identify separate security principals.
@@ -222,8 +225,8 @@ Scoped commands have no network. `n` lets them connect out, with DNS and the pub
 `git clone` need. The files stay as closed as before, and accepting connections stays denied.
 
 ```sh
-eco share preset alpha rwxn 3600
-eco access grant "$GUEST_KEY" alpha rwxn 3600
+eco share preset alpha rwxn
+eco access grant "$GUEST_KEY" alpha rwxn
 ```
 
 | | With `n` a command reaches | It does not reach |
@@ -387,7 +390,7 @@ the agent file that earlier versions used and keeps your choice.
 | --- | --- | --- |
 | Local Network | You allow connections or connect to a computer on your network | Reaching your other computers |
 | Screen Recording | You press **Allow…** after letting a device watch or control this screen | That device seeing this screen |
-| Accessibility | You press **Allow…** after giving a device full access | That device using the mouse and keyboard |
+| Accessibility | You press **Allow…** after letting a device control this screen | That device using the mouse and keyboard |
 | Desktop, Documents and similar folders | A device or agent first opens a file there | Only folders you share or full access |
 
 Controlling another computer and using its agents need neither Screen Recording nor
@@ -436,18 +439,15 @@ atomically replaced. Restart the tray after editing this file directly.
 | --- | --- |
 | `listen_addr` | `0.0.0.0:8443` on all IPv4 interfaces. Use `127.0.0.1:8443` for local tests. |
 | `root_path` | Absolute home directory. Choose a narrower root before enabling access. |
-| `access_mode` | `read`. Other modes are `write`, `tunnel` and `run`. |
 | `agent_command` | One executable name only. GPT uses `codex`, Gemini uses `gemini`, Claude uses `claude` (default). |
 | `terminal_command` | An installed Linux terminal such as `konsole -e`, `Terminal.app` on macOS or `wt.exe` on Windows. Quote an executable path containing spaces with double quotes. Extra flags are space-separated. |
 
 **Devices** manages every paired device and what it is allowed to do here. Eco accepts
 connections whenever it runs. **Settings** (gear icon) holds startup and the collapsible **Advanced** settings.
-`access_mode` is a limit shared by every device, not a permission. It is under **Advanced** as
-**Read files**, **Read + write**, **Read + tunnel** or **Everything** (`run`). When it holds back
-a permission, Eco Control says so, names the other devices that raising it would affect and
-offers to raise it. Changing it restarts the managed server. In Run mode the tray starts
+What a device can do depends only on its own permissions: Eco Control always serves in `run` mode, and the
+mode stays as an argument of `eco serve`. The tray starts
 the desktop helper only while a device may watch or control the screen. On Linux the helper opens its capture backend on first use.
-Trusted devices with `run` can execute commands as your account. Keep credentials, policy,
+Devices with full access can execute commands as your account. Keep credentials, policy,
 and jobs outside the directories you share. The tray uses a private `ECO_HOME` (0700 on Unix),
 `server.key`, `clients`, `policy.conf` and `control` there. It creates a missing default server
 identity and empty policy on first start. An explicit `ECO_POLICY` must exist. Set
@@ -458,20 +458,18 @@ Use a separate temporary `ECO_HOME` for isolated test servers.
 To manage its peers and jobs use the same trust store, policy and jobs directory.
 
 Compare the eight digits on both screens before approving. Each decision includes the displayed
-code and handshake ticket. Trusted devices have the listener's permissions. Guests need explicit
+code and handshake ticket. A device with full access has the listener's permissions. Guests need explicit
 grants. In **Folders**, choose **Add folder**, enter a name and browse for a folder. The workspaces of your
 guests are there too, with **Delete workspace** for their files.
 Open a folder row to set permissions for future approvals. Choose **Read only**,
 **Read & write** or **Custom** for individual permissions. To run a program with GPU access,
-enable **Run** and **GPU** under **Custom** and use the server's Run mode. **Network** lets those programs
+enable **Run** and **GPU** under **Custom**. **Network** lets those programs
 [connect to other computers](#network-of-scoped-commands).
 When the amber indicator signals a request, check the device key, name, path and permissions.
-Choose **Allow once**, **Always allow** or **Deny**. Always allowing full access makes the
-device trusted, including commands as your account and desktop control. With a lower limit the
-request still appears, and **Always allow** raises the limit and restarts the server. To give
-access in advance, open the device under **This PC** and choose **Full access**, **Watch the
-screen**, folders or agents. Full access and watching ask for confirmation. Changing full access
-clears the device's folder grants. Agents are a separate permission and stay as they are.
+Choose **Allow once**, **Always allow** or **Deny**. Full access includes commands as your account and
+control of the screen. To give access in advance, open the device under **Devices** and choose **Full
+access**, **Watch screen**, folders or agents. Full access and watching ask for confirmation. Turning full
+access on or off keeps the folders of the device and its screen permission. Agents are a separate permission and stay as they are.
 Revoke a grant or the peer itself to withdraw access. The local job list spans active workers
 in all peer and share namespaces under `ECO_JOBS` (default `ECO_HOME/jobs`). Select a row to
 inspect its owner and directory. **Stop job** requests cancellation using the same marker as
@@ -482,7 +480,7 @@ inspect its owner and directory. **Stop job** requests cancellation using the sa
 An invite pairs one computer while nobody is at this one. Neither side uses a terminal.
 
 1. **Here**, choose **Devices → Invite friend**. Pick **Use my AI agents**, **Sandbox workspace**,
-   **Share a folder** or **Full PC access**, how long the access lasts and until when the code can be used. **Create &
+   **Share a folder** or **Full PC access**, and until when the code can be used. **Create &
    copy** puts one long code, `eco-invite-1:…`, on the clipboard. Send it in a private chat.
 2. **On the other computer**, choose **Devices → Pair computer → Enter code → Paste → Connect**.
    After an invite for the agents, **Add to T3 Code** is the only step left.
@@ -500,7 +498,7 @@ yours in **This PC → Advanced → Coordinator**.
 | Agents | On any folder of the other computer, with the agents you picked. No access to files, screen or commands here. |
 | Sandbox workspace | Read, write and run in [a new empty folder](#sandbox-workspaces) that Eco makes, without your files. **Network** and **GPU** are off until you turn them on. |
 | Folder | Read, write, or also run, on one shared folder. With run, **Network** and **GPU** as above. |
-| Full access | As **Full access** for a device, after a second click. When its time ends the device is no longer paired. |
+| Full access | As **Full access** for a device, after a second click. |
 
 Whoever has the code can use it, so treat it as a password. Eco keeps only a BLAKE3 digest of its
 128-bit secret in `ECO_HOME/invites.conf`, next to what it gives and until when. The secret goes
@@ -509,10 +507,10 @@ withdrawn code gets the same answer, and an address that keeps trying has to wai
 A device that was removed gets none of its old permissions back with an invite.
 
 ```sh
-eco invite create --agents claude,codex --for 1w --expires 24h --name ana   # prints the code
-eco invite create --workspace rwxn --for 1w                                 # without rights: rwx, offline
-eco invite create --share docs rw --for 1d
-eco invite create --full --for 12h
+eco invite create --agents claude,codex --expires 24h --name ana   # prints the code
+eco invite create --workspace rwxn                                          # without rights: rwx, offline
+eco invite create --share docs rw
+eco invite create --full
 eco invite list                       # ID, seconds left, name and what it gives
 eco invite revoke ID
 eco invite join                       # reads the code from stdin; --replace-coordinator to change it
@@ -546,36 +544,38 @@ A two-way row matches paired public keys. **Connect to NAME** shows what its own
 Older one-way pairings stay separate. Pair both ways to add the missing direction.
 With the local server stopped, pairing only connects out using `ECO_KEY` or a local client key.
 
-**Ask to control** requests full access, **Ask to watch** the screen and **Ask for a folder…** one
-folder. The owner decides. Folder permissions never grant
-screen access. Both desktop actions ask the owner for approval when needed.
+**Ask to control** and **Ask to watch** request the screen, and **Ask for a folder…** one folder. The
+owner decides. Folder permissions never grant screen access.
 
 - **Watch screen** permits monitor information, screenshots and live video. The viewer ignores
   keyboard and mouse input, even when you already have full access.
-- **Control screen** requires **full access**, including file access, commands as the server user,
-  keyboard, mouse and clipboard. The operating system can require additional consent.
+- **Control screen** adds the mouse, the keyboard and the clipboard. It opens no terminal and no files.
+  The operating system can require additional consent.
 
-**Allow once** lasts for the authenticated connection. Ending a desktop stream closes a
-one-time desktop or full access connection, including other calls on that connection.
-**Always allow** stores the decision for this device key. Old desktop grants now permit
-viewing only and are written as `view` on the next policy update.
+**Allow once** lasts for the authenticated connection. A screen allowed once ends five seconds after its
+viewer closes, if it showed at least one frame, so a viewer that failed to open can try again.
+**Always allow** stores the decision for this device key.
+
+A device without full access uses the screen only while Eco Control is open on the computer that shows it,
+since that is where its owner sees who is connected. Without it the call fails, or a live session ends, with
+`Eco is not open on that computer`.
 
 For the CLI, request the intended permission first. The `--pc` selector uses the device link
 without changing the saved folder or granting additional permissions.
 
 ```sh
-eco --host studio request --view && eco --host studio --pc desktop view
-eco --host studio request --pc && eco --host studio --pc desktop control
-eco access view "$GUEST_KEY" allow
-eco access view "$GUEST_KEY" revoke
+eco --host studio request --watch && eco --host studio --pc desktop view
+eco --host studio request --control && eco --host studio --pc desktop control
+eco access screen "$GUEST_KEY" control
+eco access screen "$GUEST_KEY" none
 ```
 
 Open a computer row to see its connection options. **Set default** uses
-`eco use --default`. **Ask for a folder…** lists authorized names, rights and remaining seconds. `eco --host NAME --pc permissions` prints everything the owner allows. Type a
+`eco use --default`. **Ask for a folder…** lists authorized names and rights. `eco --host NAME --pc permissions` prints everything the owner allows. Type a
 known folder name and select **Ask for folder**. Once approved, **Use folder** saves that scope
 for the alias (`eco host scope NAME SHARE`). **Stop using folder** removes the saved scope
 (`eco host scope NAME`). This affects future calls using that alias. For per-shell selection
-use `eco use NAME/SHARE`. Desktop requests HEVC at 60 FPS. **Open terminal** opens an interactive shell.
+use `eco use NAME/SHARE`. Desktop requests 60 FPS. **Open terminal** opens an interactive shell.
 The agent terminal uses a foreground TTY for one connection and a persistent job otherwise.
 **Open agent** opens the terminal with
 `attach ID`. The tray receives the job ID and never records the conversation. Eco's PTY
@@ -604,12 +604,13 @@ eco control allow-share TICKET once
 eco control end-once CLIENT_PUB
 eco control allow-share TICKET always
 eco control reject-share TICKET
+eco control screen CLIENT_PUB watch
 eco control reload
 ```
 
 Compare the eight digits on both machines before approval. The server accepts the displayed
 code with or without the hyphen, only for the current unexpired pending request. Choose `guest`
-for explicit grants or `trusted` for full access under the server mode. A denial, timeout or
+for explicit grants or `full` for full access under the server mode. A denial, timeout or
 completed decision invalidates that request. Reload validates policy and schedules immediate
 session revalidation.
 
@@ -618,18 +619,23 @@ opcode byte 23 followed by the command and tab-separated arguments, without a ne
 has a two-byte length and UTF-8 text without an opcode. Mutations return `ok` or an `error` row.
 Status includes the running mode and a row per active session with key, share, rights, expiry
 and remote endpoint. A pending row contains `pending`, code, peer key, label, address and a
-handshake ticket. UI clients should send `approve CODE@TICKET guest` or `deny CODE@TICKET` using
+handshake ticket. A `screen` row is a live session of the screen, with peer key, device label, `watch` or
+`control`, and `once` or `always`. UI clients should send `approve CODE@TICKET guest` or `deny CODE@TICKET` using
 the ticket captured when displaying the request. This protects delayed actions even if another
 request draws the same eight digits. The filtered queries return `none` when empty. An incomplete
 request times out after two seconds.
 
 A share request row contains `request`, ticket, peer key, device label, share name, rights,
-preset duration in seconds and local directory. Use the displayed ticket with
-`allow-share TICKET [once|always]` or `reject-share TICKET`. Omitting the duration uses the
-folder's CLI preset. Screen and full access requests require an explicit choice. If the server is
-not in `run` mode they accept only `always`, which saves the permission. Restart in `run` mode to
-put it into effect.
+and local directory. The name is `--watch`, `--control` or `--pc` for the screen and full access. Use the
+displayed ticket with `allow-share TICKET once|always` or `reject-share TICKET`.
 These decisions are separate from device pairing.
+
+`screen CLIENT_PUB none|watch|control` changes the permission of a device and the sessions it has now,
+without closing its connection. A session allowed once changes only for that connection. `none` and `watch`
+also turn full access off. `eco access screen` saves the same choice and drops the connection.
+
+`marker` says that this program is showing who uses the screen. Send it at least every second. After three
+seconds without it the server refuses the screen to devices without full access and ends their sessions.
 
 ## Client daemon and local queries
 
@@ -775,8 +781,7 @@ session. The owner of the agent computer allows it with `eco --host DEVICE agent
 `eco --host casa t3 add` adds the agents to T3 Code. With `--share`, the tools go through a named
 share instead. After granting the device access to a local folder, choose **Devices → computer → Ask to
 use agents** or use `eco --host casa --share mirai agents request`. The agent computer chooses
-the providers, whether to share subscription limits, and a duration of one connection,
-12 hours, one day, one week or permanent access. The local folder grant remains independent.
+the providers, whether to share subscription limits, and once or always. The local folder grant remains independent.
 The adapter includes an optional loopback source for subscription limits. See the
 [Spanish quick start](agentes.md) for setup with Eco Control.
 
@@ -795,10 +800,11 @@ at the local endpoint.
 `eco desktop` lets an agent see and drive a desktop: list monitors, capture one, move and click
 the mouse, type, press keys and use the clipboard. A helper, `eco-desktop`, runs in the user's
 graphical session as the same user as `eco serve` and owns the private endpoint that the server
-connects to. Desktop calls require `run` mode and an unscoped link. View only permits monitor
-information, captures and streaming. Full PC is required for input and clipboard reads and writes.
+connects to. Desktop calls require `run` mode and an unscoped link. `watch` permits monitor
+information, captures and streaming. Input and clipboard reads and writes require `control`. Without full
+access, both also require [Eco Control to be open](#devices) on that computer.
 When a signed grant is required, only an unscoped grant with all four rights (`rwxt`) for a
-trusted device permits desktop access.
+device with full access permits desktop access.
 
 | Host | Helper | Notes |
 | --- | --- | --- |
@@ -1004,7 +1010,7 @@ repeated parameter sets at keyframes.
 `Desktop_Control` opens with version 2 and action 14. Each subsequent `Input` message carries one
 validated pointer, wheel, key-down, key-up, release or clipboard action. Large clipboard messages
 can prefix the final `Input` with `Arguments` fragments. The server serializes helper requests
-without waiting for a remote round trip per event. The server checks Full PC access before
+without waiting for a remote round trip per event. The server checks the permission to control before
 opening the control channel or accepting input, including fragmented clipboard writes.
 
 ## Capability grants
@@ -1168,7 +1174,7 @@ agents, a folder and full access, without any way but the relay, used twice, exp
 `./src/build.sh test` also presses the buttons of Eco Control on both computers, on windows that are never shown.
 Set `ECO_TRAY_SHOTS` to a folder to keep a picture of each page.
 
-The shares test covers pairing, control framing, concurrent selections, expiry and Linux DRM access.
+The shares test covers pairing, control framing, concurrent selections, what the screen permissions refuse, the marker and Linux DRM access.
 The loopback tests cover binary files, verified atomic replacement, concurrent streams, terminal
 resize, stdin, both types of forwarding, signed scopes, replay and corruption handling, source-port
 migration, scoped builds on Linux and job recovery after restarting

@@ -9,7 +9,6 @@ Pending :: struct {code, ticket, label, address: string}
 Share_Request :: struct {
     ticket, key, label, name, folder: string,
     mask: u8,
-    ttl: u64,
     agents: bool,
 }
 Status :: struct {
@@ -61,12 +60,11 @@ parse_status :: proc(text: string) -> (s: Status, ok: bool) {
             }
             s.pending = {f[1], f[5], f[3], f[4]}
         case "request":
-            if len(f) != 8 || !hex_id(f[1],32) || !hex_id(f[2],64) || s.access.ticket != "" ||
-               !eco.valid_request(f[4]) || !eco.valid_field(f[3]) || !eco.valid_field(f[7]) { return {}, false }
-            ttl, ok := eco.decimal_seconds(f[6])
+            if len(f) != 7 || !hex_id(f[1],32) || !hex_id(f[2],64) || s.access.ticket != "" ||
+               !eco.valid_request(f[4]) || !eco.valid_field(f[3]) || !eco.valid_field(f[6]) { return {}, false }
             mask := eco.parse_rights(f[5])
-            if !ok || (f[7] != "" && mask == 0) || (f[7] == "" && f[5] != "") { return {}, false }
-            s.access = {f[1],f[2],f[3],f[4],f[7],mask,ttl,false}
+            if (f[6] != "") != (mask != 0) || (f[6] == "" && f[5] != "") { return {}, false }
+            s.access = {f[1],f[2],f[3],f[4],f[6],mask,false}
         case "agents-request":
             if len(f) != 5 || !hex_id(f[1],32) || !hex_id(f[2],64) || s.access.ticket != "" ||
                !eco.valid_name(f[3]) || !eco.valid_name(f[4]) { return {}, false }
@@ -77,9 +75,17 @@ parse_status :: proc(text: string) -> (s: Status, ok: bool) {
             s.agent_once[f[1]] = {share = f[2], providers = f[3], no_usage = f[4] == "no-usage"}
         case "once":
             if len(f)!=3 || !hex_id(f[1],64) || !eco.valid_request(f[2]) { return {},false }
-            scope := "Full access" if f[2]==eco.REQUEST_PC else ("Watch screen" if f[2]==eco.REQUEST_VIEW else f[2])
+            scope := f[2]
+            switch scope {
+            case eco.REQUEST_PC: scope = "Full access"
+            case eco.REQUEST_CONTROL: scope = "Control screen"
+            case eco.REQUEST_WATCH: scope = "Watch screen"
+            }
             previous := s.once[f[1]]
             s.once[f[1]] = scope if previous=="" else fmt.tprintf("%s, %s",previous,scope)
+        case "screen":
+            if len(f) != 5 || !hex_id(f[1], 64) || (f[3] != "watch" && f[3] != "control") ||
+               (f[4] != "once" && f[4] != "always") { return {}, false }
         case "session":
             if len(f) != 6 || !hex_id(f[1], 64) { return {}, false }
             s.sessions[f[1]] += 1
@@ -89,9 +95,9 @@ parse_status :: proc(text: string) -> (s: Status, ok: bool) {
     return s, s.mode != ""
 }
 
-agent_periods :: [?]string{"once","12h","1d","1w","always"}
-agent_labels :: [?]string{"Once","12 hours","1 day","1 week","Always"}
-agent_actions :: [?]string{"Allow once","Allow for 12 hours","Allow for 1 day","Allow for 1 week","Always allow"}
+agent_periods :: [?]string{"once","always"}
+agent_labels :: [?]string{"Once","Always"}
+agent_actions :: [?]string{"Allow once","Always allow"}
 
 agent_choices :: proc(a: ^App, ticket: string) {
     if string(a.agent_ticket[:]) == ticket { return }
@@ -118,7 +124,7 @@ agent_answer :: proc(q: Share_Request, mask: u8, period: int) -> string {
 decision :: proc(p: Pending, role: string) -> string {
     if p.code == "" || p.ticket == "" { return "" }
     if role == "deny" { return fmt.tprintf("deny\t%s@%s", p.code, p.ticket) }
-    if role != "trusted" && role != "guest" && role != "both" { return "" }
+    if role != "full" && role != "guest" && role != "both" { return "" }
     return fmt.tprintf("approve\t%s@%s\t%s", p.code, p.ticket, role)
 }
 
@@ -131,7 +137,7 @@ Control :: struct {
     sent, size, used: int,
     rx: [8192]byte,
     last: string,
-    action: bool,
+    action, mark: bool,
 }
 
 request :: proc(cn: ^Control, text: string, now: u64) -> bool {
@@ -139,7 +145,7 @@ request :: proc(cn: ^Control, text: string, now: u64) -> bool {
     eco.close_fd(&cn.fd)
     cn.fd = eco.eco_try_connect_local(cn.path)
     if cn.fd < 0 { return false }
-    cn.action = text != "status"
+    cn.action = text != "status" && text != "marker"
     cn.tx[2] = byte(eco.Op.Session)
     copy(cn.tx[3:], text)
     cn.size = eco.frame_local(cn.tx[:], cn.tx[2:3+len(text)])
@@ -151,8 +157,10 @@ poll_control :: proc(a: ^App, now: u64) {
     cn := &a.control
     if cn.fd < 0 {
         if now < cn.next { return }
-        cn.next = now + 500
-        if !request(cn, "status", now) {
+        // The server shares the screen only while Eco keeps saying that it is open.
+        cn.mark = !cn.mark
+        cn.next = now + 250
+        if !request(cn, "marker" if cn.mark else "status", now) {
             if cn.last != "" { replace(&cn.last, ""); a.dirty = true }
             return
         }
@@ -175,9 +183,6 @@ poll_control :: proc(a: ^App, now: u64) {
         cn.action, cn.next = false, 0
         a.refresh = 0
         message := "" if string(reply) == "ok\n" else "Request changed, expired or failed"
-        // Let the answer reach the other computer before the restart drops its connection.
-        if a.raise_requested && message == "" { a.raise_at = now+800 }
-        a.raise_requested = false
         if strings.has_prefix(string(reply), "error\t") {
             message = strings.trim_space(string(reply[6:]))
         }
@@ -188,6 +193,8 @@ poll_control :: proc(a: ^App, now: u64) {
             message = "Pairing approved"
         }
         notice(a, message)
+    } else if string(cn.tx[3:cn.size]) == "marker" {
+        return
     } else {
         _, valid := parse_status(string(reply))
         if valid { replace(&cn.last, string(reply)) }

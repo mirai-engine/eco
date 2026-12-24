@@ -5,7 +5,6 @@ import queue
 import signal
 import sys
 import threading
-import time
 import uuid
 from pathlib import Path
 
@@ -122,9 +121,7 @@ class Session:
         peer = self.keys[1]
         policy = [line.split("\t") for line in eco_info("access", "list", peer)]
         # Full access already covers every shared folder. The tools still get only this one.
-        if (["peer", peer, "trusted"] not in policy and
-                not any(row[:3] == ["grant", peer, self.owner.share]
-                        and (int(row[4]) == 0 or int(row[4]) > time.time()) for row in policy)):
+        if not any(row[:3] in (["peer", peer, "full"], ["grant", peer, self.owner.share]) for row in policy):
             raise Error("Give that computer access to " + self.owner.share + " in Eco first")
         for line in eco_info("share", "list"):
             row = line.split("\t")

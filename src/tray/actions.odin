@@ -7,15 +7,15 @@ import s "vendor:sdl3"
 import eco ".."
 
 Action :: enum {
-    Page, Edit, Hide, Quit, Login, Mode, Save,
-    Answer, Browse, Add, Remove, Select, Forget, Right, TTL, Grant, QuickGrant, Revoke,
+    Page, Edit, Hide, Quit, Login, Save,
+    Answer, Browse, Add, Remove, Select, Forget, Right, Grant, QuickGrant, Revoke,
     Inspect, Kill, Pair, Default, Control, View, Agent, Shell, Shares, Cancel, Attach,
     Provider, Preset, Request, Scope, New, Settings, Host, Access, PC,
     DiscoverAgents, ConfirmAgents, AllowAgents, RevokeAgents,
-    Full, GiveFull, Watch, GiveWatch, Raise, RaiseAnswer, NewShare, T3Add, T3Remove, MacAllow,
-    RequestAgents, AgentChoice, AgentPeriod, ManualPeriod,
+    Full, GiveFull, Watch, GiveWatch, NewShare, T3Add, T3Remove, MacAllow,
+    RequestAgents, AgentChoice, AgentPeriod,
     PairMode, Join, PasteCode,
-    Invite, OfferKind, OfferAgent, OfferShare, OfferRights, OfferExtra, OfferPeriod, OfferLife, CreateInvite, CopyInvite, RevokeInvite,
+    Invite, OfferKind, OfferAgent, OfferShare, OfferRights, OfferExtra, OfferLife, CreateInvite, CopyInvite, RevokeInvite,
     ManualFolder, SaveRelay,
 }
 Intent :: struct {
@@ -78,22 +78,18 @@ save :: proc(a: ^App, restart: bool) -> bool {
     return true
 }
 
-ttl_labels :: [?]string{"1h", "6h", "12h", "1 day", "1 week", "Always"}
-grant_seconds :: [?]u64{3600, 21600, 43200, 86400, 604800, 0}
-grant_args :: proc(key, name: string, mask: u8, ttl: int) -> []string {
-    if mask == 0 || ttl < 0 || ttl >= len(ttl_labels) { return nil }
-    seconds := grant_seconds
-    args := make([]string, 6, context.temp_allocator)
-    args[0], args[1], args[2], args[3] = "access", "grant", key, name
-    args[4], args[5] = eco.rights_text(mask), fmt.tprintf("%d", seconds[ttl])
-    return args[:5] if seconds[ttl] == 0 else args
+grant_args :: proc(key, name: string, mask: u8) -> []string {
+    if mask == 0 { return nil }
+    args := make([]string, 5, context.temp_allocator)
+    args[0], args[1], args[2], args[3], args[4] = "access", "grant", key, name, eco.rights_text(mask)
+    return args
 }
 
 dispatch :: proc(a: ^App, i: Intent) {
     a.dirty = true
     ok := true
     confirmed := a.confirm if a.peer == i.key else .None
-    if i.kind != .ManualPeriod && i.kind != .ManualFolder && !(i.kind == .Edit && i.field == &a.manual_share) {
+    if i.kind != .ManualFolder && !(i.kind == .Edit && i.field == &a.manual_share) {
         a.confirm = .None
     }
     switch i.kind {
@@ -140,7 +136,6 @@ dispatch :: proc(a: ^App, i: Intent) {
     case .OfferShare: replace(&a.offer.share, i.value); return
     case .OfferRights: a.offer.rights = i.index; return
     case .OfferExtra: a.offer.extras ~= u8(1)<<uint(i.index); return
-    case .OfferPeriod: a.offer.period = i.index; return
     case .OfferLife: a.offer.life = i.index; return
     case .CreateInvite:
         if a.offer.kind == .Full && confirmed != .Invite { a.confirm = .Invite; return }
@@ -185,22 +180,15 @@ dispatch :: proc(a: ^App, i: Intent) {
                 return
             }
         }
-    case .Mode, .Raise: raise_limit(a, i.index); return
-    case .RaiseAnswer:
-        a.raise_requested = request(&a.control, i.key, s.GetTicks())
-        if !a.raise_requested { notice(a, "Control request unavailable") }
-        return
     case .Full, .Watch:
         // Turning access off never needs a second click.
         if i.index == 0 { a.confirm = .Full if i.kind == .Full else .Watch; return }
         if i.kind == .Full { ok = eco.policy_cli({"access", "set", i.key, "guest"}) == 0 }
-        else { ok = eco.policy_cli({"access", "view", i.key, "revoke"}) == 0 }
+        else { ok = eco.policy_cli({"access", "screen", i.key, "none"}) == 0 }
     case .GiveFull:
-        ok = confirmed == .Full && eco.policy_cli({"access", "set", i.key, "trusted"}) == 0
-        if ok && limited_rights(a, eco.SHARE_ALL) != 0 { raise_limit(a, len(modes)-1) }
+        ok = confirmed == .Full && eco.policy_cli({"access", "set", i.key, "full"}) == 0
     case .GiveWatch:
-        ok = confirmed == .Watch && eco.policy_cli({"access", "view", i.key, "allow"}) == 0
-        if ok && limited_rights(a, eco.CAP_VIEW) != 0 { raise_limit(a, len(modes)-1) }
+        ok = confirmed == .Watch && eco.policy_cli({"access", "screen", i.key, "watch"}) == 0
     case .Save:
         old := a.cfg
         if a.page == .Server { a.cfg.address, a.cfg.root = a.draft_address, a.draft_path }
@@ -232,7 +220,7 @@ dispatch :: proc(a: ^App, i: Intent) {
         if ok {
             replace(&a.grant, a.share)
             a.adding, a.custom, a.scroll = false, false, 0
-            a.rights, a.ttl = eco.CAP_READ, 0
+            a.rights = eco.CAP_READ
             replace(&a.share, "")
             replace(&a.folder, "")
         }
@@ -248,17 +236,11 @@ dispatch :: proc(a: ^App, i: Intent) {
         if i.key != "" { a.page, a.adding, a.settings = .Devices, false, false }
         replace(&a.peer, i.key)
         replace(&a.grant, i.value)
-        a.rights, a.ttl, a.scroll = 1, 0, 0
+        a.rights, a.scroll = 1, 0
         if a.peer == "" {
-            if share := eco.find_share(&a.policy, a.grant); share != nil {
-                a.rights = share.mask
-                for ttl, j in eco.PRESET_TTLS { if ttl == share.ttl { a.ttl = j } }
-            }
+            if share := eco.find_share(&a.policy, a.grant); share != nil { a.rights = share.mask }
         } else if key, valid := eco.parse_peer(a.peer); valid {
-            if j := eco.rule_index(&a.policy, key, a.grant); j >= 0 {
-                a.rights = a.policy.rules[j].mask
-                if a.policy.rules[j].expiry == 0 { a.ttl = len(grant_seconds)-1 }
-            }
+            if j := eco.rule_index(&a.policy, key, a.grant); j >= 0 { a.rights = a.policy.rules[j].mask }
         }
         a.custom = a.rights != eco.CAP_READ && a.rights != eco.CAP_READ|eco.CAP_WRITE
         return
@@ -268,26 +250,16 @@ dispatch :: proc(a: ^App, i: Intent) {
         return
     case .Forget: ok = forget(a, i.key)
     case .Right: a.rights ~= u8(1)<<uint(i.index); return
-    case .TTL: a.ttl = i.index; return
     case .Preset:
-        durations := eco.PRESET_TTLS
         ok = a.rights != 0 && eco.policy_cli({"share", "preset", i.value,
-             eco.rights_text(a.rights), fmt.tprintf("%d", durations[a.ttl])}) == 0
+             eco.rights_text(a.rights)}) == 0
     case .Grant:
-        args := grant_args(i.key, i.value, a.rights, a.ttl)
+        args := grant_args(i.key, i.value, a.rights)
         ok = len(args) > 0 && eco.policy_cli(args) == 0
     case .QuickGrant:
         mask: u8 = eco.CAP_READ
-        ttl: u64 = 0
-        if share := eco.find_share(&a.policy, i.value); share != nil {
-            if share.mask != 0 { mask = share.mask }
-            ttl = share.ttl
-        }
-        if ttl == 0 {
-            ok = eco.policy_cli({"access", "grant", i.key, i.value, eco.rights_text(mask)}) == 0
-        } else {
-            ok = eco.policy_cli({"access", "grant", i.key, i.value, eco.rights_text(mask), fmt.tprintf("%d", ttl)}) == 0
-        }
+        if share := eco.find_share(&a.policy, i.value); share != nil && share.mask != 0 { mask = share.mask }
+        ok = eco.policy_cli(grant_args(i.key, i.value, mask)) == 0
     case .Revoke: ok = eco.policy_cli({"access", "revoke", i.key, i.value}) == 0
     case .Inspect: replace(&a.inspected, "" if a.inspected == i.key else i.key); return
     case .Kill:
@@ -310,10 +282,9 @@ dispatch :: proc(a: ^App, i: Intent) {
         return
     case .AgentChoice: a.agent_mask ~= u8(1)<<uint(i.index); return
     case .AgentPeriod: a.agent_period = i.index; return
-    case .ManualPeriod: a.manual_period = i.index; return
     case .DiscoverAgents: query(a, .DiscoverAgents, i.key); return
     case .ConfirmAgents:
-        a.confirm, a.manual_period = .Agents if a.peer == i.key else .None, 0
+        a.confirm = .Agents if a.peer == i.key else .None
         replace(&a.manual_share, "")
         a.manual_one = false
         return
@@ -323,9 +294,7 @@ dispatch :: proc(a: ^App, i: Intent) {
         a.focus = &a.manual_share if a.manual_one else nil
         return
     case .AllowAgents:
-        periods := agent_periods
-        ok = confirmed == .Agents && eco.agent_admin(i.value, {"allow","--for",periods[a.manual_period+1]},
-                                         i.key, a.manual_share) == 0
+        ok = confirmed == .Agents && eco.agent_admin(i.value, {"allow"}, i.key, a.manual_share) == 0
     case .RevokeAgents:
         pub, valid := eco.parse_peer(i.key)
         ok = valid && a.peer == i.key && eco.save_agent_grant(pub, {})

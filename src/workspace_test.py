@@ -131,9 +131,9 @@ class Workspaces(unittest.TestCase):
 
     def test_an_invite_makes_an_empty_one(self):
         before = self.shares()
-        code = self.lab.invite("--workspace", "--name", "ana", "--for", "12h", direct=True)
+        code = self.lab.invite("--workspace", "--name", "ana", direct=True)
         row = output(self.host, "invite", "list").rstrip("\n").split("\t")
-        self.assertEqual(row[2:], ["ana", "workspace", "workspace-" + row[0], "rwx", "43200"])
+        self.assertEqual(row[2:], ["ana", "workspace", "workspace-" + row[0], "rwx"])
         # Nothing exists for an invite that nobody used.
         self.assertFalse((self.home / "workspaces").exists())
         self.assertEqual(self.shares(), before)
@@ -141,7 +141,7 @@ class Workspaces(unittest.TestCase):
         self.assertEqual(self.lab.join(env, code), ("casa", row[3:]))
         name = row[4]
         folder = self.home / "workspaces" / name
-        self.assertEqual(self.shares(), {**before, name: [str(folder), "rwx", "3600", "workspace"]})
+        self.assertEqual(self.shares(), {**before, name: [str(folder), "rwx", "workspace"]})
         self.assertEqual([p.stat().st_mode & 0o777 for p in (folder, folder.parent)], [0o700, 0o700])
         self.assertEqual(list(folder.iterdir()), [])
         # To ask again for a lost answer makes no other one.
@@ -151,7 +151,7 @@ class Workspaces(unittest.TestCase):
         # The invite chose the folder on this side too.
         self.assertIn("\t" + name + "\n", output(env, "host", "list"))
         self.lab.daemon(env, "casa")
-        self.assertRegex(output(env, "--host", "casa", "shares"), rf"^{name}\trwx\t43[12]\d\d\n$")
+        self.assertEqual(output(env, "--host", "casa", "shares"), f"{name}\trwx\n")
         self.eco(env, "write", "main.sh", data=b"echo built > out; cat out")
         self.assertEqual(self.sh(env, ". ./main.sh").stdout, b"built\n")
         self.assertEqual(self.eco(env, "read", "out").stdout, b"built\n")
@@ -171,10 +171,10 @@ class Workspaces(unittest.TestCase):
             rejected(env, "--host", "casa", "read", path)
         rejected(env, "--host", "casa", "desktop", "info")
         rejected(env, "--host", "casa", "tunnel", endpoint(port_for()), "127.0.0.1:22")
-        for args in (("share", "preset", name, "rwxt", "0"), ("access", "grant", key, name, "rt"),
+        for args in (("share", "preset", name, "rwxt"), ("access", "grant", key, name, "rt"),
                      ("access", "grant", key, name, "rv")):
             rejected(self.host, *args)
-        self.assertEqual(self.shares()[name][1:], ["rwx", "3600", "workspace"])
+        self.assertEqual(self.shares()[name][1:], ["rwx", "workspace"])
 
     def test_each_device_has_its_own(self):
         ana, first, ana_files = self.workspace("ana")
@@ -202,7 +202,7 @@ class Workspaces(unittest.TestCase):
 
         # What a guest can do to be in the way: running programs, closed permissions, links to outside and depth.
         output(self.host, "access", "grant", key, name, "rwx")
-        self.settled(env, (name, "rwx", "0"))
+        self.settled(env, (name, "rwx"))
         kept = self.lab.project / "kept"
         kept.mkdir()
         (kept / "file").write_text("mine")
@@ -291,7 +291,7 @@ class Workspaces(unittest.TestCase):
 
         # The owner opens it for this device. What runs there next has it, also as a job.
         output(self.host, "access", "grant", self.lab.key_of(env), name, "rwxn")
-        self.settled(env, (name, "rwxn", "0"))
+        self.settled(env, (name, "rwxn"))
         for kind in ("tcp", "udp"):
             self.assertNotEqual(self.attempt(env, kind, *NOWHERE), "denied")
         for flags in ((), ("--tty",)):
@@ -330,7 +330,7 @@ class Workspaces(unittest.TestCase):
 
         # Without it again, and in a folder that was shared by hand.
         output(self.host, "access", "grant", self.lab.key_of(env), name, "rwx")
-        self.settled(env, (name, "rwx", "0"))
+        self.settled(env, (name, "rwx"))
         self.assertEqual(self.attempt(env, "tcp", *NOWHERE), "denied")
 
     def test_https_and_git_work_with_it(self):
@@ -373,11 +373,11 @@ class Workspaces(unittest.TestCase):
         # Full access that selects a folder gets its sandbox, with a network only when that folder has one.
         env, name, _ = self.workspace("ana")
         self.install(env)
-        output(self.host, "access", "set", self.lab.key_of(env), "trusted")
+        output(self.host, "access", "set", self.lab.key_of(env), "full")
         output(self.host, "share", "remove", "docs")
-        for rights, shown in (("rwx", "rwxvg"), ("rwxn", "rwxvgn")):
-            output(self.host, "share", "preset", name, rights, "0")
-            self.settled(env, (name, shown, "0"))
+        for rights, shown in (("rwx", "rwxg"), ("rwxn", "rwxgn")):
+            output(self.host, "share", "preset", name, rights)
+            self.settled(env, (name, shown))
             self.assertEqual(self.attempt(env, "tcp", *NOWHERE) == "denied", rights == "rwx")
 
 

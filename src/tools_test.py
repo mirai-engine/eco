@@ -93,7 +93,7 @@ def main():
         pub = output(env, "keygen", client_key).strip()
         output(owner, "trust", "add", base/"clients", pub)
         output(owner, "share", "add", "work", work)
-        output(owner, "access", "set", pub, "trusted")
+        output(owner, "access", "set", pub, "full")
         output(env, "host", "add", "lab", address, client_key)
         output(env, "use", "--default", "lab")
         flags = ["--host", "lab"]

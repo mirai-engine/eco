@@ -60,6 +60,13 @@ matches_pending :: proc(p: ^Pairing, value: string) -> bool {
            (len(code) == 8 && code[:4] == string(p.code[:4]) && code[4:] == string(p.code[5:]))
 }
 
+// The name that the owner has for a device.
+device_label :: proc(s: ^Server, key: [32]byte) -> string {
+    entries, _ := trust_load(s.clients)
+    for &entry in entries { if entry.key == key { return trust_label(&entry) } }
+    return ""
+}
+
 control_action :: proc(s: ^Server, request: string) -> string {
     p := s.pairing
     if request == "status" || request == "pending" || request == "sessions" {
@@ -82,8 +89,8 @@ control_action :: proc(s: ^Server, request: string) -> string {
             entries, loaded := trust_load(s.clients)
             if !valid || !loaded { return "error\tinvalid sharing state\n" }
             share := request_target(&policy, name)
-            rights, seconds, path := "", u64(0), ""
-            if share != nil { rights, seconds, path = rights_text(share.mask), share.ttl, share.path }
+            rights, path := "", ""
+            if share != nil { rights, path = rights_text(share.mask), share.path }
             for &entry in entries {
                 if entry.key != key || !trust_active(&entry, unix_now()) { continue }
                 if call.op == .Request_Agents {
@@ -91,9 +98,9 @@ control_action :: proc(s: ^Server, request: string) -> string {
                                  hex_key(key), string(q.return_host[:q.return_len]), name)
                     break
                 }
-                fmt.sbprintf(&b, "request\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n",
+                fmt.sbprintf(&b, "request\t%s\t%s\t%s\t%s\t%s\t%s\n",
                              share_ticket(q, share), hex_key(key), trust_label(&entry), name,
-                             rights, seconds, path)
+                             rights, path)
                 break
             }
         }
@@ -104,8 +111,16 @@ control_action :: proc(s: ^Server, request: string) -> string {
                          net.endpoint_to_string(link_remote(l), context.temp_allocator))
             if l.binding.once != 0 && request == "status" {
                 target := binding_name(&l.binding)
-                if target == "" { target = REQUEST_PC if l.rights == SHARE_ALL else REQUEST_VIEW }
+                if target == "" {
+                    once := l.binding.once
+                    target = REQUEST_PC if once & CAP_ALL != 0 else (REQUEST_CONTROL if once & CAP_CONTROL != 0 else REQUEST_WATCH)
+                }
                 fmt.sbprintf(&b,"once\t%s\t%s\n",hex_key(l.client_key),target)
+            }
+            if kind := screen_session(l); kind != .None && request == "status" {
+                names := screen_names
+                fmt.sbprintf(&b, "screen\t%s\t%s\t%s\t%s\n", hex_key(l.client_key), device_label(s, l.client_key), names[kind],
+                             "once" if l.binding.once & CAP_VIEW != 0 else "always")
             }
             if a := &l.binding.agent_once; a.host[0] != 0 && request == "status" {
                 fmt.sbprintf(&b, "agents-once\t%s\t%s\t%s\t%s\n", hex_key(l.client_key),
@@ -117,12 +132,18 @@ control_action :: proc(s: ^Server, request: string) -> string {
         result := strings.to_string(b)
         return result if result != "" else "none\n"
     }
+    if request == "marker" { s.marker = time.tick_now(); return "ok\n" }
     if request == "reload" {
         _, ok := server_policy(s)
         for l in s.links { if l != nil { l.binding.checked = {} } }
         return "ok\n" if ok else "error\tinvalid policy\n"
     }
     args := strings.split(request, "\t", context.temp_allocator)
+    if len(args) == 3 && args[0] == "screen" {
+        key, valid := parse_peer(args[1])
+        screen, known := parse_screen(args[2])
+        return screen_action(s, key, screen) if valid && known else "error\texpected a device and none, watch or control\n"
+    }
     if len(args) == 2 && args[0] == "invite" { return invite_control(s, args[1]) }
     if args[0] == "allow-agents" || args[0] == "reject-agents" { return agent_decision(s, args) }
     if len(args) == 2 && (args[0] == "end-once" || args[0] == "end-agents") {
@@ -139,20 +160,19 @@ control_action :: proc(s: ^Server, request: string) -> string {
         return share_decision(s, args[1], .Deny)
     }
     if args[0] == "allow-share" {
-        if len(args) == 2 { return share_decision(s, args[1], .Preset) }
         if len(args) == 3 {
             switch args[2] {
             case "once": return share_decision(s, args[1], .Once)
             case "always": return share_decision(s, args[1], .Always)
             }
         }
-        return "error\tinvalid approval duration\n"
+        return "error\texpected once or always\n"
     }
     if len(args) < 2 || !matches_pending(p, args[1]) { return "error\tno matching request\n" }
     if args[0] == "deny" && len(args) == 2 {
         pair_failed(p)
     } else if args[0] == "approve" && len(args) == 3 &&
-              (args[2] == "trusted" || args[2] == "guest" || args[2] == "both") {
+              (args[2] == "full" || args[2] == "guest" || args[2] == "both") {
         if p.invited && args[2] != "both" { return "error\tinvitation requires two-way guest pairing\n" }
         lock := config_lock(s.policy_file)
         if lock < 0 { return "error\tpolicy busy\n" }
@@ -166,10 +186,10 @@ control_action :: proc(s: ^Server, request: string) -> string {
                 return "error\tcannot add return computer\n"
             }
             if peer_index(&policy,p.client)<0 || !trust_permits(s.clients,p.client[:]) {
-                set_peer(&policy,p.client,false)
+                set_peer(&policy,p.client)
             }
         } else {
-            set_peer(&policy, p.client, args[2] == "trusted")
+            set_peer(&policy, p.client, args[2] == "full")
         }
         if !save_policy(s.policy_file, &policy) { return "error\tcannot save policy\n" }
         s.policy_required = true
