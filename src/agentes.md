@@ -64,8 +64,8 @@ las sesiones de los proveedores. Usá la misma cuenta del sistema que ya tiene l
 
 - En Mac con Apple Silicon, abrí `Eco.app` desde una ubicación estable. La compilación local
   tiene firma ad hoc. Para T3 vas a necesitar el ejecutable `Eco.app/Contents/MacOS/eco`.
-- En Windows x64, extraé todo el ZIP en una carpeta propia y ejecutá `eco-tray.exe`.
-  Conservá `eco.exe`, `eco-agents` y las DLL juntos. Python debe estar en el PATH como
+- En Windows x64, extraé todo el ZIP en una carpeta propia y abrí `Eco.exe`.
+  Conservá al lado la carpeta `app`. Para T3 vas a necesitar el ejecutable `app\eco.exe`. Python debe estar en el PATH como
   `python.exe`. Usá las versiones nativas de los agentes. Git Bash hace falta si Windows
   también va a ejecutar comandos del proyecto.
 - En Linux x64, extraé el archivo y ejecutá `./eco-tray`. El paquete incluye la CLI,

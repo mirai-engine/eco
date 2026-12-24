@@ -1,6 +1,6 @@
 #!/bin/sh
 # Produce Windows x64 PEs using the LLVM-MinGW UCRT toolchain and Odin: bin/eco.exe, or
-# bin/eco-desktop.exe with `desktop`, bin/eco-tray.exe with `tray`.
+# bin/eco-desktop.exe with `desktop`, bin/eco-tray.exe and bin/eco-launcher.exe with `tray`.
 set -eu
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && [ "$2" != desktop ] && [ "$2" != tray ]; }; then
     printf 'usage: %s /absolute/path/to/llvm-mingw/bin [desktop|tray]\n' "$0" >&2
@@ -71,6 +71,9 @@ elif [ "$mode" = tray ]; then
     "$compiler" -municode -Wl,--subsystem,windows -o bin/eco-tray.exe "$target/eco-tray.obj" \
         "$target/cross_crt.obj" "$target/eco_platform.lib" -L"$SDL3_ROOT/lib" -lSDL3_ttf -lSDL3 \
         -luser32 -lshell32 $libraries
+    "$toolchain/x86_64-w64-mingw32-windres" -I src src/windows_launcher.rc "$target/launcher.res.o"
+    "$compiler" -O2 -Wall -Wextra -Werror -municode -Wl,--subsystem,windows -o bin/eco-launcher.exe \
+        src/windows_launcher.c "$target/launcher.res.o" -luser32
 else
     mkdir -p bin/eco-agents
     cp src/agents/*.py bin/eco-agents/

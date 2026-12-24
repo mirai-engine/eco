@@ -10,7 +10,8 @@ for macOS arm64, Linux x64 and arm64, and Windows x64.
 ## Desktop release
 
 Download the [latest release](https://github.com/mirai-engine/eco/releases/latest) and extract
-the archive into a dedicated folder. Keep the binaries together. Start `eco-tray` to pair devices,
+the archive into a dedicated folder. Open Eco (`Eco.app`, `Eco.exe`, or `eco-tray` on Linux) and keep
+the files that came with it together. Use it to pair devices,
 manage shared folders and approve requests. See the [tray guide](src/README.md#eco-tray-and-login)
 for setup and [Devices](src/README.md#devices) for the difference between viewing and controlling.
 
@@ -19,9 +20,11 @@ for setup and [Devices](src/README.md#devices) for the difference between viewin
   [what macOS asks for and when](src/README.md#eco-on-a-mac). If only one direction uses the LAN,
   check [permissions and active clients](src/relay.md#macos-local-network-access).
   v0.11.0 has loose binaries that need `brew install sdl3 sdl3_ttf ffmpeg`.
-- On Windows, run the included `install-media.ps1` from PowerShell for desktop streaming. It
+- On Windows, extract the whole ZIP and open `Eco.exe`. The `app` folder holds the rest, with the
+  CLI at `app\eco.exe`. For desktop streaming, run `app\install-media.ps1` from PowerShell. It
   downloads the matching FFmpeg build, verifies its SHA-256 and installs the four shared libraries
-  next to Eco. The CLI and tray work without this download.
+  in `app`. The CLI and tray work without this download. Up to v0.13.0 there is no `Eco.exe`: open
+  `eco-tray.exe`.
 - On Linux, see the release notes for the shared libraries required by the binaries.
 
 Upgrade both computers together and restart Eco. A saved desktop grant now permits viewing only.

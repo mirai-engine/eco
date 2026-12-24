@@ -1089,6 +1089,20 @@ Both builds produce `bin/eco.exe`; `-Desktop` and the cross build's `desktop` ar
 the desktop helper `bin/eco-desktop.exe` instead. The cross build refuses an Odin whose Windows
 entry point is `main`, which receives arguments in the ANSI code page and mangles non-ASCII paths.
 
+#### Windows release ZIP
+
+`-Tray` and the cross build's `tray` argument also produce `bin/eco-launcher.exe`. In the release it is
+`Eco.exe`, the only program at the top of the ZIP: it opens `app\eco-tray.exe`, and `app` holds everything
+else. Never pack `bin` by hand. Run the *Native release builds* workflow, download its `windows-amd64`
+artifact and pack that on any system, from the commit it was built from:
+
+```sh
+python3 src/windows_app.py windows-amd64.zip 0.14.0   # eco-v0.14.0-windows-amd64.zip
+```
+
+`src/windows_app_test.py` checks the layout. On Windows, with every product and the SDL DLLs in `bin`,
+it also opens `Eco.exe` from a fresh folder.
+
 ECO on Windows requires [Git for Windows](https://git-scm.com/download/win). `serve ... run`
 refuses to start without it, and `--sh` scripts run with its Git Bash (`Git\bin\bash.exe`, found
 from `git.exe` on `PATH` or in the machine or per-user install folder), never with WSL's

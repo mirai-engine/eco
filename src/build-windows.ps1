@@ -76,6 +76,12 @@ try {
             Invoke-Checked $Compiler (@('test') + $Options + @('-out:bin/eco-tray-tests.exe'))
         } else {
             Invoke-Checked $Compiler (@('build') + $Options + @('-subsystem:windows', '-o:speed', '-out:bin/eco-tray.exe'))
+            # windows_app.py names it Eco.exe: here that is the name of the CLI.
+            Invoke-Checked rc.exe @('/nologo', '/fo.eco-deps/windows_amd64/launcher.res', 'src/windows_launcher.rc')
+            Invoke-Checked cl.exe @('/nologo', '/O2', '/MT', '/std:c11', '/W4', '/WX', '/D_CRT_SECURE_NO_WARNINGS',
+                                    'src/windows_launcher.c', '/Fo.eco-deps/windows_amd64/launcher.obj',
+                                    '/Febin/eco-launcher.exe', '/link', '/subsystem:windows',
+                                    '.eco-deps/windows_amd64/launcher.res', 'user32.lib')
         }
         return
     }
