@@ -319,7 +319,7 @@ relay_reply :: proc(call: ^Local_Call, message: []byte) {
     call.out_pos = 0
     if call.video {
         // A frame that arrived here makes room for another. The server takes no picture before.
-        if op == .Info && len(message) == 5 { call.frame_left = int(get_u32(message[1:])) }
+        if op == .Info && len(message) == 6 { call.frame_left = int(get_u32(message[1:])) }
         if op == .Stdout {
             call.frame_left -= len(message)-1
             if call.frame_left == 0 { reply(call.stream, .Touch) }
@@ -388,7 +388,7 @@ forward_local :: proc(bridge: ^Bridge, call: ^Local_Call) -> bool {
         relay_reply(call, message)
     }
     if call.stream.ended && !call.complete && bridge.link.id != 0 && call.out_pos == call.out_len {
-        local_failure(call, RELAY_REFUSED if call.refused else "the other computer ended this request; its outcome may be unknown")
+        local_failure(call, (RELAY_SCREEN if call.video else RELAY_REFUSED) if call.refused else "the other computer ended this request; its outcome may be unknown")
     }
     return true
 }

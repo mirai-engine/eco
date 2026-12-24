@@ -32,6 +32,7 @@ jobs:
           ./bin/desktop_macos_test
           python3 -B src/tools_test.py
           python3 -B src/relay_test.py
+          python3 -B src/desktop_viewer_test.py
           python3 -B src/shares_test.py
           python3 -B src/unattended_test.py
           python3 -B src/pty_job_test.py
@@ -80,7 +81,7 @@ jobs:
           & "$Vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
           $Sdl = "$PWD/SDL3-3.4.22"
           $Ttf = "$PWD/SDL3_ttf-3.2.2"
-          $env:INCLUDE = "$Sdl/include;$PWD/ffmpeg/include;$env:INCLUDE"
+          $env:INCLUDE = "$Sdl/include;$Ttf/include;$PWD/ffmpeg/include;$env:INCLUDE"
           $env:LIB = "$Sdl/lib/x64;$Ttf/lib/x64;$PWD/ffmpeg/lib;$env:LIB"
           # Use native MSVC import libraries for the MinGW-built FFmpeg DLLs.
           foreach ($Module in 'avcodec-62', 'avutil-60', 'swscale-9') {

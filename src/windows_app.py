@@ -21,7 +21,7 @@ Open Eco.exe. Keep the app folder next to it.
 
 - To give a friend access: Devices > Invite friend. On the other computer: Devices > Pair computer >
   Enter code > Paste. Without a coordinator (app\\docs\\relay.md) an invite works on the same network only.
-- To see or share a screen, run app\\install-media.ps1 once in PowerShell. It downloads FFmpeg and checks it.
+- For sharper and smoother screens, run app\\install-media.ps1 once in PowerShell. It downloads FFmpeg and checks it.
 - Scripts need Git for Windows. Remote agents need Python 3.9+ (app\\docs\\agents.md, or agentes.md in Spanish).
 - The command line is app\\eco.exe.
 

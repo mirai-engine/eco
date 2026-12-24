@@ -95,7 +95,8 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   desktop capture [--monitor ID] [--max-dim N] [--format jpeg|png] [--quality Q] [--no-cursor] [--meta]
   desktop stream [FPS] [--monitor ID] [--max-dim N] [--quality Q] [--no-cursor]
   desktop stream|view|control [--fps 1..60] [--codec h264|hevc|mjpeg] [--bitrate KBPS] [--monitor ID] [--max-dim N]
-                                     view is passive; control and clipboard require Full PC
+                                     view is passive; both show another codec when the
+                                     other computer cannot encode the one asked for
   desktop move X Y | click X Y [left|right|middle] [--count 1|2|3|--double|--triple]
           mouse-down|mouse-up [X Y] [BUTTON] | drag X1 Y1 X2 Y2 [BUTTON] | scroll [X Y] DX DY
                                      pointer commands take [--monitor ID] [--max-dim N]
@@ -599,12 +600,10 @@ command_cli :: proc(args: []string, agent_share := "") -> int {
         if len(path) == 0 || len(path) >= MESSAGE_MAX { return error_exit("invalid path length") }
         payload = transmute([]byte)path
     }
+    if op == .Desktop_Stream && args[1] != "stream" { return desktop_view(payload, args[1] == "view") }
     fd := dial_local()
     if fd < 0 { return error_exit("client unavailable; set ECO_ADDR and ECO_KEY, and pair with the server or set ECO_PEER") }
     defer close_fd(&fd)
-    if op == .Desktop_Stream && args[1] != "stream" {
-        return desktop_view(fd, payload, args[1] == "view")
-    }
 
     input := os.stdin
     if op == .Write && local != "" {

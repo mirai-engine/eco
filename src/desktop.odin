@@ -6,13 +6,16 @@ import dw "desktop_wire"
 
 DESKTOP_STREAM_MAX :: dw.DESKTOP_STREAM_MAX
 DESKTOP_TIMEOUT :: 8*time.Second
+HELPER_WAIT :: 10*time.Second // it starts when the owner first allows the screen
+FIRST_TIMEOUT :: 20*time.Second // opening the capture and trying the encoders takes a while
+HELPER_ABSENT :: "desktop helper not running"
 
 #assert(int(Op.Desktop_Capture) == int(dw.Call.Capture) && int(Op.Desktop_Stream) == int(dw.Call.Stream) &&
         int(Op.Desktop_Input) == int(dw.Call.Input) && int(Op.Desktop_Query) == int(dw.Call.Query) &&
         int(Op.Desktop_Control) == int(dw.Call.Control))
 #assert(dw.DESKTOP_CLIPBOARD_SET_MAX == COMMAND_SPEC_MAX)
 
-Desktop_Phase :: enum { Waiting, Write_Request, Read_Header, Read_Response, Send_Frame }
+Desktop_Phase :: enum { Waiting, Write_Request, Read_Header, Read_Response, Send_Frame, Connecting }
 Desktop_Call :: struct {
     phase: Desktop_Phase,
     // Length-prefixed request and response, independent of the remote stream framing.
@@ -27,7 +30,9 @@ Desktop_Call :: struct {
     deadline, next_capture: time.Tick,
     interval: time.Duration,
     sent, shown: int, // frames
-    codec: dw.Codec,
+    video: dw.Video, // zero for plain JPEG
+    codec: dw.Codec, // of the frame at hand
+    socket: cstring,
     force, control: bool,
     fragments: [dynamic]byte,
     // A video call owns the server's single streaming slot until disposal.
@@ -77,14 +82,19 @@ open_desktop :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body:
         return
     }
     video := call.op == .Desktop_Stream
-    if video && server.desktop_stream != nil {
-        fail_call(stream, call, "desktop is already streaming")
-        return
+    if old := server.desktop_stream; video && old != nil {
+        if old.link.client_key != stream.link.client_key {
+            fail_call(stream, call, "desktop is already streaming")
+            return
+        }
+        // A device that comes again, also after losing its connection, takes its own place.
+        previous := cast(^Server_Call)old.application
+        previous.desktop.video_slot = nil
+        fail_call(old, previous, "this device opened the screen again")
     }
-    call.file = eco_try_connect_local(server.desktop_socket)
-    if call.file < 0 { fail_call(stream, call, "cannot connect to desktop helper"); return }
-
     desktop := new(Desktop_Call)
+    desktop.phase, desktop.socket = .Connecting, server.desktop_socket
+    desktop.deadline = time.tick_add(time.tick_now(), HELPER_WAIT)
     call.desktop = desktop
     request := body[1:] if video else body
     desktop.request = make([]byte, 4+len(request))
@@ -96,21 +106,14 @@ open_desktop :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body:
         desktop.control = true
     case .Desktop_Capture, .Desktop_Stream:
         if video {
-            desktop.codec = dw.stream_codec(body)
-            desktop.force = true
+            desktop.codec, desktop.force = .Mjpeg, true
             if len(request) == dw.VIDEO_SIZE {
-                desktop.limit = dw.VIDEO_MAX
-                if desktop.codec != .Mjpeg {
-                    desktop.start += 2
-                    break
-                }
-                v, _ := dw.decode_video(request)
-                dw.encode_capture(desktop.request[4:], v.capture)
-                desktop.request = desktop.request[:4+dw.DESKTOP_CAPTURE_SIZE]
-                put_u32(desktop.request, dw.DESKTOP_CAPTURE_SIZE)
+                desktop.video, _ = dw.decode_video(request)
+                desktop.limit, desktop.start = dw.VIDEO_MAX, 3
+                break
             }
         }
-        desktop.limit = dw.DESKTOP_CAPTURE_MAX if call.op == .Desktop_Capture else max(desktop.limit, DESKTOP_STREAM_MAX)
+        desktop.limit = DESKTOP_STREAM_MAX if video else dw.DESKTOP_CAPTURE_MAX
         dw.put_u32(desktop.request[4+8:], u32(desktop.limit))
         desktop.capture, _ = dw.decode_capture(desktop.request[4:])
         desktop.start += dw.DESKTOP_META_SIZE
@@ -123,11 +126,22 @@ open_desktop :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body:
         fps := time.Duration(body[0])
         desktop.interval = (time.Second + fps - 1) / fps
     }
+}
+
+connect_helper :: proc(stream: ^Stream, call: ^Server_Call) -> bool {
+    desktop := call.desktop
+    call.file = eco_try_connect_local(desktop.socket)
+    if call.file < 0 {
+        if time.tick_since(desktop.deadline) >= 0 { fail_call(stream, call, HELPER_ABSENT) }
+        return false
+    }
     begin_desktop_request(desktop)
+    desktop.deadline = time.tick_add(time.tick_now(), FIRST_TIMEOUT)
     when ODIN_OS == .Linux {
         // The first request may need interactive approval from the Wayland portal.
         if env("WAYLAND_DISPLAY") != "" { desktop.deadline = time.tick_add(time.tick_now(),90*time.Second) }
     }
+    return true
 }
 
 dispose_desktop :: proc(desktop: ^Desktop_Call) {
@@ -149,8 +163,8 @@ begin_desktop_request :: proc(desktop: ^Desktop_Call) {
     desktop.offset = 0
     desktop.deadline = time.tick_add(now, DESKTOP_TIMEOUT)
     if desktop.video_slot != nil {
-        if desktop.codec != .Mjpeg {
-            desktop.request[4+12] = byte(desktop.force)
+        if desktop.video != {} {
+            desktop.request[4+12] = dw.VIDEO_FORCE*byte(desktop.force) | dw.VIDEO_ADAPT*byte(desktop.video.adapt)
             desktop.force = false
         }
         if desktop.next_capture == {} ||
@@ -171,14 +185,16 @@ desktop_poll_mask :: proc(desktop: ^Desktop_Call) -> c.int {
 
 pump_desktop :: proc(stream: ^Stream, call: ^Server_Call) -> bool {
     desktop := call.desktop
+    if desktop.phase == .Connecting { return connect_helper(stream, call) }
     if desktop.phase == .Waiting {
         if desktop.control || time.tick_since(desktop.next_capture) < 0 || !video_has_room(stream, desktop) { return false }
         begin_desktop_request(desktop)
     }
     if desktop.phase == .Send_Frame {
         if call.op != .Desktop_Query && !desktop.info_sent {
-            size: [4]byte
+            size: [5]byte
             put_u32(size[:], u32(desktop.response_len-desktop.start))
+            size[4] = byte(desktop.codec)
             reply(stream, .Info, size[:] if call.op == .Desktop_Stream else desktop.response[1:desktop.start])
             desktop.info_sent = true
             return true
@@ -233,6 +249,11 @@ pump_desktop :: proc(stream: ^Stream, call: ^Server_Call) -> bool {
         if response[0] != 0 {
             if response[0] != 1 || len(response) <= 1 || len(response) > 1+dw.DESKTOP_ERROR_MAX {
                 fail_call(stream, call, "desktop helper failed")
+            } else if desktop.control && dw.Action(desktop.request[5]) != .Control {
+                // One key or click that did not work ends nothing.
+                reply(stream, .Info, response[1:])
+                desktop.phase = .Waiting
+                return true
             } else {
                 fail_call(stream, call, string(response[1:]))
             }
@@ -247,15 +268,15 @@ pump_desktop :: proc(stream: ^Stream, call: ^Server_Call) -> bool {
                 return true
             }
         case .Desktop_Stream:
-            if desktop.codec == .Mjpeg {
+            if desktop.video == {} {
                 error = dw.check_capture(desktop.capture, response[1:])
-            } else if len(response) == 1 && desktop.sent != 0 && desktop.request[4+12] == 0 {
+            } else if len(response) == 1 && desktop.sent != 0 && desktop.request[4+12] & dw.VIDEO_FORCE == 0 {
                 // Nothing changed.
                 desktop.phase = .Waiting
                 return true
-            } else if !valid_video_response(desktop.codec, response) {
+            } else if !valid_video_response(desktop.video, response) {
                 error = "invalid video helper reply"
-            }
+            } else { desktop.codec = dw.Codec(response[1]) }
         case .Desktop_Input:
             if len(response) == 1 {
                 finish_call(stream, call, 0)

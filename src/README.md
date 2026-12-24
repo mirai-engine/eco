@@ -300,7 +300,7 @@ pairing by invitation and for UDP hole punching after pairing. Use `eco relay se
 the local gateway via PCP or NAT-PMP. Use `eco relay status` to inspect the configuration
 and `eco --host studio route` to check the actual connection. If direct UDP fails, the coordinator
 passes on commands, terminals, jobs and small files, sealed end to end and slowly, until a direct path
-is found. It refuses desktop images, files over 256 KiB and tunnels.
+is found. It refuses the screen, files over 256 KiB and tunnels.
 
 ### Remote shells
 
@@ -575,7 +575,7 @@ Open a computer row to see its connection options. **Set default** uses
 known folder name and select **Ask for folder**. Once approved, **Use folder** saves that scope
 for the alias (`eco host scope NAME SHARE`). **Stop using folder** removes the saved scope
 (`eco host scope NAME`). This affects future calls using that alias. For per-shell selection
-use `eco use NAME/SHARE`. Desktop requests HEVC at 60 FPS. **Open terminal** opens an interactive shell.
+use `eco use NAME/SHARE`. **Open terminal** opens an interactive shell.
 The agent terminal uses a foreground TTY for one connection and a persistent job otherwise.
 **Open agent** opens the terminal with
 `attach ID`. The tray receives the job ID and never records the conversation. Eco's PTY
@@ -843,7 +843,8 @@ or another application replaces the clipboard.
 
 Windows desktop builds need an x64 FFmpeg SDK. Put the SDK include and import library directories
 on `INCLUDE` and `LIB` for MSVC, or set `FFMPEG_ROOT` to the Windows SDK prefix for LLVM-MinGW.
-Keep the matching FFmpeg DLLs next to the executable or on `PATH`.
+The helper and the viewer load the matching FFmpeg DLLs from their folder or `PATH` when they first need
+them. Without them the screen goes as JPEG.
 
 Windows, built with `.\src\build-windows.ps1 -Desktop` or `./src/build-windows-cross.sh
 LLVM_MINGW_BIN desktop`, runs without a console window. Register it to start at logon as the
@@ -936,9 +937,10 @@ Shift or AltGr gets those modifiers (Windows, macOS), or a spare keycode (X11).
 ### Interactive video
 
 Build the regular CLI and the optional viewer library on the viewing computer. The viewer
-needs SDL3 and FFmpeg development files. On macOS and Linux both must be visible to pkg-config.
-On Windows add SDL3 to the SDK paths described above, run `src\build-windows.ps1 -Viewer`
-and put SDL3.dll beside the FFmpeg DLLs. Keep `eco-viewer.so`, `.dylib` or `.dll` beside `eco`.
+needs SDL3, SDL3_ttf and FFmpeg development files. On macOS and Linux both must be visible to pkg-config.
+On Windows add SDL3 and SDL3_ttf to the SDK paths described above and run `src\build-windows.ps1 -Viewer`,
+or set `SDL3_ROOT` too and run `./src/build-windows-cross.sh LLVM_MINGW_BIN viewer`. Put SDL3.dll and
+SDL3_ttf.dll beside it. Keep `eco-viewer.so`, `.dylib` or `.dll` beside `eco`.
 Use matching versions of the CLI, client daemon, server and helper.
 
 ```sh
@@ -951,10 +953,20 @@ bin/eco desktop stream --codec hevc --fps 60 | ffplay -fflags nobuffer -flags lo
 bin/eco desktop stream --codec mjpeg --fps 20 --quality 75 | ffplay -f mjpeg -
 ```
 
-The `view` window opens without an input channel. The `control` window starts with input grabbed.
-In that window **F12** releases or grabs keyboard and mouse. Losing focus
-releases input. **F8** sends the local text clipboard to the remote clipboard (128 KiB maximum).
-Then use the remote paste shortcut. Close the window to disconnect. One stream can run per host.
+One window lasts from connecting until the person closes it. When a session fails or ends, the window says why
+and offers **Retry** (Return), which starts all of it again, and **Close** (Escape). Closing it then exits with
+125, and closing it during the video with 0. If `eco-viewer` cannot load, `eco` says so on stderr, or in a
+message box when Windows started it without a console.
+
+The `view` window has no input channel. The `control` window opens one after the first picture. The local
+pointer stays visible and free. The keyboard, system shortcuts included, goes to the other computer while the
+window has the focus, and losing it releases held keys and buttons. **F8** sends the local text
+clipboard to the remote clipboard (128 KiB maximum). Then use the remote paste shortcut. A key that does not
+work there shows a note over the video. When control is refused or taken away the video goes on, and the
+window asks for control again every two seconds.
+
+One stream can run per host. A device that opens another one takes the place of its own, and other devices
+are refused until it ends.
 Input events use a stream of their own and one helper connection. Keys and mouse buttons
 held by that connection are released when it closes.
 
@@ -964,15 +976,20 @@ H.264 and HEVC take 100 to 200000 kbps and round image dimensions down to even n
 `--max-dim 0` requests native resolution. Choose a lower bitrate or resolution on slower links.
 Check the direct path with `eco --host NAME route` before opening the desktop.
 `stream` without video options retains concatenated JPEGs at 4 FPS, or 1 through 10 with positional
-FPS. Use `--codec mjpeg` to fall back to JPEG explicitly. Only JPEG takes `--quality`.
+FPS. Only JPEG takes `--quality`.
 
-Linux tries NVENC, VAAPI render nodes, then libx264 or libx265 in zero-latency mode. Windows
-uses Desktop Duplication with BitBlt fallback and tries NVENC, Media Foundation hardware and
-software encoders in that order. To force one encoder for diagnostics, set `ECO_VIDEO_ENCODER`
+`--codec` is where `view` and `control` start. When no encoder of the host gives that codec, the helper goes
+on to the other of H.264 and HEVC, and then to JPEG, and the viewer shows what arrives. A viewer that cannot
+decode it asks for JPEG by itself. `stream` never changes the codec of its output.
+
+Linux tries NVENC, VAAPI render nodes, then libx264 or libopenh264, or libx265, in software. Windows
+uses Desktop Duplication with BitBlt fallback and tries NVENC, Media Foundation in hardware, for H.264 also in
+software, and the same libraries when FFmpeg has them. To force one encoder for diagnostics, set `ECO_VIDEO_ENCODER`
 on the helper to its FFmpeg name, for example `libx264` or `hevc_nvenc`. macOS uses continuous
-ScreenCaptureKit and hardware VideoToolbox. Video uses zero B frames and a two-second keyframe
+ScreenCaptureKit and VideoToolbox, in hardware and then in software. Video uses zero B frames and a two-second keyframe
 interval. The viewer tries CUDA or VAAPI on Linux, D3D11VA or CUDA on Windows and VideoToolbox
-on macOS. Set `ECO_VIDEO_DECODER=software` on the viewer to force CPU decoding.
+on macOS, and goes on in software when that fails. Set `ECO_VIDEO_DECODER=software` on the viewer to
+force CPU decoding.
 
 On Linux and Windows the H.264 and HEVC helpers fingerprint the captured RGB image, including
 the cursor when requested. After a final delta to make loss detectable, repeated images skip
@@ -994,17 +1011,21 @@ reply holds 28 bytes of metadata (layout, monitor, format, sizes, bounds) and th
 `clipboard set` bodies use the command-argument path. `src/desktop_ipc.h` lists the limits, and
 `src/desktop_wire` holds the codecs, the coordinate math and the command line.
 
-Video is one stream. Each frame is an `Info` message with its size in 32 bits, and then its bytes in
+The helper may start when the owner first allows the screen, so the server waits up to 10 seconds for its
+endpoint. Only then does a call fail with `desktop helper not running`.
+
+Video is one stream. Each frame is an `Info` message with its size in 32 bits and its codec in 8, and then its bytes in
 `Stdout` messages. The client answers each whole frame with `Touch`, and the server takes no new picture
 while more frames are on their way than a round trip holds, so a slow path lowers the frame rate instead
 of adding delay. A lost datagram is sent again and no frame is skipped. An access unit can be up to
-4 MiB. Legacy JPEG requests keep their 256 KiB limit. H.264 and HEVC stdout is raw Annex B with
+4 MiB. Plain JPEG requests keep their 256 KiB limit. H.264 and HEVC stdout is raw Annex B with
 repeated parameter sets at keyframes.
 
 `Desktop_Control` opens with version 2 and action 14. Each subsequent `Input` message carries one
 validated pointer, wheel, key-down, key-up, release or clipboard action. Large clipboard messages
 can prefix the final `Input` with `Arguments` fragments. The server serializes helper requests
-without waiting for a remote round trip per event. The server checks Full PC access before
+without waiting for a remote round trip per event. An event that the helper cannot carry out comes back as
+`Info` with the reason, and the channel stays open. The server checks Full PC access before
 opening the control channel or accepting input, including fragmented clipboard writes.
 
 ## Capability grants
@@ -1086,7 +1107,7 @@ Cross-compile on macOS or Linux with a matching LLVM-MinGW UCRT toolchain.
 ```
 
 Both builds produce `bin/eco.exe`; `-Desktop` and the cross build's `desktop` argument produce
-the desktop helper `bin/eco-desktop.exe` instead. The cross build refuses an Odin whose Windows
+the desktop helper `bin/eco-desktop.exe` instead, and `-Viewer` and `viewer` produce `bin/eco-viewer.dll`. The cross build refuses an Odin whose Windows
 entry point is `main`, which receives arguments in the ANSI code page and mangles non-ASCII paths.
 
 #### Windows release ZIP
@@ -1150,6 +1171,7 @@ python3 -B src/terminal_bench.py      # POSIX, optional Neovim or Vim samples
 python3 -B src/desktop_test.py
 python3 -B src/desktop_x11_test.py   # needs Xvfb and ./src/build.sh desktop
 ./src/build.sh viewer
+python3 -B src/desktop_viewer_test.py  # a C compiler and FFmpeg with libx264 and libx265
 python3 -B src/desktop_stream_test.py  # Xvfb, FFmpeg and ffprobe
 ECO_VIDEO_ENCODER=libx264 ECO_VIDEO_DECODER=software python3 -B src/desktop_stream_test.py
 python3 -B src/bench.py --bulk-mib 8
@@ -1176,6 +1198,9 @@ both daemons. `src/pty_job_test.py` covers terminal jobs: interactive input, res
 reattaching after restarting both daemons, and plain-text snapshots of running and finished jobs.
 `src/desktop_test.py` drives every desktop command through eco to a fake helper and checks the
 exact helper requests, metadata, hostile helper replies and video under loss;
+`src/desktop_viewer_test.py` runs the viewer without a screen against a server and a helper that fails in every
+way: it checks what the window says, Retry, each codec and its fallback, control, and a link through the
+coordinator. Set `ECO_VIEWER_SHOTS` to a folder to keep a picture of each state.
 `src/desktop_x11_test.py` runs the real Linux helper under Xvfb with two RandR monitors and checks
 capture pixels, pointer mapping, clicks, drags, scrolling, keys, typing, clipboard and the layout
 serial against an X11 probe window. The streaming test drops a video datagram, checks that every

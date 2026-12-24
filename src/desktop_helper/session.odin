@@ -14,7 +14,7 @@ when ODIN_OS == .Windows {
 @(default_calling_convention="c")
 foreign desktop {
     eco_encoder_close :: proc(encoder: rawptr) ---
-    eco_encode_video :: proc(encoder: ^rawptr, rgb: [^]byte, sw, sh, w, h, codec, fps, kbps, force: c.int,
+    eco_encode_video :: proc(encoder: ^rawptr, rgb: [^]byte, sw, sh, w, h, codec, adapt, fps, kbps, force: c.int,
                              out: [^]byte, capacity: c.int) -> c.int ---
 }
 
@@ -43,7 +43,7 @@ video_plan :: proc(history: Video_History, v: dw.Video, rgb: []byte, width, heig
 
 video_request :: proc(helper: ^Helper, conn: ^Connection, request: []byte, out: ^[dynamic]byte) -> string {
     v, error := dw.decode_video(request)
-    if error != "" || v.codec == .Mjpeg || conn.control { return "invalid video request" }
+    if error != "" || conn.control { return "invalid video request" }
     if error = refresh_info(helper); error != "" { return error }
     m, lookup := dw.find_monitor(&helper.info, v.capture.monitor)
     if lookup != "" { return lookup }
@@ -61,20 +61,32 @@ video_request :: proc(helper: ^Helper, conn: ^Connection, request: []byte, out: 
         respond(out, true)
         return ""
     }
-    resize(&helper.encoded, dw.VIDEO_MAX+2)
-    size := eco_encode_video(&conn.encoder, raw_data(helper.rgb), c.int(sw), c.int(sh), c.int(w), c.int(h),
-                             c.int(v.codec), c.int(v.fps), c.int(v.bitrate), c.int(force),
-                             raw_data(helper.encoded), c.int(len(helper.encoded)))
-    if size <= 2 {
-        conn.video = {}
-        return "no low-latency encoder for this size and codec; try --codec mjpeg"
+    jpeg := v.codec == .Mjpeg || conn.jpeg
+    key := true
+    if !jpeg {
+        resize(&helper.encoded, dw.VIDEO_MAX+2)
+        size := eco_encode_video(&conn.encoder, raw_data(helper.rgb), c.int(sw), c.int(sh), c.int(w), c.int(h),
+                                 c.int(v.codec), c.int(v.adapt), c.int(v.fps), c.int(v.bitrate), c.int(force),
+                                 raw_data(helper.encoded), c.int(len(helper.encoded)))
+        if size > 2 {
+            key = helper.encoded[1] == dw.VIDEO_KEY
+            respond(out, true, helper.encoded[:size])
+        } else if v.adapt {
+            conn.jpeg, jpeg = true, true
+        } else {
+            conn.video = {}
+            return "no encoder for this codec and size; try --codec mjpeg"
+        }
     }
-    // One trailing delta lets a receiver detect loss of the last change before idle.
-    key := helper.encoded[1] == dw.VIDEO_KEY
+    if jpeg {
+        image, failure := encode_image(helper, helper.rgb[:], sw, sh, w, h, v.capture)
+        if failure != "" { return failure }
+        respond(out, true, []byte{byte(dw.Codec.Mjpeg), dw.VIDEO_KEY}, image)
+    }
     if key { conn.video.last_key = now }
-    conn.video.repeated = !key && frame == conn.video.previous
+    // One trailing delta lets a receiver detect loss of the last change before idle.
+    conn.video.repeated = (jpeg || !key) && frame == conn.video.previous
     conn.video.previous = frame
-    respond(out, true, helper.encoded[:size])
     return ""
 }
 

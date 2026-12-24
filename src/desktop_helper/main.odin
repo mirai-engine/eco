@@ -44,6 +44,7 @@ Connection :: struct {
     sent: int,
     encoder: rawptr,
     video: Video_History,
+    jpeg: bool, // no encoder here gives the codec it asked for, nor another
     control: bool,
     held: [64]Held_Key,
     buttons: bit_set[dw.Button],

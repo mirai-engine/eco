@@ -6,13 +6,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "desktop_media.h"
 
 typedef struct {
     AVCodecContext *context;
     AVFrame *cpu, *gpu;
     AVPacket *packet;
     struct SwsContext *scale;
-    int source_w, source_h, codec, fps, kbps;
+    int source_w, source_h, asked, codec, fps, kbps;
     int64_t pts;
 } Encoder;
 
@@ -42,7 +43,7 @@ static int va_frames(AVCodecContext *c, const char *path) {
 }
 
 static Encoder *open_encoder(int sw, int sh, int w, int h, int codec, int fps, int kbps,
-                            const char *name, const char *device) {
+                             const char *name, const char *device, int hardware) {
     const AVCodec *implementation = avcodec_find_encoder_by_name(name);
     if (!implementation) return NULL;
     Encoder *e = calloc(1, sizeof(*e));
@@ -79,9 +80,11 @@ static Encoder *open_encoder(int sw, int sh, int w, int h, int codec, int fps, i
 #ifdef _WIN32
     } else if (strstr(name, "_mf")) {
         c->pix_fmt = AV_PIX_FMT_NV12;
-        av_opt_set(c->priv_data, "hw_encoding", "1", 0);
+        av_opt_set(c->priv_data, "hw_encoding", hardware ? "1" : "0", 0);
         av_opt_set(c->priv_data, "scenario", "displayremoting", 0);
 #endif
+    } else if (strstr(name, "openh264")) {
+        av_opt_set(c->priv_data, "allow_skip_frames", "0", 0);
     } else {
         c->thread_count = 4;
         av_opt_set(c->priv_data, "preset", "ultrafast", 0);
@@ -92,6 +95,7 @@ static Encoder *open_encoder(int sw, int sh, int w, int h, int codec, int fps, i
                        "repeat-headers=1:open-gop=0:log-level=error:pools=4:frame-threads=1", 0);
         else av_opt_set(c->priv_data, "x264-params", "repeat-headers=1:annexb=1", 0);
     }
+    (void)hardware;
     if (avcodec_open2(c, implementation, NULL) < 0) goto fail;
     e->cpu->width = w;
     e->cpu->height = h;
@@ -121,13 +125,21 @@ static int encode(Encoder *e, const uint8_t *rgb, int force, uint8_t *out, int c
             av_hwframe_transfer_data(e->gpu, frame, 0) < 0) return -1;
         frame = e->gpu;
     }
-    frame->pts = e->pts++;
-    frame->pict_type = force ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     AVPacket *p = e->packet;
-    if (avcodec_send_frame(c, frame) < 0 || avcodec_receive_packet(c, p) < 0) return -1;
+    // Some encoders keep the first frames. The picture goes again until one comes out, or the keyframe asked for.
+    for (int i = 0; ; ++i) {
+        if (i == 8) return -1;
+        frame->pts = e->pts++;
+        frame->pict_type = force ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+        if (avcodec_send_frame(c, frame) < 0) return -1;
+        int result = avcodec_receive_packet(c, p);
+        if (result == AVERROR(EAGAIN)) continue;
+        if (result < 0) return -1;
+        if (!force || p->flags & AV_PKT_FLAG_KEY) break;
+        av_packet_unref(p);
+    }
     int n = p->size;
-    if (n < 4 || n > capacity - 2 || (force && !(p->flags & AV_PKT_FLAG_KEY)) ||
-        p->data[0] || p->data[1] || (p->data[2] != 1 && (p->data[2] || p->data[3] != 1))) {
+    if (n < 4 || n > capacity - 2 || p->data[0] || p->data[1] || (p->data[2] != 1 && (p->data[2] || p->data[3] != 1))) {
         av_packet_unref(p);
         return -1;
     }
@@ -138,35 +150,55 @@ static int encode(Encoder *e, const uint8_t *rgb, int force, uint8_t *out, int c
     return n + 2;
 }
 
-int eco_encode_video(Encoder **slot, const uint8_t *rgb, int sw, int sh, int w, int h,
-                     int codec, int fps, int kbps, int force, uint8_t *out, int capacity) {
+// The encoders of a codec, best first. "=" before a name is the same encoder without the hardware.
+static const char *const h264[] = {
+    "h264_nvenc",
+#ifdef _WIN32
+    "h264_mf", "=h264_mf",
+#else
+    "h264_vaapi",
+#endif
+    "libx264", "libopenh264", NULL};
+static const char *const hevc[] = {
+    "hevc_nvenc",
+#ifdef _WIN32
+    "hevc_mf",
+#else
+    "hevc_vaapi",
+#endif
+    "libx265", NULL};
+
+// Encodes with the codec asked for, or with adapt in the other one when nothing here encodes the first.
+// Returns the size with two bytes before the picture, its codec and whether it is a keyframe, or -1.
+int eco_encode_video(Encoder **slot, const uint8_t *rgb, int sw, int sh, int w, int h, int codec,
+                     int adapt, int fps, int kbps, int force, uint8_t *out, int capacity) {
+    if (!eco_media()) return -1;
     Encoder *e = *slot;
     if (e && e->source_w == sw && e->source_h == sh && e->context->width == w &&
-        e->context->height == h && e->codec == codec && e->fps == fps && e->kbps == kbps) {
+        e->context->height == h && e->asked == codec && e->fps == fps && e->kbps == kbps) {
         int n = encode(e, rgb, force, out, capacity);
         if (n > 0) return n;
     }
     eco_encoder_close(e);
     *slot = NULL;
     const char *choice = getenv("ECO_VIDEO_ENCODER");
-    const char *names[] = {codec == 2 ? "h264_nvenc" : "hevc_nvenc",
-#ifdef _WIN32
-                           codec == 2 ? "h264_mf" : "hevc_mf",
-#else
-                           codec == 2 ? "h264_vaapi" : "hevc_vaapi",
-#endif
-                           codec == 2 ? "libx264" : "libx265"};
-    for (int i = 0; i < 3; ++i) {
-        if (choice && *choice && strcmp(choice, names[i])) continue;
-        int va = strstr(names[i], "vaapi") != NULL;
-        for (int j = 0; j < (va ? 4 : 1); ++j) {
-            char path[48];
-            snprintf(path, sizeof(path), "/dev/dri/renderD%d", 128 + j);
-            e = open_encoder(sw, sh, w, h, codec, fps, kbps, names[i], va ? path : NULL);
-            if (!e) continue;
-            int n = encode(e, rgb, 1, out, capacity);
-            if (n > 0) { *slot = e; return n; }
-            eco_encoder_close(e);
+    for (int k = 0; k <= !!adapt; ++k) {
+        int kind = k ? 5 - codec : codec; // 2 is H.264 and 3 HEVC
+        for (const char *const *names = kind == 2 ? h264 : hevc; *names; ++names) {
+            int hardware = **names != '=';
+            const char *name = *names + !hardware;
+            if (choice && *choice && strcmp(choice, name)) continue;
+            int va = strstr(name, "vaapi") != NULL;
+            for (int j = 0; j < (va ? 4 : 1); ++j) {
+                char path[48];
+                snprintf(path, sizeof(path), "/dev/dri/renderD%d", 128 + j);
+                e = open_encoder(sw, sh, w, h, kind, fps, kbps, name, va ? path : NULL, hardware);
+                if (!e) continue;
+                e->asked = codec;
+                int n = encode(e, rgb, 1, out, capacity);
+                if (n > 0) { *slot = e; return n; }
+                eco_encoder_close(e);
+            }
         }
     }
     return -1;

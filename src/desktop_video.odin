@@ -12,8 +12,10 @@ video_has_room :: proc(stream: ^Stream, desktop: ^Desktop_Call) -> bool {
     return desktop.sent-desktop.shown < 2+int(stats.rtt/time.duration_seconds(desktop.interval))
 }
 
-valid_video_response :: proc(codec: dw.Codec, response: []byte) -> bool {
-    if len(response) < 7 || response[1] != byte(codec) || response[2] > dw.VIDEO_KEY { return false }
+valid_video_response :: proc(video: dw.Video, response: []byte) -> bool {
+    if len(response) < 7 || response[1] < byte(min(dw.Codec)) || response[1] > byte(max(dw.Codec)) ||
+       response[1] != byte(video.codec) && !video.adapt || response[2] > dw.VIDEO_KEY { return false }
     b := response[3:]
+    if dw.Codec(response[1]) == .Mjpeg { return b[0] == 0xff && b[1] == 0xd8 }
     return b[0] == 0 && b[1] == 0 && (b[2] == 1 || (b[2] == 0 && b[3] == 1 && len(b) > 4))
 }
