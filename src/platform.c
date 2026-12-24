@@ -493,8 +493,8 @@ static void scoped_exec(char *const args[], int scope, int allow_gpu, int allow_
     int n = snprintf(profile, sizeof(profile),
         "(version 1)(deny default)"
         "(allow process-fork sysctl-read)(allow signal (target self))"
-        // dyld opens the root directory and /bin/sh reads the system shell selector.
-        "(allow file-read* (literal \"/\" \"/private/var/select/sh\"))"
+        // dyld opens the root directory, /bin/sh reads the shell selector, and xcode-select reads developer_dir.
+        "(allow file-read* (literal \"/\" \"/private/var/select/sh\" \"/private/var/select/developer_dir\"))"
         "(allow file-read-metadata (literal \"/var\"))"
         // "cd" of /bin/sh and git ask for every directory above. This tells that they exist, not what they hold.
         "(allow file-read-metadata (path-ancestors (param \"ROOT\")))"
