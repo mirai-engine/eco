@@ -69,6 +69,7 @@ App :: struct {
     confirm_name: string,
     confirm_since: u64, // until it takes clicks
     copied: string,
+    slides: map[string]Slide, // the levels on screen, by device and folder
     copied_until: u64,
     naming_folder: bool,
     folder_name, browse_for, browse_name, browse_ask: string,

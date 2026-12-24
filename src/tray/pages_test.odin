@@ -29,7 +29,7 @@ offers :: proc(t: ^testing.T) {
     o.share, o.rights = "docs", 2
     g, ok = offer_grant(&o)
     testing.expect(t, ok && g == {kind = .Share, what = "docs", mask = eco.CAP_READ|eco.CAP_WRITE|eco.CAP_RUN})
-    testing.expect_value(t, invite_summary(g), "docs, edit and run")
+    testing.expect_value(t, invite_summary(g), "docs, run")
     // The network is for programs, and off until the owner turns it on.
     o.network = true
     g, _ = offer_grant(&o)

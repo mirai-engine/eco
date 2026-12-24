@@ -2,12 +2,13 @@ package tray
 
 import "core:math"
 
-Glyph :: enum {None, Back, Down, Up, Tick, Pencil, Eye, Pointer, Folder, Spark, Terminal, Plus, Cross, Gear, Power, Warn, Sliders}
+Glyph :: enum {None, Computer, Back, Down, Up, Tick, Pencil, Eye, Pointer, Folder, Spark, Terminal, Plus, Cross, Gear, Power, Warn, Sliders}
 
 // Lines on a grid of 16, as in the reference.
 @(rodata, private = "file")
 glyph_lines := [Glyph][][]Point{
     .None = {},
+    .Computer = {{{3, 2.8}, {13, 2.8}, {14.2, 4}, {14.2, 10}, {13, 11.2}, {3, 11.2}, {1.8, 10}, {1.8, 4}, {3, 2.8}}, {{5.5, 13.6}, {10.5, 13.6}}},
     .Back = {{{10, 3}, {5, 8}, {10, 13}}},
     .Down = {{{3.5, 6}, {8, 10.5}, {12.5, 6}}},
     .Up = {{{3.5, 10}, {8, 5.5}, {12.5, 10}}},

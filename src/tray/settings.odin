@@ -6,9 +6,13 @@ import "core:strings"
 import s "vendor:sdl3"
 import eco ".."
 
-draw_logo :: proc(a: ^App) {
-    logo := s.FRect{px(a, 13), px(a, 10), px(a, 78), px(a, 28)}
-    _ = s.RenderTexture(a.renderer, a.icon.logo, nil, &logo)
+// Over the list only its mark, before the title.
+draw_logo :: proc(a: ^App, list: bool) {
+    logo, mark := s.FRect{px(a, 13), px(a, 10), px(a, 78), px(a, 28)}, s.FRect{0, 0, f32(a.icon.logo.w)*0.36, f32(a.icon.logo.h)}
+    if !list { _ = s.RenderTexture(a.renderer, a.icon.logo, nil, &logo); return }
+    logo.w *= 0.36
+    _ = s.RenderTexture(a.renderer, a.icon.logo, &mark, &logo)
+    text(a, {48, 0, 120, HEADER}, "Devices", ink, .Title)
 }
 
 draw :: proc(a: ^App) {

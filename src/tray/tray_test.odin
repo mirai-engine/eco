@@ -140,6 +140,12 @@ access_of_a_device :: proc(t: ^testing.T) {
     a.status, _ = parse_status("running\tRun\nonce\t"+KEY+"\t--pc\n")
     r = device_access(&a, KEY)
     testing.expect(t, r.full && r.full_once && r.screen == .Watch)
+    testing.expect(t, uses_here(&a, &Device{key = KEY}) == {items = {0 = {.Terminal, "Full access", true}}, count = 1, known = true})
+    // Running does not say that it can be edited, and choosing Run or Edit then gives more.
+    a.policy.rules[0].mask = eco.CAP_READ|eco.CAP_RUN
+    a.status, _ = parse_status("running\tRun\n")
+    testing.expect_value(t, level_name(eco.CAP_READ|eco.CAP_RUN), "Read and run")
+    for level in 0..<3 { testing.expect_value(t, widens(&a, {kind = .Folder, key = KEY, value = "work", index = level}), level > 0) }
     // The network goes with programs, and survives only while they do.
     network := level_mask(2, 0) | eco.CAP_NET
     testing.expect(t, level_mask(2, network) == network && level_mask(1, network) == eco.CAP_READ|eco.CAP_WRITE)
@@ -221,6 +227,27 @@ remote_permissions :: proc(t: ^testing.T) {
     testing.expect(t, r.view && !r.control && r.agents == "" && len(r.folders) == 1 && folder_level(r.folders[0].rights) == 1)
     r = parse_allowed("")
     testing.expect(t, !r.view && len(r.folders) == 0)
+}
+
+// The list keeps what a computer said last in this run, and says nothing for one that never answered.
+@(test)
+what_the_list_says :: proc(t: ^testing.T) {
+    context.allocator = context.temp_allocator
+    a: App
+    d := Device{name = "casa", host = "casa"}
+    set_remote(&a, "casa", "", "Cannot reach casa.", false, 0)
+    testing.expect(t, uses_there(&a, &d) == {} && uses_here(&a, &d) == {})
+    set_remote(&a, "casa", "", "", true, 0)
+    testing.expect(t, uses_there(&a, &d) == {known = true})
+    all := Uses{{{.Pointer, "Control screen", false}, {.Folder, "2 folders", false}, {.Spark, "AI accounts", false}}, 3, true}
+    set_remote(&a, "casa", "--control\tvc\ndocs\tr\nwork\trwx\n--agents\tcodex\tdocs\n", "", true, 0)
+    testing.expect_value(t, uses_there(&a, &d), all)
+    set_remote(&a, "casa", "", "Cannot reach casa.", false, 0)
+    testing.expect(t, uses_there(&a, &d) == all && !online(&a, &d))
+    set_remote(&a, "casa", "", "casa no longer knows this computer. Pair again.", false, 0)
+    testing.expect(t, uses_there(&a, &d) == {})
+    set_remote(&a, "casa", "docs\tr\n", "", true, 0)
+    testing.expect_value(t, uses_there(&a, &d).items[0].label, "docs")
 }
 
 @(test)

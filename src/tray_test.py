@@ -221,8 +221,8 @@ def main():
         assert f"once\t{key}\t--watch" in eco("control", "status")
         assert f"peer\t{key}\tguest\tnone" in eco("access", "list")
 
-        # The page of the device: the second one of the list, under the heading of the icons.
-        ui.click(left+300, top+48+4+20+3+40+20)
+        # The page of the device: the second one of the list, under the headings.
+        ui.click(left+300, top+48+4+24+3+46+23)
         rows = top+48+26+3+20
         control = (left+600-60, rows)
         wait(lambda: ui.pixel(left+600-22, control[1]) & 0xffffff == card)

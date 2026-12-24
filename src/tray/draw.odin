@@ -339,6 +339,39 @@ segment_left :: proc(p: ^Pane, right: ^int, y: int, labels: []string, selected: 
     right^ -= GAP
 }
 
+// Levels that include the ones before fill from the left. One that is held without those before it stands alone.
+LEVEL_W :: 58
+LEVEL_TIME :: 160 // ms
+Slide :: struct {from, to: f32, since: u64}
+
+level_left :: proc(a: ^App, right: ^int, y: int, id: string, mask: u8, intent: Intent) {
+    right^ -= 3*LEVEL_W
+    x := right^
+    fill(a, {x, y-H/2, 3*LEVEL_W, H}, control_bg, R)
+    held := [3]bool{mask & eco.CAP_READ != 0, mask & eco.CAP_WRITE != 0, mask & eco.CAP_RUN != 0}
+    n := 0
+    for n < 3 && held[n] { n += 1 }
+    if id not_in a.slides { a.slides[strings.clone(id)] = {to = f32(n)} }
+    slide, now := &a.slides[id], s.GetTicks()
+    at :: proc(v: Slide, now: u64) -> f32 {
+        left := 1-min(1, f32(now-v.since)/LEVEL_TIME)
+        return v.to+(v.from-v.to)*left*left
+    }
+    if slide.to != f32(n) { slide^ = {at(slide^, now), f32(n), now} }
+    full := at(slide^, now)
+    if now-slide.since < LEVEL_TIME { a.dirty = true }
+    fill(a, {x, y-H/2, int(full*LEVEL_W+0.5), H}, chosen_bg, R)
+    labels := folder_labels
+    for label, i in labels {
+        part, intent, on := Box{x+i*LEVEL_W, y-H/2, LEVEL_W, H}, intent, clamp(full-f32(i), 0, 1)
+        intent.index = i
+        hover := hit_area(a, {part.x, part.y-2, part.w, part.h+4}, intent)
+        if i >= n && held[i] { fill(a, part, chosen_bg, R); on = 1 }
+        text(a, part, label, mix(chosen, ink if hover else 0xa1b7b6, on), .Small, true)
+    }
+    right^ -= GAP
+}
+
 toggle_left :: proc(p: ^Pane, right: ^int, y: int, on: bool) {
     fill(p, {right^-30, y-9, 30, 18}, accent if on else switch_off, 9)
     fill(p, {right^-(15 if on else 27), y-6, 12, 12}, bg if on else ink, 6)

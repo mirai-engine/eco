@@ -7,7 +7,7 @@ import "core:strings"
 import s "vendor:sdl3"
 import eco ".."
 
-Remote_Cache :: struct {text, error: string, known, ok: bool, next: u64}
+Remote_Cache :: struct {text, error: string, known, ok, seen: bool, next: u64}
 Allowed :: struct {
     full, control, view: bool,
     agents, agents_folder: string,
@@ -62,6 +62,10 @@ plain_error :: proc(output, name: string) -> string {
 set_remote :: proc(a: ^App, host, text, error: string, ok: bool, next: u64) {
     if host not_in a.remote_cache { a.remote_cache[strings.clone(host)] = {} }
     r := &a.remote_cache[host]
+    text := text
+    // What it allowed stays known while it is away, but not once it forgot this computer.
+    r.seen = ok || r.seen && !strings.contains(error, "Pair again")
+    if !ok && r.seen { text = r.text }
     if !r.known || r.ok != ok || r.text != text || r.error != error { a.dirty = true }
     // What was said about the old answer is over.
     if r.known && r.text != text && a.note_device == host { replace(&a.note, "") }
@@ -234,13 +238,12 @@ remote_card :: proc(a: ^App, y0: int, d: ^Device) -> int {
             text(a, {L, y, right-L, SUB}, refused, muted)
             y += SUB
         }
-        labels := folder_labels
         for f in r.folders {
             right = a.width-X
             if f.rights & eco.CAP_RUN != 0 { button_left(a, &right, y+SUB/2, "Terminal", {kind = .Shell, key = host, value = f.name}) }
             command := fmt.tprintf("eco --host %s --share %s list .", host, f.name)
             copy_left(a, &right, y+SUB/2, "Copy command", command, {kind = .Copy, value = command})
-            note_left(a, &right, y+SUB/2, labels[folder_level(f.rights)], muted)
+            note_left(a, &right, y+SUB/2, level_name(f.rights), muted)
             text(a, {L, y, right-L, SUB}, f.name)
             y += SUB
         }

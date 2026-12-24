@@ -125,7 +125,7 @@ Este paso no hace falta si el dueño de la otra PC ya usó `agents allow` sin `-
 
 1. **En la Mac**, abrí **casa**, tocá **Ask** en **Its AI accounts** y elegí la carpeta que sus agentes pueden leer, o
    **Choose from this Mac** para otra. Eco le pone el nombre de la carpeta (`mirai`), se la comparte a casa y manda la solicitud.
-2. **En la Mac**, la carpeta queda arriba en **Read**, que alcanza para probar. Elegí **Edit and run** para que editen y
+2. **En la Mac**, la carpeta queda arriba en **Read**, que alcanza para probar. Elegí **Run** para que editen y
    corran tests. También podés ejecutar `eco --host casa --share mirai agents request`. La cruz cancela la espera.
 3. **En la otra PC** aparece sola una ventana. Elegí **Codex**, **Claude Code** o **Antigravity** en cualquier
    combinación y después **Allow once**, **Always allow** o **Deny**. Las cuotas no se comparten, salvo que

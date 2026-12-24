@@ -460,15 +460,17 @@ the old file to `NAME.old-TIME` and goes on. After a clean policy the paired dev
 
 ### What a device may do
 
-The list shows each device with a dot, green while it is connected, and icons for what it may do here: screen, folders,
-AI accounts or full access, under **Access to this Mac** (or PC, or computer). Amber means only once. Below are the commands of other devices that still run here, in all
-peer and share namespaces under `ECO_JOBS` (default `ECO_HOME/jobs`). **Stop** requests cancellation using the same marker
+The list shows each computer, green while it is connected, with two columns. **They can use here** is what it may do on this
+computer: screen, folders, AI accounts or full access. **You can use there** is what it lets you do. Amber means only once.
+While the other computer is away its last answer stays, and the cell is empty if it never answered.
+
+Below are the commands of other devices that still run here, in all peer and share namespaces under `ECO_JOBS` (default `ECO_HOME/jobs`). **Stop** requests cancellation using the same marker
 as `eco kill`. Open a device to change what it may do:
 
 | | |
 | --- | --- |
 | Screen | **None**, **Watch** or **Control**. It applies at once, also to a session that is open. |
-| Folders | **Add folder** offers the folders already shared and any other of this computer. Each one is **Read**, **Edit** or **Edit and run**. **Network** appears with the last one. Turn it on to let those programs [connect to other computers](#network-of-scoped-commands). |
+| Folders | **Add folder** offers the folders already shared and any other of this computer. Each one is **Read**, **Edit** or **Run**, and each level includes the ones before it. A folder that got `rx` from the command line shows a gap in **Edit**. **Network** appears with **Run**. Turn it on to let those programs [connect to other computers](#network-of-scoped-commands). |
 | Use my AI accounts | Codex, Claude Code and Antigravity, on any folder of that device. It does not see your limits until you turn on **Share my usage limits**. |
 | Full access: screen, files and terminal | Everything that your user can do. The rows of the screen and the folders go away, and come back with their values when you turn it off. |
 
@@ -502,7 +504,7 @@ The same page has a second card, with what the other computer lets you do. What 
 the cross takes the question back. **Said no** or **No answer** appears in the row that you asked. **Copy command** copies a
 command for a terminal: `eco --host casa --share Photos list .` for a folder, and `eco --host casa agents` for the AI
 accounts when T3 Code is not on this computer. **Ask** for the AI accounts first asks for the folder of yours that its
-agents can read, and gives it to that computer as **Read**. Choose **Edit** or **Edit and run** in the card above if they need it.
+agents can read, and gives it to that computer as **Read**. Choose **Edit** or **Run** in the card above if they need it.
 
 ### Invite a friend
 
@@ -597,7 +599,7 @@ eco access screen "$GUEST_KEY" control
 eco access screen "$GUEST_KEY" none
 ```
 
-**Watch** and **Control** open the screen, **Terminal** a shell in a folder with **Edit and run**, and **Open** one with
+**Watch** and **Control** open the screen, **Terminal** a shell in a folder with **Run**, and **Open** one with
 full access. `eco --host NAME --pc permissions` prints everything the owner allows. `eco use --default`,
 `eco host scope NAME SHARE` and `eco use NAME/SHARE` choose where commands go. Use Ctrl+] to detach from a terminal
 and `eco --host NAME attach ID` to resume.

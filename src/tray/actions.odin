@@ -81,7 +81,7 @@ widens :: proc(a: ^App, i: Intent) -> bool {
     case .Full, .Accounts: return i.index == 1
     case .Provider: return i.index == 3 && r.agents.no_usage || i.index < 3 && provider_mask(r.agents) & (1<<uint(i.index)) == 0
     case .Folder:
-        for f in r.folders { if f.name == i.value { return i.index > folder_level(f.mask) || f.once } }
+        for f in r.folders { if f.name == i.value { return f.once || level_mask(i.index, f.mask) &~ f.mask != 0 } }
         return true
     case .Network:
         for f in r.folders { if f.name == i.value { return f.mask & eco.CAP_NET == 0 } }

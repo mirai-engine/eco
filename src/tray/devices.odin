@@ -10,11 +10,17 @@ LIMITS_LABEL :: "Share my usage limits"
 CHOOSE :: "Choose from "+THIS
 
 screen_labels :: [?]string{"None", "Watch", "Control"}
-folder_labels :: [?]string{"Read", "Edit", "Edit and run"}
+folder_labels :: [?]string{"Read", "Edit", "Run"}
 folder_masks :: [?]u8{eco.CAP_READ, eco.CAP_READ|eco.CAP_WRITE, eco.CAP_READ|eco.CAP_WRITE|eco.CAP_RUN}
 provider_labels :: [?]string{"Codex", "Claude Code", "Antigravity"}
 
 folder_level :: proc(mask: u8) -> int { return 2 if mask & eco.CAP_RUN != 0 else (1 if mask & eco.CAP_WRITE != 0 else 0) }
+
+// Run includes the rest, unless the owner took writing away from a terminal.
+level_name :: proc(mask: u8) -> string {
+    labels := folder_labels
+    return "Read and run" if mask & (eco.CAP_RUN|eco.CAP_WRITE) == eco.CAP_RUN else labels[folder_level(mask)]
+}
 
 // The rest of the rights belong to programs, and go with them.
 level_mask :: proc(level: int, old: u8) -> u8 {
@@ -64,7 +70,10 @@ online :: proc(a: ^App, d: ^Device) -> bool {
 
 // Where one page goes back from, or the logo.
 header :: proc(a: ^App, title := "", color: u32 = 0) {
-    if title == "" { draw_logo(a); return }
+    if title == "" {
+        draw_logo(a, len(a.devices) > 0 && a.broken == "")
+        return
+    }
     hover := hit_area(a, {8, 6, 32, HEADER-12}, {kind = .Page})
     if hover { fill(a, {12, HEADER/2-H/2, H, H}, control_bg, R) }
     icon(a, .Back, 17, HEADER/2, ink if hover else muted)
@@ -85,49 +94,106 @@ devices_page :: proc(a: ^App, y0: int) -> int {
         button(a, {x+pair+8, y+122, invite, H}, "Invite a friend", {kind = .Page, index = int(Page.Invite)})
         y += 170
     } else {
-        some := false
-        for &d in a.devices {
-            if d.key == "" { continue }
-            r := device_access(a, d.key)
-            some ||= r.full || r.agents != {} || r.screen != .None || len(r.folders) > 0
-        }
-        if some {
-            right := a.width-X
-            note_left(a, &right, y+7, "Access to "+THIS, muted)
-            y += 20
-        }
-        fill(a, {M, y, a.width-2*M, len(a.devices)*ROW+2*PAD}, card, CARD_R)
-        for &d, i in a.devices { device_row(a, y+PAD+i*ROW, &d, i == 0) }
-        y += len(a.devices)*ROW+2*PAD+GAP
+        y = device_list(a, y)
     }
     y = invite_rows(a, y)
     return job_rows(a, y)
 }
 
-device_row :: proc(a: ^App, y: int, d: ^Device, first: bool) {
-    if hit_area(a, {M, y, a.width-2*M, ROW}, {kind = .Device, key = device_id(d)}) { fill(a, {M+4, y+2, a.width-2*M-8, ROW-4}, control_bg, R) }
-    else if !first { rule(a, y) }
-    dot(a, X+3, y+ROW/2, 3, accent if online(a, d) else switch_off)
-    right := a.width-X
-    if d.key != "" {
-        mark :: proc(a: ^App, right: ^int, y: int, glyph: Glyph, once: bool, count := "") {
-            color: u32 = warn if once else accent
-            if count != "" { note_left(a, right, y, count, color); right^ += GAP-5 }
-            icon(a, glyph, right^-ICON, y, color)
-            right^ -= ICON+14
-        }
-        r := device_access(a, d.key)
-        middle := y+ROW/2
-        if r.full { mark(a, &right, middle, .Terminal, r.full_once) }
-        if r.agents != {} { mark(a, &right, middle, .Spark, r.agents_once) }
-        if !r.full && len(r.folders) > 0 {
+LIST_ROW :: 46
+LIST_LINE :: 17
+LIST_GAP :: 14
+LIST_HEAD :: 24
+
+// What a computer may do on another one. A row is as high as its lines need.
+Use :: struct {glyph: Glyph, label: string, once: bool}
+Uses :: struct {items: [3]Use, count: int, known: bool}
+
+uses :: proc(full, full_once: bool, screen: eco.Screen, screen_once: bool, folders: []Folder, agents, agents_once: bool) -> (r: Uses) {
+    add :: proc(r: ^Uses, use: Use) { r.items[r.count] = use; r.count += 1 }
+    r.known = true
+    if full { add(&r, {.Terminal, "Full access", full_once}) }
+    else {
+        if screen != .None { add(&r, {.Pointer if screen == .Control else .Eye, "Control screen" if screen == .Control else "Watch screen", screen_once}) }
+        if len(folders) > 0 {
             once := true
-            for f in r.folders { once &&= f.once }
-            mark(a, &right, middle, .Folder, once, fmt.tprintf("%d", len(r.folders)))
+            for f in folders { once &&= f.once }
+            add(&r, {.Folder, folders[0].name if len(folders) == 1 else fmt.tprintf("%d folders", len(folders)), once})
         }
-        if !r.full && r.screen != .None { mark(a, &right, middle, .Pointer if r.screen == .Control else .Eye, r.screen_once) }
     }
-    text(a, {X+16, y, right-X-16, ROW}, d.name)
+    if agents { add(&r, {.Spark, "AI accounts", agents_once}) }
+    return
+}
+
+uses_here :: proc(a: ^App, d: ^Device) -> Uses {
+    if d.key == "" { return {} }
+    r := device_access(a, d.key)
+    return uses(r.full, r.full_once, r.screen, r.screen_once, r.folders[:], r.agents != {}, r.agents_once)
+}
+
+// The last answer of this run counts while the other computer is away. Without one there is nothing to say.
+uses_there :: proc(a: ^App, d: ^Device) -> Uses {
+    cached := a.remote_cache[d.host] if d.host != "" else {}
+    if !cached.seen { return {} }
+    r := parse_allowed(cached.text)
+    folders := make([dynamic]Folder, context.temp_allocator)
+    for f in r.folders { append(&folders, Folder{name = f.name}) }
+    return uses(r.full, false, .Control if r.control else (.Watch if r.view else .None), false, folders[:], r.agents != "", false)
+}
+
+// Where the columns of the list start, and how wide the last two are.
+list_columns :: proc(a: ^App) -> (here, there, w: int) {
+    w = (a.width-2*X-2*LIST_GAP)*100/305
+    there = a.width-X-w
+    return there-LIST_GAP-w, there, w
+}
+
+device_list :: proc(a: ^App, y0: int) -> int {
+    here, there, w := list_columns(a)
+    rows := make([][2]Uses, len(a.devices), context.temp_allocator)
+    height := 2*PAD
+    tall :: proc(row: [2]Uses) -> int { return max(LIST_ROW, max(row[0].count, row[1].count)*LIST_LINE+10) }
+    for &d, i in a.devices { rows[i] = {uses_here(a, &d), uses_there(a, &d)}; height += tall(rows[i]) }
+    end, clip := y0+LIST_HEAD+height, a.clip
+    // The headings stay while their rows go by.
+    head := min(max(y0, clip.y+4), end-LIST_HEAD)
+    text(a, {here, head, w, 18}, "They can use here", muted, .Small)
+    text(a, {there, head, w, 18}, "You can use there", muted, .Small)
+    top := max(clip.y, head+LIST_HEAD-2)
+    set_clip(a, {clip.x, top, clip.w, clip.y+clip.h-top})
+    y := y0+LIST_HEAD
+    fill(a, {M, y, a.width-2*M, height}, card, CARD_R)
+    y += PAD
+    for &d, i in a.devices { device_row(a, y, tall(rows[i]), &d, rows[i], i == 0); y += tall(rows[i]) }
+    set_clip(a, clip)
+    return end+GAP
+}
+
+device_row :: proc(a: ^App, y, h: int, d: ^Device, row: [2]Uses, first: bool) {
+    under: u32 = card
+    if hit_area(a, {M, y, a.width-2*M, h}, {kind = .Device, key = device_id(d)}) {
+        under = control_bg
+        fill(a, {M+4, y+2, a.width-2*M-8, h-4}, under, R)
+    } else if !first { rule(a, y) }
+    here, there, w := list_columns(a)
+    up, middle := online(a, d), y+h/2
+    icon(a, .Computer, X, middle, ink if up else muted, 20)
+    dot(a, X+18, middle+6, 5, under)
+    dot(a, X+18, middle+6, 3, accent if up else switch_off)
+    name := Box{X+31, middle-17, here-LIST_GAP-X-31, 18}
+    text(a, name, d.name)
+    waits := !up && d.host != "" && !a.remote_cache[d.host].known
+    text(a, {name.x, middle, name.w, 16}, "Online" if up else ("Connecting…" if waits else "Offline"), muted, .Small)
+    for i in 0..<2 {
+        cell := row[i]
+        x := there if i == 1 else here
+        if cell.known && cell.count == 0 { text(a, {x, middle-LIST_LINE/2, w, LIST_LINE}, "Nothing", 0x7d9392, .Small) }
+        for use, j in cell.items[:cell.count] {
+            line := middle-cell.count*LIST_LINE/2+j*LIST_LINE
+            icon(a, use.glyph, x, line+LIST_LINE/2, warn if use.once else accent, 13)
+            text(a, {x+19, line, w-19, LIST_LINE}, use.label, warn if use.once else ink, .Small)
+        }
+    }
 }
 
 // The commands of other devices that still run here.
@@ -240,10 +306,9 @@ folder_row :: proc(a: ^App, y: int, key: string, f: ^Folder) {
     if f.once { cross_left(a, &right, y+SUB/2, {kind = .EndOnce, key = key, value = f.name}) }
     else if f.workspace { cross_left(a, &right, y+SUB/2, {kind = .Confirm, index = int(Confirm.Workspace), value = f.name}) }
     else { cross_left(a, &right, y+SUB/2, {kind = .Revoke, key = key, value = f.name}) }
-    labels, level := folder_labels, folder_level(f.mask)
-    segment_left(a, &right, y+SUB/2, labels[:], level, {kind = .Folder, key = key, value = f.name})
+    level_left(a, &right, y+SUB/2, fmt.tprintf("%s/%s", key, f.name), f.mask, {kind = .Folder, key = key, value = f.name})
     if f.once { note_left(a, &right, y+SUB/2, "Once") }
-    else if level == 2 {
+    else if f.mask & eco.CAP_RUN != 0 {
         right -= chip_width(a, "Network")
         _ = chip(a, right, y+SUB/2, "Network", f.mask & eco.CAP_NET != 0, {kind = .Network, key = key, value = f.name})
         right -= GAP

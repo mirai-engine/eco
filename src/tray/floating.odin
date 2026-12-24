@@ -217,7 +217,7 @@ request_text :: proc(a: ^App) -> string {
     case q.name == eco.REQUEST_WATCH: return fmt.tprintf("%s wants to watch your screen", name)
     case q.mask == 0: return fmt.tprintf("%s asks for a folder called %s", name, q.name)
     }
-    verbs := [3]string{"read", "edit", "edit and run programs in"}
+    verbs := [3]string{"read", "edit", "edit and run programs in" if q.mask & eco.CAP_WRITE != 0 else "read and run programs in"}
     return fmt.tprintf("%s wants to %s %s", name, verbs[folder_level(q.mask)], q.name)
 }
 

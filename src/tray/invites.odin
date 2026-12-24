@@ -66,11 +66,10 @@ provider_names :: proc(value: string) -> string {
 }
 
 invite_summary :: proc(g: eco.Invite_Grant) -> string {
-    labels := folder_labels
     switch g.kind {
     case .Agents: return provider_names(g.what)
     case .Workspace: return "A new empty folder"
-    case .Share: return fmt.tprintf("%s, %s", g.what, strings.to_lower(labels[folder_level(g.mask)], context.temp_allocator))
+    case .Share: return fmt.tprintf("%s, %s", g.what, strings.to_lower(level_name(g.mask), context.temp_allocator))
     case .Full: return "Full access"
     }
     return ""
@@ -113,7 +112,7 @@ invite_page :: proc(a: ^App, y0: int) -> int {
         text(a, {X, y+PAD, right-X, ROW}, "Copied. Send it to one person, it works once.", accent)
         y += ROW+2*PAD+GAP
     }
-    kinds, labels, lives := offer_kinds, folder_labels, offer_life_labels
+    kinds, masks, lives := offer_kinds, folder_masks, offer_life_labels
     x := M+segment_width(a, kinds[:])
     segment_left(a, &x, y+H/2, kinds[:], int(o.kind), {kind = .OfferKind})
     y += H+GAP
@@ -139,8 +138,8 @@ invite_page :: proc(a: ^App, y0: int) -> int {
         y += SUB
     case .Workspace:
         label(a, y, "They can")
-        text(a, {COLUMN, y, 200, SUB}, labels[2])
-        _ = chip(a, COLUMN+text_width(a, labels[2])+GAP, y+SUB/2, "Network", o.network, {kind = .OfferNetwork})
+        text(a, {COLUMN, y, 200, SUB}, level_name(eco.WORKSPACE_RIGHTS))
+        _ = chip(a, COLUMN+text_width(a, level_name(eco.WORKSPACE_RIGHTS))+GAP, y+SUB/2, "Network", o.network, {kind = .OfferNetwork})
         y += SUB
     case .Share:
         label(a, y, "Folder")
@@ -160,9 +159,9 @@ invite_page :: proc(a: ^App, y0: int) -> int {
             y += SUB
         }
         label(a, y, "They can")
-        x = COLUMN+segment_width(a, labels[:])
-        segment_left(a, &x, y+SUB/2, labels[:], o.rights, {kind = .OfferRights})
-        if runs { _ = chip(a, COLUMN+segment_width(a, labels[:])+8, y+SUB/2, "Network", o.network, {kind = .OfferNetwork}) }
+        x = COLUMN+3*LEVEL_W
+        level_left(a, &x, y+SUB/2, "invite", masks[o.rights], {kind = .OfferRights})
+        if runs { _ = chip(a, COLUMN+3*LEVEL_W+8, y+SUB/2, "Network", o.network, {kind = .OfferNetwork}) }
         y += SUB
     case .Full:
     }
