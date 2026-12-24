@@ -59,7 +59,7 @@ job_file :: proc(path, part: string) -> string {
 
 execution_rights :: proc(link: ^Link) -> u8 {
     // Version 1 signed execution grants include build output in the granted directory.
-    return link.rights if link.binding.length != 0 else CAP_WRITE
+    return link.rights if link.binding.length != 0 else CAP_WRITE | link.rights & CAP_NET
 }
 
 launch_worker :: proc(path, root: string, link: ^Link) -> bool {
@@ -313,7 +313,7 @@ job_worker :: proc(args: []string) -> int {
     path, root, expiry_text, confined := args[1], args[3], args[4], args[2] == "scope"
     binding := Binding{policy = args[6], clients = args[7]}
     rights, parsed := strconv.parse_u64(args[5], 10)
-    if !parsed || rights > u64(SHARE_ALL) || !decode_key(args[8], binding.key[:]) ||
+    if !parsed || rights > u64(SHARE_ALL|CAP_NET) || !decode_key(args[8], binding.key[:]) ||
        !decode_key(args[10], binding.fingerprint[:]) || len(args[9]) > NAME_MAX { return 125 }
     binding.length = copy(binding.name[:], args[9])
     expiry, valid := strconv.parse_u64(expiry_text, 10)
@@ -432,7 +432,7 @@ job_worker :: proc(args: []string) -> int {
             counts[i] += int(data_len)
         }
         if call.pid > 0 {
-            result := eco_child_poll(call.pid, &call.exit_code)
+            result := eco_child_poll(call.pid, c.int(call.confined), &call.exit_code)
             if result < 0 { call.pid = -1; return 125 }
             if result > 0 { call.pid = -1 }
         }

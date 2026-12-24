@@ -39,16 +39,18 @@ foreign platform {
     eco_file_create :: proc(dir: c.int, name: cstring) -> c.int ---
     eco_rename :: proc(dir: c.int, from, to: cstring) -> c.int ---
     eco_remove :: proc(dir: c.int, name: cstring) -> c.int ---
+    // A file, a link itself or an empty directory, also one that was locked.
+    eco_remove_any :: proc(dir: c.int, name: cstring) -> c.int ---
     eco_sync :: proc(fd: c.int) -> c.int ---
-    eco_spawn :: proc(args: [^]cstring, fds: [^]c.int, workdir: c.int, input: ^c.int, scope, allow_gpu, writable: c.int) -> c.int ---
-    eco_spawn_pty :: proc(args: [^]cstring, fd: ^c.int, workdir: c.int, rows, cols: u16, scope, allow_gpu, writable: c.int) -> c.int ---
+    eco_spawn :: proc(args: [^]cstring, fds: [^]c.int, workdir: c.int, input: ^c.int, scope, allow_gpu, allow_net, writable: c.int) -> c.int ---
+    eco_spawn_pty :: proc(args: [^]cstring, fd: ^c.int, workdir: c.int, rows, cols: u16, scope, allow_gpu, allow_net, writable: c.int) -> c.int ---
     eco_terminal_resize :: proc(fd: c.int, rows, cols: u16) -> c.int ---
     eco_terminal_size :: proc(fd: c.int, rows, cols: ^u16) -> c.int ---
     eco_terminal_restore :: proc() ---
     eco_terminal_raw :: proc(fd: c.int) -> c.int ---
     eco_stdin_piped :: proc() -> c.int ---
     eco_ensure_private_dir :: proc(name: cstring) -> c.int ---
-    eco_child_poll :: proc(pid: c.int, status: ^u32) -> c.int ---
+    eco_child_poll :: proc(pid, confined: c.int, status: ^u32) -> c.int ---
     eco_child_kill :: proc(pid: c.int) ---
     eco_child_events :: proc() -> c.int ---
     eco_scope_supported :: proc() -> c.int ---

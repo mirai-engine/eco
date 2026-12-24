@@ -24,7 +24,7 @@ mode_rights :: proc(mode: int) -> u8 {
     switch mode {
     case 1: return eco.CAP_READ|eco.CAP_WRITE
     case 2: return eco.CAP_READ|eco.CAP_TUNNEL
-    case 3: return eco.SHARE_ALL
+    case 3: return eco.SHARE_ALL|eco.CAP_NET
     }
     return eco.CAP_READ
 }

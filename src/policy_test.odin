@@ -16,10 +16,10 @@ policy_names_rights_and_limits :: proc(t: ^testing.T) {
                          "--clear", "bad\tname", longest+"a"}) {
         testing.expectf(t, !valid_name(name), "%q", name)
     }
-    for mask in u8(1)..=SHARE_ALL {
+    for mask in u8(1)..=SHARE_ALL|CAP_NET {
         testing.expect_value(t, parse_rights(rights_text(mask)), mask)
     }
-    for rights in ([]string{"", "rr", "rW", "rw ", "g\x00", "r?", "rxgg"}) {
+    for rights in ([]string{"", "rr", "rW", "rw ", "g\x00", "r?", "rxgg", "nn"}) {
         testing.expect_value(t, parse_rights(rights), u8(0))
     }
     for invalid in ([]string{"", "-1", "+1", "1_0", "0x10", "18446744073709551616"}) {
@@ -47,6 +47,10 @@ policy_grants_are_per_identity_and_share :: proc(t: ^testing.T) {
     testing.expect_value(t, share_grant(&p, owner, "missing", 0), Grant{})
     testing.expect_value(t, share_grant(&p, owner, "", 0), Grant{scope = ".", mask = SHARE_ALL})
     testing.expect_value(t, share_grant(&p, owner, "alpha", 101).mask, SHARE_ALL)
+    // The network is of a folder, and full access does not open it there.
+    testing.expect(t, set_preset(find_share(&p, "alpha"), "rwxn", "0"))
+    testing.expect_value(t, share_grant(&p, owner, "alpha", 101).mask, SHARE_ALL|CAP_NET)
+    testing.expect_value(t, share_grant(&p, owner, "beta", 101).mask, SHARE_ALL)
     set_peer(&p, guest, true)
     set_peer(&p, guest, false)
     testing.expect_value(t, len(p.rules), 0)

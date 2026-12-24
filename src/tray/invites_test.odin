@@ -30,6 +30,20 @@ offers :: proc(t: ^testing.T) {
     g, ok = offer_grant(&o)
     testing.expect(t, ok && g == {kind = .Share, what = "docs", mask = eco.CAP_READ|eco.CAP_WRITE|eco.CAP_RUN})
     testing.expect_value(t, invite_summary(g), "Folder docs, read, write, run   ·   always")
+    // The network and the GPU are for programs, and off until the owner turns them on.
+    o.extras = eco.CAP_NET
+    g, _ = offer_grant(&o)
+    testing.expect_value(t, g.mask, eco.WORKSPACE_RIGHTS|eco.CAP_NET)
+    o.rights = 1
+    g, _ = offer_grant(&o)
+    testing.expect_value(t, g.mask, eco.CAP_READ|eco.CAP_WRITE)
+    o.kind = .Workspace
+    g, ok = offer_grant(&o)
+    testing.expect(t, ok && g == {kind = .Workspace, mask = eco.WORKSPACE_RIGHTS|eco.CAP_NET} && offer_mask(g) == g.mask)
+    testing.expect_value(t, invite_summary(g), "Sandbox workspace, read, write, run, network   ·   always")
+    o.extras = 0
+    g, _ = offer_grant(&o)
+    testing.expect_value(t, g.mask, eco.WORKSPACE_RIGHTS)
     o.kind = .Full
     g, ok = offer_grant(&o)
     testing.expect(t, ok && g == {kind = .Full} && offer_mask(g) == eco.SHARE_ALL)
@@ -176,12 +190,12 @@ a_friend_joins_with_one_paste :: proc(t_: ^testing.T) {
     if !settle(&owner, proc(a: ^App) -> bool { return a.status.mode != "" }) { return }
     if !press(&owner, .Invite) { return }
     shoot(&owner, "1-invite")
-    press(&owner, .OfferKind, 2)
+    press(&owner, .OfferKind, 3)
     shoot(&owner, "2-invite-full")
     press(&owner, .CreateInvite)
     testing.expect(t_, owner.app.confirm == .Invite && open_invites(owner.app) == 0, "full access takes a second press")
     shoot(&owner, "3-invite-confirm")
-    press(&owner, .OfferKind, 1)
+    press(&owner, .OfferKind, 2)
     shoot(&owner, "4-invite-folder")
     step(&owner)
     testing.expect(t_, !shown(owner.app, .CreateInvite), "no folder was chosen")
@@ -252,6 +266,43 @@ a_friend_joins_with_one_paste :: proc(t_: ^testing.T) {
     press(&owner, .AllowAgents, key = key)
     step(&owner)
     testing.expect(t_, owner.app.policy.peers[0].agents.share == "" && owner.app.policy.peers[0].agents.providers == eco.AGENT_PROVIDERS)
+
+    // A workspace takes no folder of the owner. The same friend gets it, and it goes with its files.
+    press(&owner, .Page, int(Page.Devices))
+    press(&owner, .Invite)
+    press(&owner, .OfferKind, 1)
+    shoot(&owner, "12-invite-workspace")
+    press(&owner, .OfferExtra, 6)
+    shoot(&owner, "13-invite-network")
+    press(&owner, .CreateInvite)
+    step(&owner)
+    testing.expect_value(t_, open_invites(owner.app), 1)
+    if !settle(&owner, proc(a: ^App) -> bool { return a.status.mode == "Run" }) { return }
+    enter(&friend)
+    replace(&friend.app.invite_input, owner.app.invite_code)
+    dispatch(friend.app, {kind = .Join})
+    if !settle(&friend, proc(a: ^App) -> bool { return a.task.process == nil }) { return }
+    testing.expectf(t_, strings.has_prefix(friend.app.result, "You have your own folder there, workspace-"), "%q", friend.app.result)
+    step(&owner)
+    testing.expect(t_, len(owner.app.policy.shares) == 1 && len(owner.app.policy.rules) == 1)
+    if len(owner.app.policy.shares) != 1 { return }
+    share := owner.app.policy.shares[0]
+    folder := strings.clone(share.path, context.temp_allocator)
+    testing.expect(t_, share.workspace && share.mask == eco.WORKSPACE_RIGHTS|eco.CAP_NET && os.is_directory(folder))
+    testing.expect(t_, os.write_entire_file(fmt.tprintf("%s/file", folder), "x") == nil)
+    press(&owner, .Page, int(Page.Shares))
+    shoot(&owner, "14-folders")
+    press(&owner, .Select)
+    step(&owner)
+    for hit in owner.app.hits { testing.expect(t_, hit.intent.kind != .Right || hit.intent.index != 3, "no tunnel out of a workspace") }
+    shoot(&owner, "15-workspace")
+    press(&owner, .Remove)
+    testing.expect(t_, owner.app.confirm == .Workspace && os.exists(folder), "its files take a second press")
+    shoot(&owner, "16-workspace-delete")
+    press(&owner, .Remove)
+    if !settle(&owner, proc(a: ^App) -> bool { return a.task.process == nil }) { return }
+    step(&owner)
+    testing.expect(t_, owner.app.message == "Workspace deleted" && !os.exists(folder) && len(owner.app.policy.shares) == 0)
 
     // The coordinator is set here too.
     press(&owner, .Page, int(Page.Server))

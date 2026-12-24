@@ -15,7 +15,7 @@ Action :: enum {
     Full, GiveFull, Watch, GiveWatch, Raise, RaiseAnswer, NewShare, T3Add, T3Remove, MacAllow,
     RequestAgents, AgentChoice, AgentPeriod, ManualPeriod,
     PairMode, Join, PasteCode,
-    Invite, OfferKind, OfferAgent, OfferShare, OfferRights, OfferPeriod, OfferLife, CreateInvite, CopyInvite, RevokeInvite,
+    Invite, OfferKind, OfferAgent, OfferShare, OfferRights, OfferExtra, OfferPeriod, OfferLife, CreateInvite, CopyInvite, RevokeInvite,
     ManualFolder, SaveRelay,
 }
 Intent :: struct {
@@ -139,6 +139,7 @@ dispatch :: proc(a: ^App, i: Intent) {
     case .OfferAgent: a.offer.agents ~= u8(1)<<uint(i.index); return
     case .OfferShare: replace(&a.offer.share, i.value); return
     case .OfferRights: a.offer.rights = i.index; return
+    case .OfferExtra: a.offer.extras ~= u8(1)<<uint(i.index); return
     case .OfferPeriod: a.offer.period = i.index; return
     case .OfferLife: a.offer.life = i.index; return
     case .CreateInvite:
@@ -235,7 +236,14 @@ dispatch :: proc(a: ^App, i: Intent) {
             replace(&a.share, "")
             replace(&a.folder, "")
         }
-    case .Remove: ok = eco.policy_cli({"share", "remove", i.key}) == 0
+    case .Remove:
+        if share := eco.find_share(&a.policy, i.value); share != nil && share.workspace {
+            // Its files go too, and they can be many.
+            if confirmed != .Workspace { a.confirm = .Workspace; return }
+            query(a, .Discard, i.value)
+            return
+        }
+        ok = eco.policy_cli({"share", "remove", i.value}) == 0
     case .Select:
         if i.key != "" { a.page, a.adding, a.settings = .Devices, false, false }
         replace(&a.peer, i.key)

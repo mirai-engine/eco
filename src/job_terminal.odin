@@ -317,7 +317,7 @@ run_job_terminal :: proc(path: string, call: ^Server_Call, terminal: ^Job_Termin
         }
 
         if call.pid > 0 {
-            result := eco_child_poll(call.pid, &call.exit_code)
+            result := eco_child_poll(call.pid, c.int(call.confined), &call.exit_code)
             if result < 0 { call.pid = -1; return 125 }
             if result > 0 { call.pid = -1 }
         }

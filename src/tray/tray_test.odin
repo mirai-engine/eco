@@ -183,6 +183,7 @@ access_is_per_device :: proc(t: ^testing.T) {
     a.status.mode = "Run"
     testing.expect(t, limited_rights(&a, eco.SHARE_ALL) == 0 && also_unlocked(&a, 3, "") == "")
     testing.expect(t, mode_for(eco.CAP_READ, 0) == 0 && mode_for(eco.CAP_WRITE, 0) == 1)
+    testing.expect(t, mode_for(eco.WORKSPACE_RIGHTS|eco.CAP_NET, 0) == 3 && mode_rights(3) & eco.CAP_NET != 0)
     testing.expect(t, mode_for(eco.CAP_WRITE, 2) == 3 && mode_for(eco.CAP_VIEW, 0) == 3 && mode_for(eco.CAP_RUN, 1) == 3)
 }
 

@@ -66,7 +66,7 @@ Server_Call :: struct {
     directory: rawptr,
     leaf, temp: [256]byte,
     hashing: blake3.Hasher,
-    done, committed, connecting, input_end, output_end: bool,
+    done, committed, connecting, input_end, output_end, confined: bool,
     deadline, poll_at: time.Tick,
     size, stamp: u64,
     moved: u64, // bytes of the file that went
@@ -257,14 +257,15 @@ start_process :: proc(root: c.int, call: ^Server_Call, data: []byte, confined :=
         if !ok { return "out of memory" }
         args = shell_args[:]
     }
+    call.confined = confined
     scope := root if confined else -1
     if confined && eco_scope_supported() != 1 { return "OS cannot enforce the execution scope" }
-    gpu, writable := c.int(rights & CAP_GPU != 0), c.int(rights & CAP_WRITE != 0)
+    gpu, network, writable := c.int(rights & CAP_GPU != 0), c.int(rights & CAP_NET != 0), c.int(rights & CAP_WRITE != 0)
     if tty {
-        call.pid = eco_spawn_pty(raw_data(args[:]), &call.output[0], dir, rows, cols, scope, gpu, writable)
+        call.pid = eco_spawn_pty(raw_data(args[:]), &call.output[0], dir, rows, cols, scope, gpu, network, writable)
     } else {
         input := &call.input if flags & RUN_STDIN != 0 else nil
-        call.pid = eco_spawn(raw_data(args[:]), raw_data(call.output[:]), dir, input, scope, gpu, writable)
+        call.pid = eco_spawn(raw_data(args[:]), raw_data(call.output[:]), dir, input, scope, gpu, network, writable)
     }
     if call.pid < 0 {
         return "cannot start executable"
@@ -563,7 +564,7 @@ pump_run :: proc(stream: ^Stream, call: ^Server_Call, buffer: []byte) -> bool {
         }
     }
     if call.pid > 0 {
-        result := eco_child_poll(call.pid, &call.exit_code)
+        result := eco_child_poll(call.pid, c.int(call.confined), &call.exit_code)
         if result < 0 {
             call.pid = -1
             fail_call(stream, call, "cannot reap process")

@@ -281,7 +281,7 @@ open_agent :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, body: []byte
            g.share if g.share != "" else "*", usage_flag(g))
     words := make([]cstring, len(argv)+1, context.temp_allocator)
     for arg, j in argv { words[j] = strings.clone_to_cstring(arg, context.temp_allocator) }
-    call.pid = eco_spawn(raw_data(words), raw_data(call.output[:]), dir, &call.input, -1, 0, 0)
+    call.pid = eco_spawn(raw_data(words), raw_data(call.output[:]), dir, &call.input, -1, 0, 0, 0)
     if call.pid < 0 { fail_call(stream, call, "cannot launch agent runtime"); return }
     // Reuse the ordinary stdin, cancellation, exit, timeout and process-tree handling.
     call.op = .Run

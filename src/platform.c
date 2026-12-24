@@ -9,9 +9,12 @@
 #if defined(__APPLE__)
 #include <sys/event.h>
 #include <limits.h>
+#include <libproc.h>
+#include <sys/attr.h>
 #include <util.h>
-// Darwin exports this in libSystem but omits it from the public pthread header.
+// Darwin exports these in libSystem but omits them from the public headers.
 extern int pthread_fchdir_np(int fd);
+extern int sandbox_check(pid_t pid, const char *operation, int filter, ...);
 #else
 #include <pty.h>
 #endif
@@ -37,7 +40,7 @@ int eco_ring_poll(int *fds, int *events, int count, int timeout);
 #if defined(__APPLE__)
 int eco_scope_supported(void) { return access("/usr/bin/sandbox-exec", X_OK) == 0; }
 #else
-int eco_restrict_scope(int scope, int allow_gpu, int writable);
+int eco_restrict_scope(int scope, int allow_gpu, int allow_net, int writable);
 #endif
 
 static volatile sig_atomic_t stopping;
@@ -414,6 +417,21 @@ int eco_file_create(int dir, const char *name) {
 }
 int eco_rename(int dir, const char *from, const char *to) { return renameat(dir, from, dir, to); }
 int eco_remove(int dir, const char *name) { return unlinkat(dir, name, 0); }
+
+int eco_remove_any(int dir, const char *name) {
+    for (int unlocked = 0; ; unlocked = 1) {
+        if (unlinkat(dir, name, 0) == 0 || unlinkat(dir, name, AT_REMOVEDIR) == 0) return 0;
+        if (unlocked) return -1;
+#if defined(__APPLE__)
+        struct attrlist flags = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_FLAGS};
+        uint32_t none = 0;
+        (void)setattrlistat(dir, name, &flags, &none, sizeof(none), FSOPT_NOFOLLOW);
+#endif
+        // A directory with files stays, and opens now for them to go first.
+        (void)fchmodat(dir, name, 0700, AT_SYMLINK_NOFOLLOW);
+    }
+}
+
 int eco_sync(int fd) { return fsync(fd); }
 
 static int open_pipe(int fds[2]) {
@@ -433,45 +451,89 @@ static void scope_failed(void) {
     _exit(126);
 }
 
-static void scoped_exec(char *const args[], int scope, int allow_gpu, int writable) {
+#if defined(__APPLE__)
+// A service that does not exist. Only the profile of the command PID allows its lookup, so it marks what descends
+// from it: a sandbox can be neither left nor changed.
+#define RUN_MARK "eco.run.%d"
+
+static int allows_lookup(pid_t pid, const char *name) {
+    // SANDBOX_FILTER_GLOBAL_NAME | SANDBOX_CHECK_NO_REPORT
+    return sandbox_check(pid, "mach-lookup", 2 | 0x40000000, name) == 0;
+}
+#endif
+
+// Ends what a confined command started, before its exit is collected and PID can name another one.
+static void end_descendants(pid_t pid) {
+    kill(-pid, SIGKILL);
+#if defined(__APPLE__)
+    // seccomp keeps every process in its group on Linux, while here one can leave it.
+    char mark[32];
+    snprintf(mark, sizeof(mark), RUN_MARK, (int)pid);
+    // Again until none is left, as one may have started another meanwhile.
+    for (int pass = 0, found = 1; found && pass < 100; ++pass) {
+        pid_t pids[16384];
+        int size = proc_listpids(PROC_UID_ONLY, geteuid(), pids, sizeof(pids));
+        found = 0;
+        for (int i = 0; i < size / (int)sizeof(*pids); ++i) {
+            // Without a sandbox every lookup is allowed.
+            if (pids[i] <= 0 || pids[i] == pid || !allows_lookup(pids[i], mark) || allows_lookup(pids[i], "eco.run")) continue;
+            kill(pids[i], SIGKILL);
+            found = 1;
+        }
+    }
+#endif
+}
+
+static void scoped_exec(char *const args[], int scope, int allow_gpu, int allow_net, int writable) {
 #if defined(__APPLE__)
     // Use a parameter rather than interpolating an owner-supplied path into Scheme.
     char root[PATH_MAX + 6] = "ROOT=";
     if (fcntl(scope, F_GETPATH, root + 5) < 0) scope_failed();
-    char profile[2048];
+    char profile[4096];
     int n = snprintf(profile, sizeof(profile),
         "(version 1)(deny default)"
         "(allow process-fork sysctl-read)(allow signal (target self))"
         // dyld opens the root directory and /bin/sh reads the system shell selector.
         "(allow file-read* (literal \"/\" \"/private/var/select/sh\"))"
         "(allow file-read-metadata (literal \"/var\"))"
+        // "cd" of /bin/sh and git ask for every directory above. This tells that they exist, not what they hold.
+        "(allow file-read-metadata (path-ancestors (param \"ROOT\")))"
         "(allow process-exec file-read* file-map-executable (subpath (param \"ROOT\"))"
         " (subpath \"/System\") (subpath \"/usr\") (subpath \"/bin\") (subpath \"/sbin\")"
         " (subpath \"/Library/Developer\") (subpath \"/Applications/Xcode.app\")"
         " (subpath \"/private/var/db/dyld\") (literal \"/dev/urandom\" \"/dev/random\"))"
         "(allow file-read* file-write* (literal \"/dev/null\"))"
-        "(allow mach-lookup (global-name \"com.apple.system.logger\"))"
-        "%s%s",
+        "(allow mach-lookup (global-name \"com.apple.system.logger\" \"" RUN_MARK "\"))"
+        "%s%s%s", (int)getpid(),
         writable ? "(allow file-write* (subpath (param \"ROOT\")))" : "",
         allow_gpu ? "(allow iokit-open iokit-get-properties)"
                     "(allow mach-lookup (global-name \"com.apple.MTLCompilerService\")"
                     " (global-name \"com.apple.MetalCompilerService\")"
-                    " (global-name \"com.apple.IOSurfaceRoot\"))" : "");
+                    " (global-name \"com.apple.IOSurfaceRoot\"))" : "",
+        // Out to other computers only, without bind or listen. "localhost" is every address of this one. IPv6 stays
+        // closed, as it would reach them again under their IPv4-mapped names, that no rule can tell apart.
+        allow_net ? "(allow network-outbound (remote ip4 \"*:*\") (literal \"/private/var/run/mDNSResponder\"))"
+                    "(deny network-outbound (remote ip \"localhost:*\"))"
+                    "(allow file-read* (subpath \"/private/etc/ssl/certs\") (literal \"/private/etc/ssl/cert.pem\""
+                    " \"/private/etc/ssl/openssl.cnf\" \"/private/etc/resolv.conf\" \"/private/var/run/resolv.conf\""
+                    " \"/private/etc/hosts\" \"/private/etc/services\" \"/private/etc/protocols\"))"
+                    "(allow file-read-metadata (literal \"/etc\" \"/private/etc/ssl\"))" : "");
     if (n < 0 || (size_t)n >= sizeof(profile)) scope_failed();
     char *command[80] = {"/usr/bin/sandbox-exec", "-D", root, "-p", profile, "--"};
     for (size_t i = 0; args[i]; ++i) {
         if (i >= 73) scope_failed();
         command[i+6] = args[i];
     }
-    char *clean[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=.", "TMPDIR=.", NULL};
+    // git stops when it cannot read its settings for the whole computer, that are outside of ROOT.
+    char *clean[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=.", "TMPDIR=.", "GIT_CONFIG_NOSYSTEM=1", NULL};
     execve(command[0], command, clean);
 #else
-    if (eco_restrict_scope(scope, allow_gpu, writable) == 0) execvp(args[0], args);
+    if (eco_restrict_scope(scope, allow_gpu, allow_net, writable) == 0) execvp(args[0], args);
 #endif
     scope_failed();
 }
 
-int eco_spawn(char *const args[], int fds[2], int workdir, int *to_child, int scope, int allow_gpu, int writable) {
+int eco_spawn(char *const args[], int fds[2], int workdir, int *to_child, int scope, int allow_gpu, int allow_net, int writable) {
     int out[2], err[2], input[2] = {-1, -1};
     if (to_child != NULL) {
         if (pipe(input) < 0) return -1;
@@ -497,10 +559,12 @@ int eco_spawn(char *const args[], int fds[2], int workdir, int *to_child, int sc
             signal(SIGTERM, SIG_DFL);
             signal(SIGPIPE, SIG_DFL);
             int in = to_child ? input[0] : open("/dev/null", O_RDONLY | O_CLOEXEC);
-            if (dup2(out[1], STDOUT_FILENO) < 0 || dup2(err[1], STDERR_FILENO) < 0 ||
-                in < 0 || dup2(in, STDIN_FILENO) < 0 || setpgid(0, 0) < 0 ||
+            // The parent does it too, and macOS may then refuse it here with the group already made.
+            int grouped = setpgid(0, 0) == 0 || getpgrp() == getpid();
+            if (!grouped || dup2(out[1], STDOUT_FILENO) < 0 || dup2(err[1], STDERR_FILENO) < 0 ||
+                in < 0 || dup2(in, STDIN_FILENO) < 0 ||
                 fchdir(workdir) < 0) scope_failed();
-            scoped_exec(args, scope, allow_gpu, writable);
+            scoped_exec(args, scope, allow_gpu, allow_net, writable);
         }
         if (child > 0) (void)setpgid(child, child);
         close(out[1]);
@@ -552,8 +616,12 @@ int eco_spawn(char *const args[], int fds[2], int workdir, int *to_child, int sc
     return (int)pid;
 }
 
-int eco_child_poll(int pid, uint32_t *status) {
+int eco_child_poll(int pid, int confined, uint32_t *status) {
     int code = 0;
+    if (confined) {
+        siginfo_t info = {0};
+        if (waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == pid) end_descendants(pid);
+    }
     int result = waitpid(pid, &code, WNOHANG);
     if (result < 0 && errno == EINTR) return 0;
     if (result > 0) *status = WIFEXITED(code) ? WEXITSTATUS(code) : 128 + WTERMSIG(code);
@@ -562,7 +630,7 @@ int eco_child_poll(int pid, uint32_t *status) {
 
 void eco_child_kill(int pid) {
     if (pid <= 0) return;
-    kill(-pid, SIGKILL);
+    end_descendants(pid);
     while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
 }
 
@@ -630,7 +698,7 @@ int eco_start_daemon(char *const args[]) {
     _exit(125);
 }
 
-int eco_spawn_pty(char *const args[], int *master, int workdir, unsigned short rows, unsigned short cols, int scope, int allow_gpu, int writable) {
+int eco_spawn_pty(char *const args[], int *master, int workdir, unsigned short rows, unsigned short cols, int scope, int allow_gpu, int allow_net, int writable) {
     struct winsize size = { .ws_row = rows, .ws_col = cols };
     int fd;
     pid_t pid = forkpty(&fd, NULL, NULL, &size);
@@ -640,7 +708,7 @@ int eco_spawn_pty(char *const args[], int *master, int workdir, unsigned short r
         signal(SIGTERM, SIG_DFL);
         signal(SIGPIPE, SIG_DFL);
         if (fchdir(workdir) < 0) scope_failed();
-        if (scope >= 0) scoped_exec(args, scope, allow_gpu, writable);
+        if (scope >= 0) scoped_exec(args, scope, allow_gpu, allow_net, writable);
         execvp(args[0], args);
         _exit(errno == ENOENT ? 127 : 126);
     }

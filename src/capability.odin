@@ -110,9 +110,11 @@ issue_capability :: proc(args: []string) -> int {
         case 'w': mask |= CAP_WRITE
         case 'x': mask |= CAP_RUN
         case 't': mask |= CAP_TUNNEL
-        case: return error_exit("rights must use r, w, x, or t")
+        case 'n': mask |= CAP_NET
+        case: return error_exit("rights must use r, w, x, t, or n")
         }
     }
+    if mask & CAP_NET != 0 && args[5] == "." { return error_exit("network grants require a directory scope") }
     if mask == 0 || (mask & CAP_TUNNEL != 0 && args[5] != ".") {
         return error_exit("tunnel grants require full root scope")
     }
@@ -142,7 +144,7 @@ verify_capability :: proc(policy: ^Policy, client: [32]byte, token: []byte) -> (
     if len(token) < CAP_PREFIX+1+ed25519.SIGNATURE_SIZE || len(token) > CAP_MAX { return {}, false }
     scope_len := int(token[74])
     end := CAP_PREFIX+scope_len
-    if token[0] != 1 || token[1] == 0 || token[1] & ~CAP_ALL != 0 || token[75] != 0 ||
+    if token[0] != 1 || token[1] == 0 || token[1] & ~(CAP_ALL|CAP_NET) != 0 || token[75] != 0 ||
        len(token) != end+ed25519.SIGNATURE_SIZE || !valid_scope(string(token[CAP_PREFIX:end])) ||
        string(token[10:42]) != string(policy.server_key[:]) {
         return {}, false
@@ -159,7 +161,7 @@ verify_capability :: proc(policy: ^Policy, client: [32]byte, token: []byte) -> (
         return {}, false
     }
     scope := string(token[CAP_PREFIX:end])
-    if token[1] & CAP_TUNNEL != 0 && scope != "." { return {}, false }
+    if token[1] & CAP_TUNNEL != 0 && scope != "." || token[1] & CAP_NET != 0 && scope == "." { return {}, false }
     return Grant{scope, expiry, token[1]}, true
 }
 

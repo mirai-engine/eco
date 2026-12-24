@@ -87,21 +87,16 @@ static BOOL valid_component(const char *name, size_t size) {
     return TRUE;
 }
 
-static HANDLE open_relative(HANDLE dir, const char *name, ACCESS_MASK access, ULONG disposition,
-                            int directory, int *failure) {
-    if (!dir || dir == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
-    if (!strcmp(name, ".") && directory != 0 && disposition == FILE_OPEN) {
-        HANDLE duplicate;
-        return DuplicateHandle(GetCurrentProcess(), dir, GetCurrentProcess(), &duplicate, 0,
-                               FALSE, DUPLICATE_SAME_ACCESS) ? duplicate : INVALID_HANDLE_VALUE;
-    }
+// One entry of an open directory. With link, a link is opened itself. Without, it is an error.
+static HANDLE open_entry(HANDLE dir, const char *name, ACCESS_MASK access, ULONG disposition,
+                         int directory, BOOL link, int *failure) {
     if (!valid_component(name, strlen(name))) return INVALID_HANDLE_VALUE;
     wchar_t *wide = eco_wide(name);
     if (!wide) return INVALID_HANDLE_VALUE;
     size_t bytes = wcslen(wide) * sizeof(*wide);
     UNICODE_STRING text = {.Length = (USHORT)bytes, .MaximumLength = (USHORT)bytes, .Buffer = wide};
     OBJECT_ATTRIBUTES object = {.Length = sizeof(object), .RootDirectory = dir, .ObjectName = &text,
-                                .Attributes = OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE};
+                                .Attributes = OBJ_CASE_INSENSITIVE | (link ? 0 : OBJ_DONT_REPARSE)};
     IO_STATUS_BLOCK io;
     HANDLE value = INVALID_HANDLE_VALUE;
     ULONG options = FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
@@ -117,7 +112,18 @@ static HANDLE open_relative(HANDLE dir, const char *name, ACCESS_MASK access, UL
         if (failure && status == STATUS_REPARSE_POINT_ENCOUNTERED) *failure = ECO_PATH_LINK_BLOCKED;
         return INVALID_HANDLE_VALUE;
     }
-    return valid_handle(value, directory, failure);
+    return link ? value : valid_handle(value, directory, failure);
+}
+
+static HANDLE open_relative(HANDLE dir, const char *name, ACCESS_MASK access, ULONG disposition,
+                            int directory, int *failure) {
+    if (!dir || dir == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+    if (!strcmp(name, ".") && directory != 0 && disposition == FILE_OPEN) {
+        HANDLE duplicate;
+        return DuplicateHandle(GetCurrentProcess(), dir, GetCurrentProcess(), &duplicate, 0,
+                               FALSE, DUPLICATE_SAME_ACCESS) ? duplicate : INVALID_HANDLE_VALUE;
+    }
+    return open_entry(dir, name, access, disposition, directory, FALSE, failure);
 }
 
 static HANDLE file_at(int dir, const char *name, ACCESS_MASK access, ULONG disposition,
@@ -281,6 +287,21 @@ int eco_remove(int dir, const char *name) {
     FILE_DISPOSITION_INFO remove = {.DeleteFile = TRUE};
     BOOL ok = SetFileInformationByHandle(file, FileDispositionInfo, &remove, sizeof(remove));
     CloseHandle(file);
+    return ok ? 0 : -1;
+}
+
+int eco_remove_any(int dir, const char *name) {
+    EcoDescriptor *parent = eco_descriptor(dir);
+    if (!parent || parent->type != EC_FILE) return -1;
+    HANDLE entry = open_entry(parent->input, name, DELETE, FILE_OPEN, -1, TRUE, NULL);
+    if (entry == INVALID_HANDLE_VALUE) return -1;
+    FILE_DISPOSITION_INFO_EX remove = {.Flags = FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS |
+                                                FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE};
+    FILE_DISPOSITION_INFO plain = {.DeleteFile = TRUE};
+    // Only NTFS takes the first one, that ignores the read-only attribute.
+    BOOL ok = SetFileInformationByHandle(entry, FileDispositionInfoEx, &remove, sizeof(remove)) ||
+              SetFileInformationByHandle(entry, FileDispositionInfo, &plain, sizeof(plain));
+    CloseHandle(entry);
     return ok ? 0 : -1;
 }
 
