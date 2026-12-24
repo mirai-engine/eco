@@ -171,7 +171,7 @@ invites_give_what_they_say :: proc(t: ^testing.T) {
     key: [32]byte = 2
     fresh :: proc() -> Sharing {
         p, _ := parse_policy(POLICY_HEADER)
-        append(&p.shares, Share{"docs", "/docs", CAP_READ, 0}, Share{"other", "/other", CAP_READ, 0})
+        append(&p.shares, new_share("docs", "/docs"), new_share("other", "/other"))
         return p
     }
     now := unix_now()
@@ -191,6 +191,13 @@ invites_give_what_they_say :: proc(t: ^testing.T) {
     testing.expect(t, share_grant(&p, key, "other", now).mask == 0 && share_grant(&p, key, "", now).mask == 0)
     _, _, error = apply_invite(s, &p, key, "mac", {kind = .Share, what = "gone", mask = CAP_READ})
     testing.expect(t, error != "")
+
+    // A workspace is a new share, with the rights of the invite and only for this device.
+    p = fresh()
+    _, _, error = apply_invite(s, &p, key, "mac", {kind = .Workspace, what = "workspace-1", mask = WORKSPACE_RIGHTS|CAP_NET, ttl = 60})
+    testing.expect(t, error == "" && len(p.shares) == 3 && len(p.rules) == 1 && p.shares[2].workspace)
+    testing.expect_value(t, p.shares[2].mask, WORKSPACE_RIGHTS|CAP_NET)
+    testing.expect(t, share_grant(&p, key, "workspace-1", now).mask == WORKSPACE_RIGHTS|CAP_NET && share_grant(&p, key, "docs", now).mask == 0)
 
     p = fresh()
     entry, _, error = apply_invite(s, &p, key, "mac", {kind = .Full, ttl = 60})

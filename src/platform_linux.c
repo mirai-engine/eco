@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <linux/audit.h>
@@ -43,7 +44,12 @@ static int permit_path(int rules, const char *path, uint64_t rights) {
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (nr), 0, 1), \
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM)
 
-static int restrict_syscalls(void) {
+// Only the internet protocols, as a local socket (AF_UNIX) leads to the session bus, a container engine or Eco itself.
+#define ALLOW_FAMILY(family) \
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (family), 0, 1), \
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)
+
+static int restrict_syscalls(int allow_net) {
 #if defined(__aarch64__)
     const uint32_t audit_arch = AUDIT_ARCH_AARCH64;
 #elif defined(__x86_64__)
@@ -62,7 +68,9 @@ static int restrict_syscalls(void) {
         BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
 #endif
-        DENY_SYSCALL(SYS_socket),
+        // With a network, socket() goes on to the families at the end. Nothing may wait for connections.
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, allow_net ? SYS_listen : SYS_socket, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
         DENY_SYSCALL(SYS_io_uring_setup),
         DENY_SYSCALL(SYS_io_uring_enter),
         DENY_SYSCALL(SYS_io_uring_register),
@@ -84,7 +92,12 @@ static int restrict_syscalls(void) {
         DENY_SYSCALL(SYS_keyctl),
         DENY_SYSCALL(SYS_add_key),
         DENY_SYSCALL(SYS_request_key),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_socket, 1, 0),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
+        ALLOW_FAMILY(AF_INET),
+        ALLOW_FAMILY(AF_INET6),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
     };
     struct sock_fprog program = {.len = sizeof(filters) / sizeof(filters[0]), .filter = filters};
     return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program);
@@ -94,7 +107,7 @@ int eco_scope_supported(void) {
     return syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION) >= 3;
 }
 
-int eco_restrict_scope(int scope, int allow_gpu, int writable) {
+int eco_restrict_scope(int scope, int allow_gpu, int allow_net, int writable) {
     struct landlock_ruleset_attr attributes = {.handled_access_fs = handled_files()};
     int rules = (int)syscall(SYS_landlock_create_ruleset, &attributes, sizeof(attributes), 0);
     if (rules < 0) return -1;
@@ -122,6 +135,18 @@ int eco_restrict_scope(int scope, int allow_gpu, int writable) {
             ok = permit_path(rules, path, device) == 0;
         }
     }
+    if (allow_net) {
+        // Names, and whom to trust. The private keys that live beside the certificates stay closed.
+        const char *files[] = {"/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/gai.conf", "/etc/services",
+                               "/etc/protocols", "/etc/ssl/openssl.cnf", "/etc/ssl/cert.pem", "/etc/ssl/ca-bundle.pem",
+                               "/etc/pki/tls/openssl.cnf", "/etc/pki/tls/cert.pem"};
+        const char *directories[] = {"/etc/ssl/certs", "/etc/ca-certificates", "/etc/pki/tls/certs",
+                                     "/etc/pki/ca-trust", "/etc/crypto-policies"};
+        for (size_t i = 0; ok && i < sizeof(files)/sizeof(*files); ++i)
+            ok = permit_path(rules, files[i], LANDLOCK_ACCESS_FS_READ_FILE) == 0;
+        for (size_t i = 0; ok && i < sizeof(directories)/sizeof(*directories); ++i)
+            ok = permit_path(rules, directories[i], LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR) == 0;
+    }
     const char *tool_paths[] = {"/usr", "/bin", "/sbin", "/lib", "/lib64"};
     for (size_t i = 0; ok && i < sizeof(tool_paths)/sizeof(tool_paths[0]); i++) {
         ok = permit_path(rules, tool_paths[i], tools) == 0;
@@ -136,15 +161,17 @@ int eco_restrict_scope(int scope, int allow_gpu, int writable) {
     if (ok) ok = prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0;
     if (ok) ok = syscall(SYS_landlock_restrict_self, rules, 0) == 0;
     close(rules);
-    if (!ok || restrict_syscalls() < 0) return -1;
+    if (!ok || restrict_syscalls(allow_net) < 0) return -1;
     if (syscall(SYS_close_range, 3u, ~0u, 0u) < 0) return -1;
     return clearenv() == 0 && setenv("PATH", "/usr/bin:/bin", 1) == 0 &&
-           setenv("HOME", ".", 1) == 0 && setenv("TMPDIR", ".", 1) == 0 ? 0 : -1;
+           setenv("HOME", ".", 1) == 0 && setenv("TMPDIR", ".", 1) == 0 &&
+           // git stops when it cannot read its settings for the whole computer.
+           setenv("GIT_CONFIG_NOSYSTEM", "1", 1) == 0 ? 0 : -1;
 }
 #elif !defined(__APPLE__)
 int eco_scope_supported(void) { return 0; }
-int eco_restrict_scope(int scope, int gpu, int writable) {
-    (void)scope; (void)gpu; (void)writable; errno = ENOTSUP; return -1;
+int eco_restrict_scope(int scope, int gpu, int net, int writable) {
+    (void)scope; (void)gpu; (void)net; (void)writable; errno = ENOTSUP; return -1;
 }
 #endif
 

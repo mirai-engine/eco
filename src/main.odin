@@ -22,7 +22,10 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   host scope NAME [SHARE]            set or clear the share for this alias
   use [--default] HOST[/SHARE] | use [--default] --clear | status | whoami
   share add NAME PATH | share remove NAME | share list
+                                     removing a workspace also deletes its files
   share preset NAME RIGHTS TTL_SECONDS
+                                     RIGHTS are letters of rwxtgn: read, write, run, tunnel, GPU, and n for
+                                     outbound network of what runs there, which is off without it
   access set CLIENT_PUB trusted|guest | access grant CLIENT_PUB SHARE RIGHTS [TTL_SECONDS]
   access revoke CLIENT_PUB SHARE | access list [CLIENT_PUB]
   control status | sessions | pending | reload | approve CODE trusted|guest | deny CODE
@@ -40,15 +43,16 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   identity                           print the local managed server public key
   invite [lan|internet|cancel]       create or cancel a five-minute pairing code
   join [NAME [LAN_PORT]]             enter the other computer's code on stdin
-  invite create [--agents codex,claude,agy [--no-usage] | --share NAME RIGHTS | --full]
+  invite create [--agents codex,claude,agy [--no-usage] | --workspace [RIGHTS] | --share NAME RIGHTS | --full]
                 [--for 12h|1d|1w|always] [--expires 1h|24h|7d|SECONDS] [--name NAME] [--address IP:PORT]
-                                     print a code that pairs one computer by itself, once
+                                     print a code that pairs one computer by itself, once. --workspace makes
+                                     an empty folder for it, RIGHTS rwx, that nobody has to share before
   invite join [CODE|- [NAME]] [--replace-coordinator]
                                      use such a code; - or nothing reads it from stdin
   invite list | invite revoke ID     open codes: ID, seconds left, name and what they allow
   trust add STORE PUBLIC_KEY [LABEL [TTL_SECONDS]] | revoke STORE PUBLIC_KEY | list STORE
   issuer-keygen KEY
-  grant ISSUER_KEY SERVER_KEY CLIENT_KEY RWXT TTL_SECONDS PATH
+  grant ISSUER_KEY SERVER_KEY CLIENT_KEY RWXTN TTL_SECONDS PATH
   client SOCKET UDP KEY PEER         keep a client daemon in the foreground
   relay UDP KEY CLIENTS              coordinate paired devices for direct UDP, or relay small calls
   relay set UDP RELAY_PUB [--map] | relay status | relay clear
@@ -285,7 +289,7 @@ dial_local :: proc() -> c.int {
         time.sleep(5*time.Millisecond)
     }
     status: u32
-    _ = eco_child_poll(pid, &status)
+    _ = eco_child_poll(pid, 0, &status)
     return -1
 }
 

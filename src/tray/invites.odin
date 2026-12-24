@@ -11,6 +11,7 @@ Offer :: struct {
     kind: eco.Invite_Kind,
     agents: u8,   // of agent_names, and OFFER_LIMITS
     share: string,
+    extras: u8, // CAP_NET and CAP_GPU, for what runs in the folder
     rights, period, life: int,
     name: string,
 }
@@ -18,11 +19,19 @@ Offer :: struct {
 OFFER_LIMITS :: 3 // the bit that shares the subscription limits
 OFFER_DEFAULT :: Offer{agents = 15, period = 2, life = 1}
 
-offer_kinds :: [?]string{"Use my AI agents", "Share a folder", "Full PC access"}
+offer_kinds :: [?]string{"Use my AI agents", "Sandbox workspace", "Share a folder", "Full PC access"}
 offer_rights :: [?]u8{eco.CAP_READ, eco.CAP_READ|eco.CAP_WRITE, eco.CAP_READ|eco.CAP_WRITE|eco.CAP_RUN}
 offer_rights_labels :: [?]string{"Read only", "Read & write", "Read, write & run"}
 offer_lives :: [?]string{"1h", "24h", "7d"}
 offer_life_labels :: [?]string{"1 hour", "24 hours", "7 days"}
+
+when ODIN_OS == .Darwin {
+    NETWORK_NOTE :: "Network lets what runs there send and download over the internet and your local network, with any file of the folder. The programs of this computer stay out of its reach."
+} else when ODIN_OS == .Windows {
+    NETWORK_NOTE :: "Network lets what runs there send and download over the internet, with any file of the folder. Your local network and the programs of this computer stay out of its reach."
+} else {
+    NETWORK_NOTE :: "Network lets what runs there send and download over the internet and your local network, with any file of the folder. It also reaches the programs that listen on this computer."
+}
 
 // What this invite would give. False while something is not chosen.
 offer_grant :: proc(o: ^Offer) -> (g: eco.Invite_Grant, ok: bool) {
@@ -33,8 +42,12 @@ offer_grant :: proc(o: ^Offer) -> (g: eco.Invite_Grant, ok: bool) {
     case .Agents:
         g.what, g.no_usage = chosen_agents(o.agents), o.agents & (1<<OFFER_LIMITS) == 0
         return g, g.what != ""
+    case .Workspace:
+        g.mask = eco.WORKSPACE_RIGHTS | o.extras
+        return g, true
     case .Share:
         g.what, g.mask = o.share, rights[o.rights]
+        if g.mask & eco.CAP_RUN != 0 { g.mask |= o.extras }
         return g, g.what != ""
     case .Full: return g, true
     }
@@ -44,7 +57,7 @@ offer_grant :: proc(o: ^Offer) -> (g: eco.Invite_Grant, ok: bool) {
 offer_mask :: proc(g: eco.Invite_Grant) -> u8 {
     switch g.kind {
     case .Agents: return 0
-    case .Share: return g.mask
+    case .Workspace, .Share: return g.mask
     case .Full: return eco.SHARE_ALL
     }
     return 0
@@ -79,7 +92,9 @@ invite_summary :: proc(g: eco.Invite_Grant) -> string {
     what := ""
     switch g.kind {
     case .Agents: what = fmt.tprintf("%s in any folder", provider_names(g.what))
-    case .Share: what = fmt.tprintf("Folder %s, %s", g.what, strings.to_lower(rights_summary(g.mask), context.temp_allocator))
+    case .Workspace, .Share:
+        folder := "Sandbox workspace" if g.kind == .Workspace else fmt.tprintf("Folder %s", g.what)
+        what = fmt.tprintf("%s, %s", folder, strings.to_lower(rights_summary(g.mask), context.temp_allocator))
     case .Full: what = "Full access"
     }
     return fmt.tprintf("%s   ·   %s", what, "always" if g.ttl == 0 else fmt.tprintf("for %s", span(g.ttl)))
@@ -109,6 +124,18 @@ caution :: proc(a: ^App, y: int, note: string) -> int {
     return y+height+14
 }
 
+offer_extras :: proc(a: ^App, y0: int) -> int {
+    y, width := y0, (a.width-212)/2
+    text(a, {36, y, 132, 42}, "Also allow")
+    for bit, i in ([?]int{6, 5}) { // CAP_NET and CAP_GPU
+        names := right_names
+        toggle(a, {176+i*width, y, width, 42}, names[bit], {kind = .OfferExtra, index = bit}, a.offer.extras & (u8(1)<<uint(bit)) != 0)
+    }
+    y += 54
+    if a.offer.extras & eco.CAP_NET != 0 { y += 14+paragraph(a, 36, y, a.width-72, NETWORK_NOTE, warn) }
+    return y
+}
+
 invite_page :: proc(a: ^App, y0: int) -> int {
     y, w, o := y0, a.width, &a.offer
     heading(a, y, "Invite a friend", "All devices", {kind = .Page, index = int(Page.Devices)})
@@ -135,6 +162,9 @@ invite_page :: proc(a: ^App, y0: int) -> int {
         toggle(a, {w-220, y, 202, 38}, "Share limits", {kind = .OfferAgent, index = OFFER_LIMITS}, o.agents & (1<<OFFER_LIMITS) != 0)
         y += 50
         y += 12+paragraph(a, 36, y, w-72, "They use your subscriptions and work in any folder of your friend’s computer. It gives no access to your files or screen.")
+    case .Workspace:
+        y += 12+paragraph(a, 36, y, w-72, "Eco makes an empty folder here when they use the code. They read, write and run programs in it, and your own files stay closed to them.")
+        y = offer_extras(a, y)
     case .Share:
         for share in a.policy.shares {
             option(a, y, share.name, share.path, {kind = .OfferShare, value = share.name}, o.share == share.name)
@@ -149,6 +179,7 @@ invite_page :: proc(a: ^App, y0: int) -> int {
             text(a, {36, y+6, 132, 42}, "Access")
             segment(a, {176, y+6, w-212, 42}, labels[:], o.rights, .OfferRights)
             y += 64
+            if rights := offer_rights; rights[o.rights] & eco.CAP_RUN != 0 { y = offer_extras(a, y) }
         }
     case .Full:
         y = caution(a, y, "Whoever uses this code can control this screen, use the clipboard, open your files and run commands as your user. Give it only to somebody you trust with all of that.")

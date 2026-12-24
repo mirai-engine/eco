@@ -38,6 +38,9 @@ Follow the [pairing instructions](src/README.md#build-and-pair) to authorize a c
 when starting the server if the client should be able to run tools on that machine. Remote processes
 run with the server account's privileges unless a scoped execution grant applies.
 
+To lend a computer without any of its files, `eco invite create --workspace` gives a friend or an agent
+[an empty sandboxed folder](src/README.md#sandbox-workspaces), offline unless you add the network.
+
 ## Connect across networks
 
 Eco sends session traffic directly between paired computers. Local connections need no

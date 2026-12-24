@@ -23,7 +23,7 @@ when ODIN_OS == .Darwin {
 
 Page :: enum {Server, Shares, Devices}
 // Permissions that need a second click, with their consequences on screen.
-Confirm :: enum {None, Agents, Full, Watch, Invite}
+Confirm :: enum {None, Agents, Full, Watch, Invite, Workspace}
 Remote_Cache :: struct {text: string, known: bool, next: u64}
 App :: struct {
     home, config_path, clients, server_key, client_key, desktop_path, focus_path: string,

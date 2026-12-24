@@ -116,8 +116,9 @@ dot, consecutive dots and an initial double hyphen are reserved.
 | `x` | Run commands, terminals and jobs, including reading the project as a process |
 | `t` | Forward connections from the server account, independent of the command sandbox |
 | `g` | Allow GPU interfaces for scoped execution with `x` |
+| `n` | Let scoped execution with `x` [connect to other computers](#network-of-scoped-commands). Off unless you add it |
 
-Forwarding extends beyond the folder. Keep server keys, policy,
+No default, preset or role includes `n`. Forwarding extends beyond the folder. Keep server keys, policy,
 job storage and control sockets outside writable shares. Use separate, non-overlapping project
 trees. A command can print its working directory. Discovery hides paths, execution does not.
 
@@ -133,12 +134,34 @@ clears its grants too. The server checks changes on new operations and periodica
 active sessions and jobs. Expiry and revocation terminate affected sessions. Reconnect after a
 change. Jobs are separated by client and scope.
 
-`ECO_HOME/policy.conf` starts with `eco-policy-v1` and contains tab-separated share, peer and
-grant records. `eco access list` shows absolute Unix expiry seconds. The CLI locks updates and
+`ECO_HOME/policy.conf` starts with `eco-policy-v1` and contains tab-separated share, workspace, peer and
+grant records. An Eco from before workspaces and `n` rejects a policy that uses them. `eco access list` shows absolute Unix expiry seconds. The CLI locks updates and
 atomically replaces the file. With no policy file, ordinary trust-store access applies. Creating
 the first policy enables explicit access for all peers. Set `ECO_POLICY` to a dedicated file to
 require it at startup. An invalid policy, or removal of a policy already loaded by a running
 server, fails closed.
+
+### Sandbox workspaces
+
+A workspace is an empty folder that Eco makes for one guest, to work on this computer without any of its
+files. An [invite](#invite-a-friend) makes it at the moment it is used:
+
+```sh
+eco invite create --workspace --for 1w --name ana          # rwx: read, write and run, offline
+eco invite create --workspace rwxng --for 12h              # with network and GPU
+eco share list                                             # its name is workspace-INVITE_ID
+eco share remove workspace-INVITE_ID                       # ends the access and deletes the files
+```
+
+It is `ECO_HOME/workspaces/NAME`, private to your account, and works as any other share: the same grants,
+`eco access` commands and [sandbox](#scoped-execution-and-gpu-access). That sandbox opens this folder and
+nothing else of `ECO_HOME`. A workspace never has `t`, screen or an unconfined command. The other computer saves
+it as the folder of that host, so `eco --host NAME run …` works there at once.
+
+Revoking the access or reaching its end stops what runs there and keeps the files, so you can still take the
+result or give access again. Only removing the workspace deletes them, without following links. If something
+cannot be deleted, such as folders more than 100 levels deep, the command says so with the path, and the
+access has ended anyway. There is no disk quota.
 
 ### Requesting a named share
 
@@ -175,22 +198,44 @@ display label and a selected model do not identify separate security principals.
 
 ### Scoped execution and GPU access
 
-Scoped processes receive a minimal environment. Linux uses Landlock ABI 3 or newer for file access
+Scoped processes receive a minimal environment, and what they start ends with the command. Use a
+[job](#driving-jobs-from-scripts-and-agents) for work that goes on. Linux uses Landlock ABI 3 or newer for file access
 and seccomp to deny new network sockets. With `g`, available DRM and NVIDIA device nodes and
 driver metadata are added to the allowlist. This requires host device permissions. On macOS,
 `sandbox-exec` receives the share path as a Seatbelt parameter. The system loader can read
-the root directory itself and the system shell selector. This does not grant recursive access
-to the filesystem. The GPU option enables IOKit
+the root directory itself, the system shell selector and the metadata of the directories above the share. This
+does not grant recursive access to the filesystem. The GPU option enables IOKit
 and selected Metal services. These interfaces expose more of the host driver stack.
 
 Windows creates a fresh [AppContainer](https://learn.microsoft.com/windows/win32/secauthz/appcontainer-isolation)
-for each scoped command. It grants that SID an inheritable share ACL and requests no network or
-owner-profile capabilities. The server needs permission to update the directory ACL. Normal
+for each scoped command. It grants that SID an inheritable share ACL and requests no owner-profile
+capabilities, and no network ones without `n`. The server needs permission to update the directory ACL. Normal
 cleanup removes the grant and profile. Without `g`, the process also requests the
 [Win32k system call restriction](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute).
 This can exclude GUI programs. It is not a hardware GPU isolation guarantee. With `g`, Windows
 can use normal AppContainer graphics access. Scoped job trees cannot request breakaway.
 A sandbox setup failure rejects execution. None of these options reserves GPU time or memory.
+
+### Network of scoped commands
+
+Scoped commands have no network. `n` lets them connect out, with DNS and the public certificates that HTTPS and
+`git clone` need. The files stay as closed as before, and accepting connections stays denied.
+
+```sh
+eco share preset alpha rwxn 3600
+eco access grant "$GUEST_KEY" alpha rwxn 3600
+```
+
+| | With `n` a command reaches | It does not reach |
+| --- | --- | --- |
+| macOS | Internet and your local network, over IPv4 | Any address of this computer, IPv6, Unix sockets |
+| Linux | Internet, your local network and **the services of this computer**, such as a database on `127.0.0.1` | Unix sockets, such as D-Bus or Docker |
+| Windows | Internet | This computer, and your local network when Windows has it as a private one |
+
+Whoever has it connects **from your address**: what they do there looks like you, they can send out all that the
+folder holds, and on macOS and Linux they can open your router and the devices of your network or VPN. Give it only to
+who you would let into your network. Seatbelt has no rule for a range of addresses, and Landlock and
+seccomp none for an address, so Eco cannot narrow it there.
 
 ## Host aliases and selection
 
@@ -414,10 +459,12 @@ To manage its peers and jobs use the same trust store, policy and jobs directory
 
 Compare the eight digits on both screens before approving. Each decision includes the displayed
 code and handshake ticket. Trusted devices have the listener's permissions. Guests need explicit
-grants. In **Folders**, choose **Add folder**, enter a name and browse for a folder.
+grants. In **Folders**, choose **Add folder**, enter a name and browse for a folder. The workspaces of your
+guests are there too, with **Delete workspace** for their files.
 Open a folder row to set permissions for future approvals. Choose **Read only**,
 **Read & write** or **Custom** for individual permissions. To run a program with GPU access,
-enable **Run** and **GPU** under **Custom** and use the server's Run mode.
+enable **Run** and **GPU** under **Custom** and use the server's Run mode. **Network** lets those programs
+[connect to other computers](#network-of-scoped-commands).
 When the amber indicator signals a request, check the device key, name, path and permissions.
 Choose **Allow once**, **Always allow** or **Deny**. Always allowing full access makes the
 device trusted, including commands as your account and desktop control. With a lower limit the
@@ -434,8 +481,8 @@ inspect its owner and directory. **Stop job** requests cancellation using the sa
 
 An invite pairs one computer while nobody is at this one. Neither side uses a terminal.
 
-1. **Here**, choose **Devices → Invite friend**. Pick **Use my AI agents**, **Share a folder** or
-   **Full PC access**, how long the access lasts and until when the code can be used. **Create &
+1. **Here**, choose **Devices → Invite friend**. Pick **Use my AI agents**, **Sandbox workspace**,
+   **Share a folder** or **Full PC access**, how long the access lasts and until when the code can be used. **Create &
    copy** puts one long code, `eco-invite-1:…`, on the clipboard. Send it in a private chat.
 2. **On the other computer**, choose **Devices → Pair computer → Enter code → Paste → Connect**.
    After an invite for the agents, **Add to T3 Code** is the only step left.
@@ -451,7 +498,8 @@ yours in **This PC → Advanced → Coordinator**.
 | Withdraw | **Devices → Open invites → Revoke**, until it is used. Later, the device under **Devices**, as any other. |
 | Gives | What you chose, from the moment it is used. The other computer can connect here and not the other way around. |
 | Agents | On any folder of the other computer, with the agents you picked. No access to files, screen or commands here. |
-| Folder | Read, write, or also run, on one shared folder. |
+| Sandbox workspace | Read, write and run in [a new empty folder](#sandbox-workspaces) that Eco makes, without your files. **Network** and **GPU** are off until you turn them on. |
+| Folder | Read, write, or also run, on one shared folder. With run, **Network** and **GPU** as above. |
 | Full access | As **Full access** for a device, after a second click. When its time ends the device is no longer paired. |
 
 Whoever has the code can use it, so treat it as a password. Eco keeps only a BLAKE3 digest of its
@@ -462,6 +510,7 @@ A device that was removed gets none of its old permissions back with an invite.
 
 ```sh
 eco invite create --agents claude,codex --for 1w --expires 24h --name ana   # prints the code
+eco invite create --workspace rwxn --for 1w                                 # without rights: rwx, offline
 eco invite create --share docs rw --for 1d
 eco invite create --full --for 12h
 eco invite list                       # ID, seconds left, name and what it gives
@@ -972,7 +1021,8 @@ export ECO_CAPABILITY=SIGNED_GRANT_FROM_PREVIOUS_COMMAND
 ```
 
 A grant binds the server and client identities, expiry, operations and directory. The letters are
-`r` for file reads and metadata, `w` for writes, `x` for processes and jobs, and `t` for forwarding.
+`r` for file reads and metadata, `w` for writes, `x` for processes and jobs, `t` for forwarding, and `n` for the
+[network](#network-of-scoped-commands) of the processes of a subdirectory.
 The server mode and grant both apply. Forwarding grants use the full-root scope `.`, and targets
 are reachable wherever the daemon account can connect.
 
@@ -984,7 +1034,7 @@ replacing its destination. An expired upload leaves the destination untouched.
 On Linux with Landlock ABI 3 or newer, an `x` grant can target a subdirectory. Run, PTY and
 detached jobs inherit that directory boundary. They can read system tool directories, write
 inside the granted project, and receive a minimal environment. A seccomp filter denies creation
-of network sockets and access to selected host-wide interfaces. This is filesystem and process
+of network sockets without `n` and access to selected host-wide interfaces. This is filesystem and process
 confinement for builds with local dependencies. It does not impose CPU or disk quotas.
 Systems that cannot enforce the scope reject a scoped execution request. An explicit `x` grant
 for the full root `.` uses the daemon account's ordinary privileges. Signed job lifetimes also
@@ -1075,6 +1125,7 @@ detached job, and pairing through the approval dialog with denial, approval and 
 python3 -B src/smoke.py
 python3 -B src/shares_test.py
 python3 -B src/unattended_test.py
+python3 -B src/workspace_test.py       # needs a C compiler; skips HTTPS without internet
 python3 -B src/extended_test.py
 python3 -B src/pty_job_test.py
 python3 -B src/shell_test.py

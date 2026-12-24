@@ -9,7 +9,7 @@ import s "vendor:sdl3"
 import eco ".."
 
 Child :: enum {Server, Helper, Query, Detached}
-Remote :: enum {None, Pair, Join, Shares, Agent, Request, PC, Control, View, DiscoverAgents, RequestAgents, T3Add, T3Remove, Redeem}
+Remote :: enum {None, Pair, Join, Shares, Agent, Request, PC, Control, View, DiscoverAgents, RequestAgents, T3Add, T3Remove, Redeem, Discard}
 Task :: struct {
     process: ^s.Process,
     kind: Remote,
@@ -452,6 +452,7 @@ query :: proc(a: ^App, kind: Remote, host: string, share := "") {
     case .Shares: args = {exe, "--host", host, "shares"}
     case .T3Add: args = {exe, "--host", host, "t3", "add"}
     case .T3Remove: args = {exe, "--host", host, "t3", "remove"}
+    case .Discard: args = {exe, "share", "remove", host}
     case .None: return
     }
     a.task.process = spawn(a, .Query, args, kind == .Join || kind == .Redeem)
@@ -468,6 +469,7 @@ query :: proc(a: ^App, kind: Remote, host: string, share := "") {
     if kind == .RequestAgents { message = fmt.tprintf("Waiting for %s to approve agents for %s…", host, share) }
     if kind == .PC || kind == .Control { message = fmt.tprintf("Waiting for %s to allow full access…", host) }
     if kind == .View { message = fmt.tprintf("Waiting for %s to let you watch its screen…", host) }
+    if kind == .Discard { message = "Deleting the workspace…"; notice(a, message) }
     if kind == .T3Add { message = fmt.tprintf("Checking the agents on %s…", host) }
     replace(&a.result, message)
     a.dirty = true
@@ -506,6 +508,7 @@ redeemed :: proc(a: ^App, output: string) {
         if !ok { continue }
         switch grant.kind {
         case .Agents: agents = true
+        case .Workspace: result = fmt.tprintf("You have your own folder there, %s.", grant.what)
         case .Share: result = fmt.tprintf("You can use the folder %s.", grant.what)
         case .Full: result = "You have full access to that computer."
         }
@@ -552,6 +555,13 @@ poll_task :: proc(a: ^App) {
     s.DestroyProcess(task.process)
     task.process = nil
     a.ask_next = 0  // The answer may have changed what is allowed.
+    if task.kind == .Discard {
+        replace(&a.result, "")
+        replace(&a.grant, "")
+        a.refresh, a.scroll = 0, 0
+        notice(a, "Workspace deleted" if code == 0 else strings.trim_prefix(output, "eco: "))
+        return
+    }
     if code != 0 {
         if task.kind == .Agent && strings.contains(output,"allow once requires a foreground terminal") {
             terminal(a,task.host,"",true)

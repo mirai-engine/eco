@@ -577,7 +577,7 @@ server_page :: proc(a: ^App, y0: int) -> int {
     return y + 8
 }
 
-right_names :: [?]string{"Read","Write","Run","Tunnel","Watch screen","GPU"}
+right_names :: [?]string{"Read","Write","Run","Tunnel","Watch screen","GPU","Network"}
 
 rights_summary :: proc(mask: u8) -> string {
     if mask == eco.CAP_READ { return "Read only" }
@@ -595,6 +595,7 @@ short_rights :: proc(mask: u8) -> string {
     if mask == eco.CAP_READ { return "Read" }
     if mask == eco.CAP_READ|eco.CAP_WRITE { return "R/W" }
     if mask == eco.CAP_READ|eco.CAP_WRITE|eco.CAP_RUN { return "R/W/Run" }
+    if mask == eco.WORKSPACE_RIGHTS|eco.CAP_NET { return "R/W/Run/Net" }
     s := rights_summary(mask)
     return "Custom" if len(s) > 14 else s
 }
@@ -608,13 +609,14 @@ rights_editor :: proc(a: ^App, y0: int, intent: Intent, revoke := false) -> int 
     if a.custom {
         width := (w-212)/2
         fill(a,{176,y,width*2,138},panel,true,12)
+        share, shown := eco.find_share(&a.policy,intent.value), 0
         for label,i in right_names {
-            if u8(1)<<uint(i) == eco.CAP_VIEW { continue }
-            x := 176+width*(i/3)
-            pos := 1 if i==5 else i%3
-            if pos != 0 { fill(a,{x+16,y+46*pos,width-32,1},line) }
             bit := u8(1)<<uint(i)
-            title := "GPU (needs Run)" if bit == eco.CAP_GPU && a.rights & eco.CAP_RUN == 0 else label
+            if share == nil || bit & eco.share_rights(share) == 0 { continue }
+            x, pos := 176+width*(shown/3), shown%3
+            shown += 1
+            if pos != 0 { fill(a,{x+16,y+46*pos,width-32,1},line) }
+            title := fmt.tprintf("%s (needs Run)",label) if bit & (eco.CAP_GPU|eco.CAP_NET) != 0 && a.rights & eco.CAP_RUN == 0 else label
             toggle(a,{x,y+46*pos,width,46},title,{kind=.Right,index=i},a.rights & bit != 0)
         }
         y += 154
@@ -629,6 +631,7 @@ rights_editor :: proc(a: ^App, y0: int, intent: Intent, revoke := false) -> int 
         text(a,{36,y,w-72,24},"Tunnel extends beyond this folder.",warn,0)
         y += 28
     }
+    if a.rights & (eco.CAP_NET|eco.CAP_RUN) == eco.CAP_NET|eco.CAP_RUN { y += 8+paragraph(a,36,y,w-72,NETWORK_NOTE,warn) }
     if a.rights == 0 {
         text(a,{36,y,w-72,24},"Select at least one permission.",warn,0)
         y += 28
@@ -642,8 +645,15 @@ rights_editor :: proc(a: ^App, y0: int, intent: Intent, revoke := false) -> int 
     }
     fill(a,{36,y+8,w-72,1},line)
     y += 26
+    if intent.kind == .Preset && a.confirm == .Workspace {
+        text(a,{36,y,w-380,40},"Delete it with all its files?",warn)
+        button(a,{w-334,y,110,40},"Cancel",{kind=.Select,value=intent.value})
+        button(a,{w-212,y,176,40},"Delete workspace",{kind=.Remove,value=intent.value},danger)
+        return y+60
+    }
     if intent.kind == .Preset {
-        button(a,{28,y,148,40},"Stop sharing",{kind=.Remove,key=intent.value},danger)
+        share := eco.find_share(&a.policy,intent.value)
+        button(a,{28,y,168,40},"Delete workspace…" if share != nil && share.workspace else "Stop sharing",{kind=.Remove,value=intent.value},danger)
     } else if revoke {
         button(a,{28,y,148,40},"Unassign",{kind=.Revoke,key=intent.key,value=intent.value},danger)
     }
@@ -684,9 +694,13 @@ shares_page :: proc(a: ^App, y0: int) -> int {
         return y+80
     }
     for share in a.policy.shares {
-        devices, now := 0, eco.unix_now()
+        devices, now, detail := 0, eco.unix_now(), share.path
+        if share.workspace { detail = "Sandbox workspace, nobody has access" }
         for rule in a.policy.rules {
-            if rule.name == share.name && (rule.expiry == 0 || rule.expiry > now) { devices += 1 }
+            if rule.name != share.name || rule.expiry != 0 && rule.expiry <= now { continue }
+            devices += 1
+            if !share.workspace { continue }
+            for &peer in a.peers { if peer.key == rule.key { detail = fmt.tprintf("Sandbox workspace of %s",device_name(a,&peer)) } }
         }
         r := Box{36, y, w-72, 68}
         hover := hit_area(a, r, {kind=.Select, value=share.name})
@@ -698,7 +712,7 @@ shares_page :: proc(a: ^App, y0: int) -> int {
         }
         left_end := draw_badges_right(a, w-74, y+21, 26, badges[:])
         text(a, {80, y+10, max(80, left_end - 88), 26}, share.name, accent if hover else ink)
-        text(a, {80, y+38, max(80, left_end - 88), 20}, share.path, muted, 0)
+        text(a, {80, y+38, max(80, left_end - 88), 20}, detail, muted, 0)
         draw_glyph(a, .Chevron_Right, w-66, y+26, 15, accent if hover else muted)
         fill(a, {52, y+67, w-104, 1}, line)
         y += 68
@@ -1394,7 +1408,7 @@ remote_agents :: proc(a: ^App, y0: int, host, key: string) -> int {
                 y += 28
                 any_folder = true
             }
-            row(a,y,share.name,"Full access" if grant.mask == eco.SHARE_ALL else
+            row(a,y,share.name,"Full access" if grant.mask & eco.CAP_VIEW != 0 else
                 fmt.tprintf("%s  ·  %s",short_rights(grant.mask),time_left(grant.expiry,eco.unix_now())),"Send request",
                 {kind=.RequestAgents,key=host,value=share.name})
             y += 70

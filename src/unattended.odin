@@ -37,11 +37,11 @@ CLAIM_VOUCHER :: u8(3) // and what opens the coordinator
 UNATTENDED_GONE :: "that invite was already used, expired or was withdrawn. Ask for another one"
 UNATTENDED_BUSY :: "that computer is saving other changes"
 
-Invite_Kind :: enum u8 { Agents, Share, Full }
+Invite_Kind :: enum u8 { Agents, Workspace, Share, Full }
 
 Invite_Grant :: struct {
     kind: Invite_Kind,
-    what: string,   // the agents, or the folder
+    what: string,   // the agents, or the folder. That of a workspace is made when the invite is used
     no_usage: bool, // of the agents
     mask: u8,       // on the folder
     ttl: u64,       // seconds from its use, 0 without end
@@ -163,7 +163,7 @@ invites_path :: proc() -> string {
     return fmt.tprintf("%s/invites.conf", home) if home != "" else ""
 }
 
-invite_kinds :: [Invite_Kind]string{.Agents = "agents", .Share = "share", .Full = "full"}
+invite_kinds :: [Invite_Kind]string{.Agents = "agents", .Workspace = "workspace", .Share = "share", .Full = "full"}
 
 // Kind, what, how and for how many seconds. "eco invite join" prints it too.
 invite_grant_text :: proc(g: Invite_Grant) -> string {
@@ -171,7 +171,7 @@ invite_grant_text :: proc(g: Invite_Grant) -> string {
     how := ""
     #partial switch g.kind {
     case .Agents: how = "no-usage" if g.no_usage else "usage"
-    case .Share: how = rights_text(g.mask)
+    case .Workspace, .Share: how = rights_text(g.mask)
     }
     return fmt.tprintf("%s\t%s\t%s\t%d", kinds[g.kind], g.what, how, g.ttl)
 }
@@ -184,9 +184,10 @@ parse_invite_grant :: proc(f: []string) -> (g: Invite_Grant, ok: bool) {
     case "agents":
         g.kind, g.no_usage = .Agents, f[2] == "no-usage"
         return g, valid_providers(g.what) && (g.no_usage || f[2] == "usage")
-    case "share":
-        g.kind, g.mask = .Share, parse_rights(f[2])
-        return g, valid_name(g.what) && g.mask != 0 && g.mask & CAP_VIEW == 0
+    case "share", "workspace":
+        g.kind, g.mask = .Share if f[0] == "share" else .Workspace, parse_rights(f[2])
+        folder := Share{workspace = g.kind == .Workspace}
+        return g, valid_name(g.what) && g.mask != 0 && g.mask &~ share_rights(&folder) == 0
     case "full":
         g.kind = .Full
         return g, g.what == "" && f[2] == ""
@@ -287,6 +288,12 @@ listen_addresses :: proc(listen: net.Endpoint) -> []net.Endpoint {
 
 // Eco Control and the command line make invites with this.
 create_unattended :: proc(grant: Invite_Grant, life: u64, addresses: []net.Endpoint, name := "") -> (code: string, error: string) {
+    grant, v := grant, Unattended_Code{name = invite_name(machine_name())}
+    random_bytes(v.token[:])
+    defer crypto.zero_explicit(&v.token, len(v.token))
+    voucher := invite_voucher(v.token[:])
+    invite := Unattended{proof = invite_proof(v.token[:]), tag = voucher_tag(voucher[:]), name = name}
+    if grant.kind == .Workspace { grant.what = fmt.tprintf("%s%s", WORKSPACE_PREFIX, invite_id(&invite)) }
     if life == 0 || life > UNATTENDED_LIFE_MAX { return "", "an invite can wait up to 30 days" }
     if name != "" && !valid_name(name) { return "", "use a short name without spaces" }
     if _, valid := parse_invite_grant(strings.split(invite_grant_text(grant), "\t", context.temp_allocator)); !valid {
@@ -295,7 +302,6 @@ create_unattended :: proc(grant: Invite_Grant, life: u64, addresses: []net.Endpo
     if env("ECO_PEER") != "" { return "", "clear ECO_PEER first" }
     relay, configured := saved_relay()
     if !configured { return "", "check the coordinator settings" }
-    v := Unattended_Code{name = invite_name(machine_name())}
     if relay.address != "" {
         v.relay, _ = net.parse_endpoint(relay.address)
         _ = decode_key(relay.key, v.relay_key[:])
@@ -324,12 +330,9 @@ create_unattended :: proc(grant: Invite_Grant, life: u64, addresses: []net.Endpo
     now := unix_now()
     prune_invites(&invites, now)
     if len(invites.open) >= INVITES_MAX { return "", "too many open invites. Withdraw some first" }
-    random_bytes(v.token[:])
-    defer crypto.zero_explicit(&v.token, len(v.token))
     v.expires = now+life
-    voucher := invite_voucher(v.token[:])
-    append(&invites.open, Unattended{proof = invite_proof(v.token[:]), tag = voucher_tag(voucher[:]),
-                                     created = now, expires = v.expires, name = name, grant = grant})
+    invite.created, invite.expires, invite.grant = now, v.expires, grant
+    append(&invites.open, invite)
     if !save_invites(&invites) { return "", "cannot save the invite" }
     return encode_unattended(&v), ""
 }
@@ -388,6 +391,11 @@ create_cli :: proc(args: []string) -> int {
         switch args[i] {
         case "--no-usage": grant.no_usage = true; continue
         case "--full": grant.kind, grant.what = .Full, ""; chosen += 1; continue
+        case "--workspace":
+            grant.kind, grant.what, grant.mask = .Workspace, "", WORKSPACE_RIGHTS
+            chosen += 1
+            if i+1 < len(args) && !strings.has_prefix(args[i+1], "--") { i += 1; grant.mask = parse_rights(args[i]) }
+            continue
         }
         if i+1 >= len(args) { return error_exit(USAGE) }
         value, valid := args[i+1], true
@@ -407,7 +415,7 @@ create_cli :: proc(args: []string) -> int {
         if !valid { return error_exit("invalid duration", value) }
         i += 1
     }
-    if chosen > 1 || grant.no_usage && grant.kind != .Agents { return error_exit("choose one of --agents, --share or --full") }
+    if chosen > 1 || grant.no_usage && grant.kind != .Agents { return error_exit("choose one of --agents, --workspace, --share or --full") }
     addresses := make([dynamic]net.Endpoint, context.temp_allocator)
     if address != "" {
         ep, valid := net.parse_endpoint(address)
@@ -466,7 +474,12 @@ apply_invite :: proc(s: ^Server, p: ^Sharing, key: [32]byte, label: string, g: I
     switch g.kind {
     case .Agents:
         peer.agents = {host = hex_key(key), identity = hex_key(s.identity.public), providers = g.what, expiry = expiry, no_usage = g.no_usage}
-    case .Share:
+    case .Workspace, .Share:
+        if g.kind == .Workspace {
+            share := new_share(g.what, workspace_path(g.what))
+            share.mask, share.workspace = g.mask, true
+            append(&p.shares, share)
+        }
         if find_share(p, g.what) == nil { return {}, false, "the folder of that invite is not shared any more" }
         if peer.trusted { break }
         rule := Rule{key, g.what, g.mask, expiry}
@@ -512,7 +525,9 @@ redeem_invite :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, message: 
         prune_invites(&invites, now)
         // The invite is spent before anything is given, so a failure in between gives nothing twice.
         if !save_invites(&invites) { fail_call(stream, call, "that computer cannot save the invite"); return }
-        if !save_policy(s.policy_file, &policy) || new && !trust_put(s.clients, entry, false) {
+        made := grant.kind == .Workspace && create_workspace(grant.what)
+        if made != (grant.kind == .Workspace) || !save_policy(s.policy_file, &policy) || new && !trust_put(s.clients, entry, false) {
+            if made { _ = remove_workspace(grant.what) }
             _ = policy.enabled && save_private(s.policy_file, transmute([]byte)old_policy)
             _ = save_private(invites_path(), transmute([]byte)old_invites)
             fail_call(stream, call, "that computer cannot save the pairing")
@@ -763,7 +778,7 @@ join_unattended :: proc(v: ^Unattended_Code, wanted: string, switching: bool) ->
         name, unique = new_host_name(hosts[:], v.name, v.host)
         if !unique { return error_exit("choose a new computer name") }
     }
-    share := grant.what if grant.kind == .Share else ""
+    share := grant.what if grant.kind == .Share || grant.kind == .Workspace else ""
     if host != nil { share = host.share }
     if v.relay.port != 0 {
         saved, _ := saved_relay()

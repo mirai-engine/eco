@@ -191,8 +191,8 @@ valid_request :: proc(name: string) -> bool {
 
 request_target :: proc(p: ^Sharing, name: string) -> ^Share {
     switch name {
-    case REQUEST_PC: return new_clone(Share{name, ".", SHARE_ALL, 0}, context.temp_allocator)
-    case REQUEST_VIEW: return new_clone(Share{name, ".", CAP_VIEW, 0}, context.temp_allocator)
+    case REQUEST_PC: return new_clone(Share{name = name, path = ".", mask = SHARE_ALL}, context.temp_allocator)
+    case REQUEST_VIEW: return new_clone(Share{name = name, path = ".", mask = CAP_VIEW}, context.temp_allocator)
     }
     return find_share(p,name)
 }

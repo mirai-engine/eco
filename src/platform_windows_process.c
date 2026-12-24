@@ -14,7 +14,7 @@ typedef struct EcoSandbox {
     wchar_t name[48];
     PSID sid;
     HANDLE directory;
-    BOOL gpu, granted;
+    BOOL gpu, network, granted;
 } EcoSandbox;
 
 int eco_scope_supported(void) { return 1; }
@@ -55,7 +55,7 @@ static void close_sandbox(EcoSandbox *box) {
     *box = (EcoSandbox){0};
 }
 
-static BOOL open_sandbox(EcoSandbox *box, int scope, BOOL gpu, BOOL writable) {
+static BOOL open_sandbox(EcoSandbox *box, int scope, BOOL gpu, BOOL network, BOOL writable) {
     EcoDescriptor *root = eco_descriptor(scope);
     ULONG nonce[4];
     if (!root || root->type != EC_FILE ||
@@ -70,6 +70,7 @@ static BOOL open_sandbox(EcoSandbox *box, int scope, BOOL gpu, BOOL writable) {
     if (expected) FreeSid(expected);
     if (!valid) return FALSE;
     box->gpu = gpu;
+    box->network = network;
     box->directory = ReOpenFile(root->input, READ_CONTROL | WRITE_DAC | FILE_LIST_DIRECTORY,
                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                 FILE_FLAG_BACKUP_SEMANTICS);
@@ -171,7 +172,8 @@ static int track(HANDLE process, HANDLE job, HPCON terminal, int terminal_fd) {
     return -1;
 }
 
-int eco_child_poll(int id, uint32_t *status) {
+int eco_child_poll(int id, int confined, uint32_t *status) {
+    (void)confined; // The job ends with every command.
     if (id <= 0 || id >= CHILDREN || !children[id].process) return -1;
     EcoChild *child = &children[id];
     DWORD wait = WaitForSingleObject(child->process, 0);
@@ -222,12 +224,21 @@ static HANDLE create_process(char *const args[], const wchar_t *directory, HANDL
     }
 
     SECURITY_CAPABILITIES capabilities = {0};
+    // Out to the internet. The local network is privateNetworkClientServer, and no capability gives this computer.
+    BYTE internet[SECURITY_MAX_SID_SIZE];
+    DWORD internet_size = sizeof(internet);
+    SID_AND_ATTRIBUTES granted = {.Sid = internet, .Attributes = SE_GROUP_ENABLED};
     DWORD64 mitigation = PROCESS_CREATION_MITIGATION_POLICY_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON;
     wchar_t environment[4 * MAX_PATH];
     if (ok && box) {
         capabilities.AppContainerSid = box->sid;
+        if (box->network) {
+            ok = CreateWellKnownSid(WinCapabilityInternetClientSid, NULL, internet, &internet_size);
+            capabilities.Capabilities = &granted;
+            capabilities.CapabilityCount = 1;
+        }
         flags |= CREATE_UNICODE_ENVIRONMENT;
-        ok = scoped_environment(environment, 4 * MAX_PATH) &&
+        ok = ok && scoped_environment(environment, 4 * MAX_PATH) &&
              UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
                                        &capabilities, sizeof(capabilities), NULL, NULL);
         if (ok && !box->gpu)
@@ -281,7 +292,7 @@ static void close_handles(HANDLE handles[3]) {
 }
 
 int eco_spawn(char *const args[], int fds[2], int workdir, int *to_child, int scope,
-              int allow_gpu, int writable) {
+              int allow_gpu, int allow_net, int writable) {
     EcoDescriptor *dir = eco_descriptor(workdir);
     wchar_t *directory = dir ? eco_working_directory(dir->input) : NULL;
     if (!directory) return -1;
@@ -296,7 +307,7 @@ int eco_spawn(char *const args[], int fds[2], int workdir, int *to_child, int sc
         eco_spawn_pipe(TRUE, &host[1], &handles[1]) < 0 ||
         eco_spawn_pipe(TRUE, &host[2], &handles[2]) < 0) goto cleanup;
 
-    if (scope >= 0 && !open_sandbox(&sandbox, scope, allow_gpu, writable)) goto cleanup;
+    if (scope >= 0 && !open_sandbox(&sandbox, scope, allow_gpu, allow_net, writable)) goto cleanup;
     HANDLE process = create_process(args, directory, handles, NULL, CREATE_NO_WINDOW, &job, scope >= 0 ? &sandbox : NULL);
     if (!process) goto cleanup;
     id = track(process, job, NULL, -1);
@@ -314,7 +325,7 @@ int eco_spawn(char *const args[], int fds[2], int workdir, int *to_child, int sc
 }
 
 int eco_spawn_pty(char *const args[], int *master, int workdir, unsigned short rows,
-                 unsigned short cols, int scope, int allow_gpu, int writable) {
+                 unsigned short cols, int scope, int allow_gpu, int allow_net, int writable) {
     if (!rows || !cols || rows > SHRT_MAX || cols > SHRT_MAX) return -1;
     EcoDescriptor *dir = eco_descriptor(workdir);
     wchar_t *directory = dir ? eco_working_directory(dir->input) : NULL;
@@ -329,7 +340,7 @@ int eco_spawn_pty(char *const args[], int *master, int workdir, unsigned short r
     if (FAILED(CreatePseudoConsole((COORD){(SHORT)cols, (SHORT)rows}, handles[0], handles[1], 0, &console)))
         goto cleanup;
 
-    if (scope >= 0 && !open_sandbox(&sandbox, scope, allow_gpu, writable)) goto cleanup;
+    if (scope >= 0 && !open_sandbox(&sandbox, scope, allow_gpu, allow_net, writable)) goto cleanup;
     HANDLE process = create_process(args, directory, handles, console, 0, &job, scope >= 0 ? &sandbox : NULL);
     if (!process) goto cleanup;
     id = track(process, job, console, output);
