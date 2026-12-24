@@ -320,10 +320,9 @@ EXPORT void eco_view_close(Viewer *v) {
     free(v);
 }
 
-EXPORT Viewer *eco_view_open(const char *title, const char *font, int control) {
+EXPORT Viewer *eco_view_open(const char *title, const char *font) {
     Viewer *v = calloc(1, sizeof(*v));
     if (!v) return NULL;
-    v->control = control;
     SDL_SetAppMetadata("Eco", NULL, NULL);
     if (!SDL_Init(SDL_INIT_VIDEO) || !TTF_Init() ||
         !SDL_CreateWindowAndRenderer(title, 1152, 648, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY,
@@ -466,6 +465,12 @@ static int control_event(Viewer *v, const SDL_Event *ev, Input *out) {
     if (move) return MOVE;
     out->a = ev->button.button == SDL_BUTTON_RIGHT ? 1 : ev->button.button == SDL_BUTTON_MIDDLE ? 2 : 0;
     return down ? MOUSE_DOWN : MOUSE_UP;
+}
+
+// Whether what is typed and pointed at here goes to the other computer.
+EXPORT void eco_view_control(Viewer *v, int on) {
+    v->control = on;
+    SDL_SetWindowKeyboardGrab(v->window, on && v->screen == VIDEO && focused(v));
 }
 
 // Waits up to wait ms. Returns a desktop_wire action, 0 with none left, CLOSED or RETRY.

@@ -49,6 +49,8 @@ Link :: struct {
     grant_expiry: u64,
     rights: u8,
     confined: bool,
+    screen_used: Screen, // by the last single command, at screen_at
+    screen_at: time.Tick,
     scope_key, client_key: [32]byte,
     invite: [32]byte, // it came to use this one, and does nothing else
 }

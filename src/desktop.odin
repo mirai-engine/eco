@@ -60,11 +60,13 @@ full_pc :: proc(link: ^Link) -> bool {
     return !link.confined && link.rights & required == required
 }
 
+request_info :: proc(body: []byte) -> bool { return len(body) == 2 && body[1] == byte(dw.Action.Info) }
+
 // What an operation takes. Reading the clipboard is control too.
 desktop_needs :: proc(op: Op, body: []byte) -> u8 {
     #partial switch op {
     case .Desktop_Capture, .Desktop_Stream: return CAP_VIEW
-    case .Desktop_Query: if len(body) == 2 && body[1] == byte(dw.Action.Info) { return CAP_VIEW }
+    case .Desktop_Query: if request_info(body) { return CAP_VIEW }
     }
     return CAP_CONTROL
 }
@@ -96,8 +98,14 @@ frame_arrived :: proc(stream: ^Stream, desktop: ^Desktop_Call) -> bool {
            tp.stream_unacknowledged(&stream.link.net.endpoint, stream.id) == 0
 }
 
+// How long a single picture, click or key counts as somebody on the screen.
+SCREEN_LINGER :: 3*time.Second
+
 // A link with a live screen: "watch" or "control", once the helper has answered.
 screen_session :: proc(link: ^Link) -> (kind: Screen) {
+    if link.screen_at != {} && time.tick_since(link.screen_at) < SCREEN_LINGER && link.rights & CAP_VIEW != 0 {
+        kind = link.screen_used if link.rights & CAP_CONTROL != 0 else .Watch
+    }
     for stream in link.streams {
         call := cast(^Server_Call)stream.application if stream != nil else nil
         if call == nil || call.done || call.desktop == nil || call.desktop.response_len == 0 { continue }
@@ -142,6 +150,10 @@ open_desktop :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body:
                 if control != nil && !control.done && control.op == .Desktop_Control { fail_call(other, control, SCREEN_AGAIN) }
             }
         }
+    }
+    if !video && call.op != .Desktop_Control && !(call.op == .Desktop_Query && request_info(body)) {
+        stream.link.screen_used = .Control if desktop_needs(call.op, body) == CAP_CONTROL else .Watch
+        stream.link.screen_at = time.tick_now()
     }
     desktop := new(Desktop_Call)
     desktop.phase, desktop.socket = .Connecting, server.desktop_socket

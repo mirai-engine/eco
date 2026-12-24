@@ -17,7 +17,8 @@ View_Input :: struct {
 
 Viewer :: struct {
     __handle: dynlib.Library,
-    open: proc "c"(title, font: cstring, control: c.int) -> rawptr,
+    open: proc "c"(title, font: cstring) -> rawptr,
+    control: proc "c"(viewer: rawptr, on: c.int),
     video: proc "c"() -> c.int,
     status: proc "c"(viewer: rawptr, failed: c.int, heading, detail: cstring),
     notice: proc "c"(viewer: rawptr, text: cstring),
@@ -120,7 +121,7 @@ desktop_view :: proc(payload: []byte, view_only: bool) -> int {
     path := fmt.tprintf("%s/eco-viewer.%s", filepath.dir(exe), dynlib.LIBRARY_FILE_EXTENSION)
     v := new(View)
     defer free(v)
-    if n, ok := dynlib.initialize_symbols(&v.api, path, "eco_view_"); !ok || n != 7 {
+    if n, ok := dynlib.initialize_symbols(&v.api, path, "eco_view_"); !ok || n != 8 {
         return view_exit(fmt.tprintf("cannot load %s: %s", path, dynlib.last_error()))
     }
     defer dynlib.unload_library(v.__handle)
@@ -129,7 +130,7 @@ desktop_view :: proc(payload: []byte, view_only: bool) -> int {
     copy(v.request[:], payload)
     if v.video() == 0 { v.request[5] = byte(dw.Codec.Mjpeg) }
     text :: proc(value: string) -> cstring { return strings.clone_to_cstring(value, context.temp_allocator) }
-    v.window = v.open(text(v.host if v.host != "" else "Eco"), text(ui_font()), c.int(!view_only))
+    v.window = v.open(text(v.host if v.host != "" else "Eco"), text(ui_font()))
     if v.window == nil { return view_exit("cannot open a window here") }
     defer v.close(v.window)
     for {
@@ -170,6 +171,8 @@ view_session :: proc(v: ^View) -> (reason: string) {
     control: c.int = -1
     defer close_fd(&control)
     ready := false
+    v.control(v.window, 0)
+    defer v.control(v.window, 0)
     asked: time.Tick
     for eco_stopping() == 0 {
         _, _ = runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
@@ -179,7 +182,11 @@ view_session :: proc(v: ^View) -> (reason: string) {
             if kind == 0 { break }
             if !ready { continue }
             body := view_input(&v.event, dw.Action(kind), settings.capture, v.input[:])
-            if len(body) > 0 && !send_control(control, body) { close_fd(&control); ready = false }
+            if len(body) > 0 && !send_control(control, body) {
+                close_fd(&control)
+                ready = false
+                v.control(v.window, 0)
+            }
         }
         if !v.view_only && v.shown && control < 0 && (asked == {} || time.tick_since(asked) >= 2*time.Second) {
             asked, control = time.tick_now(), dial_local()
@@ -192,14 +199,14 @@ view_session :: proc(v: ^View) -> (reason: string) {
             packet: [MESSAGE_MAX]byte
             msg := read_local(control, packet[:])
             switch {
-            case len(msg) > 0 && Op(msg[0]) == .Ready: ready = true
+            case len(msg) > 0 && Op(msg[0]) == .Ready: ready = true; v.control(v.window, 1)
             case len(msg) > 0 && Op(msg[0]) == .Info:
                 text := sentence(string(msg[1:]))
                 if strings.contains(text, "Accessibility") {
                     text = fmt.tprintf("%s blocks control.\nAllow Eco there in System Settings › Privacy & Security › Accessibility.", v.host if v.host != "" else "That computer")
                 }
                 v.notice(v.window, strings.clone_to_cstring(text, context.temp_allocator))
-            case: close_fd(&control); ready = false
+            case: close_fd(&control); ready = false; v.control(v.window, 0)
             }
         }
         for _ in 0..<128 {

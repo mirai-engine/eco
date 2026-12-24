@@ -284,7 +284,10 @@ def two_way():
         assert helper.requests.qsize() == 2
         no_input(left,mac,no_control)
         nothing_but_screen(left,mac)
-        assert helper.requests.qsize() == 2 and rows(right,"screen") == []
+        assert helper.requests.qsize() == 2
+        # A single picture also shows, for a moment.
+        assert rows(right,"screen")[0][2:] == ["watch","once"]
+        wait_for(lambda: rows(right,"screen") == [])
         assert "--watch\tv\n" == output(left,*mac,"permissions")
 
         def stream():
