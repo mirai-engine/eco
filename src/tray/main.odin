@@ -21,7 +21,6 @@ when ODIN_OS == .Darwin {
         eco_mac_settings :: proc "c" (page: i32) ---
         eco_mac_panel :: proc "c" () -> rawptr ---
         eco_mac_front :: proc "c" (panel: rawptr) ---
-        eco_mac_shadow :: proc "c" (panel: rawptr) ---
     }
 }
 

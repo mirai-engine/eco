@@ -72,8 +72,7 @@ resize :: proc(p: ^Pane, w, h: int) {
     _ = s.SyncWindow(p.window)
 }
 
-// Nothing at all around the shape: what is transparent still adds its color to what is behind. The shadow
-// of the system tells the window apart.
+// Nothing at all around the shape: what is transparent still adds its color to what is behind.
 begin_float :: proc(p: ^Pane, color: u32, radius: int) -> bool {
     if !measure(p) { return false }
     p.base = color
@@ -83,18 +82,8 @@ begin_float :: proc(p: ^Pane, color: u32, radius: int) -> bool {
     return true
 }
 
-shadow :: proc(p: ^Pane) {
-    when ODIN_OS == .Darwin {
-        size := [2]int{p.width, p.height}
-        if p.shadow == size { return }
-        p.shadow = size
-        if panel := s.GetPointerProperty(s.GetWindowProperties(p.window), s.PROP_WINDOW_COCOA_WINDOW_POINTER, nil); panel != nil { eco_mac_shadow(panel) }
-    }
-}
-
 end_float :: proc(p: ^Pane) {
     _ = s.RenderPresent(p.renderer)
-    defer shadow(p)
     if p.shown { return }
     p.shown = true
     _ = s.SetHint(s.HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0")
@@ -109,7 +98,7 @@ end_float :: proc(p: ^Pane) {
 hide_float :: proc(p: ^Pane) {
     if !p.shown { return }
     _ = s.HideWindow(p.window)
-    p.shown, p.shadow, p.mx, p.my = false, {}, -1, -1
+    p.shown, p.mx, p.my = false, -1, -1
 }
 
 // Keeps what floats in its place and on top. True when something has to be drawn.

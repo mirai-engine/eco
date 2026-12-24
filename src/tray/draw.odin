@@ -52,7 +52,6 @@ Pane :: struct {
     engine: ^t.TextEngine,
     fonts: [Size]^t.Font,
     width, height, mx, my: int,
-    shadow: [2]int,           // the size of what has one
     clip, cover: Box,         // where the page shows, and what an open menu hides of it
     scale, window_scale: f32, // pixels and window units in a point
     base: u32,                // what is under the dimmed parts

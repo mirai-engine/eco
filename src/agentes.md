@@ -123,7 +123,7 @@ hacia su propia IP pública.
 
 Este paso no hace falta si el dueño de la otra PC ya usó `agents allow` sin `--share`.
 
-1. **En la Mac**, abrí **casa**, tocá **Ask** en **Its AI accounts** y elegí la carpeta donde van a trabajar sus agentes, o
+1. **En la Mac**, abrí **casa**, tocá **Ask** en **Its AI accounts** y elegí la carpeta que sus agentes pueden leer, o
    **Choose from this Mac** para otra. Eco le pone el nombre de la carpeta (`mirai`), se la comparte a casa y manda la solicitud.
 2. **En la Mac**, la carpeta queda arriba en **Read**, que alcanza para probar. Elegí **Edit and run** para que editen y
    corran tests. También podés ejecutar `eco --host casa --share mirai agents request`. La cruz cancela la espera.

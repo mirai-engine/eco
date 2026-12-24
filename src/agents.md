@@ -109,7 +109,7 @@ eco --host mac --share mirai list .
 
 ### Request access from the project computer
 
-Open **casa** in Eco, choose **Ask** next to **Its AI accounts** and select the folder where its agents will work. A folder
+Open **casa** in Eco, choose **Ask** next to **Its AI accounts** and select the folder that its agents can read. A folder
 that casa does not have yet is shared with it as **Read**. Raise it to **Edit** or **Edit and run** above if they need it. The equivalent CLI is `eco --host casa --share mirai agents request`.
 The request travels on the device connection. Only the folder name is sent. Keep the
 command running until the other computer responds or cancel it. The listener holds the

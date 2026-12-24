@@ -160,7 +160,9 @@ offer_button :: proc(a: ^App, right: ^int, y: int, host, name: string, allowed: 
     if allowed { button_left(a, right, y, do_label, do_it, style); return }
     if !asked(a, host, name) {
         button_left(a, right, y, ask_label, {kind = .Ask, key = host, value = name})
-        if a.note_device == host && a.note_name == name { note_left(a, right, y, a.note) }
+        // The row of the screen has two buttons, so it says itself which one.
+        screen := name == eco.REQUEST_WATCH || name == eco.REQUEST_CONTROL
+        if a.note_device == host && a.note_name == name && !screen { note_left(a, right, y, a.note) }
         return
     }
     w := text_width(a, wait_label)+10+ICON+13
@@ -199,6 +201,12 @@ remote_card :: proc(a: ^App, y0: int, d: ^Device) -> int {
                  {kind = .View, key = host, index = 1})
     offer_button(a, &right, middle, host, eco.REQUEST_WATCH, r.view, "Watch", "Ask to watch", "Asking to watch",
                  {kind = .View, key = host, index = 0}, .Normal if r.control else .Primary)
+    if a.note != "" && a.note_device == host && a.ask.process == nil {
+        switch a.note_name {
+        case eco.REQUEST_WATCH: note_left(a, &right, middle, fmt.tprintf("%s to watch", a.note))
+        case eco.REQUEST_CONTROL: note_left(a, &right, middle, fmt.tprintf("%s to control", a.note))
+        }
+    }
     row(a, y, ROW, .Pointer if r.control else .Eye, "Screen", r.view, right, true)
     y += ROW
     if !r.full {
@@ -277,7 +285,7 @@ agents_menu :: proc(a: ^App, y: int, d: ^Device) {
         append(&items, Menu_Item{label = share.name, glyph = .Folder, intent = {kind = .AskAgents, key = d.host, value = share.name}})
     }
     choose := Menu_Item{label = CHOOSE, glyph = .Plus, intent = {kind = .Browse, key = d.key, extra = d.host}}
-    draw_menu(a, y, items[:], &choose, "Folder where its agents will work")
+    draw_menu(a, y, items[:], &choose, "Folder its agents can read")
 }
 
 t3_task :: proc(a: ^App) -> bool { return a.task.kind == .T3Add || a.task.kind == .T3Remove }

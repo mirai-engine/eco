@@ -501,8 +501,8 @@ device without full access controls the screen, Eco refuses to give anybody more
 The same page has a second card, with what the other computer lets you do. What you do not have can be asked for there, and
 the cross takes the question back. **Said no** or **No answer** appears in the row that you asked. **Copy command** copies a
 command for a terminal: `eco --host casa --share Photos list .` for a folder, and `eco --host casa agents` for the AI
-accounts when T3 Code is not on this computer. **Ask** for the AI accounts first asks for the folder of yours where its
-agents will work, and gives it to that computer as **Read**. Choose **Edit** or **Edit and run** in the card above if they need it.
+accounts when T3 Code is not on this computer. **Ask** for the AI accounts first asks for the folder of yours that its
+agents can read, and gives it to that computer as **Read**. Choose **Edit** or **Edit and run** in the card above if they need it.
 
 ### Invite a friend
 

@@ -63,7 +63,7 @@ void *eco_mac_panel(void) {
         panel.releasedWhenClosed = NO;
         panel.opaque = NO;
         panel.backgroundColor = NSColor.clearColor;
-        panel.hasShadow = YES;
+        panel.hasShadow = NO; // it draws a grey line around
         panel.level = NSStatusWindowLevel;
         panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary |
                                    NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
@@ -75,19 +75,11 @@ void *eco_mac_panel(void) {
 void eco_mac_front(void *window) {
     @autoreleasepool {
         NSWindow *panel = (__bridge NSWindow *)window;
+        panel.hasShadow = NO;
         panel.level = NSStatusWindowLevel;
         panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary |
                                    NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
         [panel orderFrontRegardless];
-    }
-}
-
-// The shadow follows what is drawn. SDL leaves transparent windows without one.
-void eco_mac_shadow(void *window) {
-    @autoreleasepool {
-        NSWindow *panel = (__bridge NSWindow *)window;
-        panel.hasShadow = YES;
-        [panel invalidateShadow];
     }
 }
 
