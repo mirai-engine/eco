@@ -9,17 +9,17 @@ siempre se usan en tu Mac.
 Esteban te presta los agentes de su PC para usarlos en **cualquier carpeta** de la tuya. Nadie abre
 una terminal, y él no tiene que estar frente a su PC cuando te conectás.
 
-1. **Esteban** abre Eco y elige **Devices → Invite friend → Use my AI agents**. Marca los agentes, cuánto
-   dura el acceso y hasta cuándo sirve el código. Con **Create & copy** lo copia y te lo manda por un
+1. **Esteban** abre Eco y elige **Invite → My AI accounts**. Marca las cuentas y
+   hasta cuándo sirve el código. Con **Create and copy** lo copia y te lo manda por un
    chat privado.
-2. **Vos** abrís Eco y elegís **Devices → Pair computer → Enter code**. Tocá **Paste** y **Connect**. No hay
+2. **Vos** abrís Eco y elegís **Pair → Enter a code**. Tocá **Paste** y **Pair**. No hay
    dígitos para comparar ni nada que aprobar del otro lado.
 3. **Vos** tocás **Add to T3 Code**. Listo.
 
 La PC de Esteban tiene que estar prendida y con Eco aceptando conexiones. El código es una contraseña:
 sirve **una sola vez**, vence, y quien lo tenga recibe lo que Esteban eligió. Lo puede anular con
-**Revoke** en **Devices → Open invites** mientras nadie lo haya usado. Si están en casas distintas, Esteban
-necesita un [coordinador](relay.md) configurado en **This PC → Advanced**. El tuyo se configura solo con
+**Revoke**, en la primera página, mientras nadie lo haya usado. Si están en casas distintas, Esteban
+necesita un [coordinador](relay.md) configurado en **Settings → Advanced**. El tuyo se configura solo con
 el código. Con el mismo botón puede compartir una carpeta o dar acceso completo a su PC.
 
 Si las PCs ya están vinculadas, como indica el [punto 2](#2-conectá-las-dos-casas), también alcanza
@@ -80,28 +80,28 @@ no entiende el registro nuevo en la política de acceso.
 
 ## 2. Conectá las dos casas
 
-Si ya ves **Two-way** en **Devices**, pasá al punto 3. Para vincularlas por primera vez,
+Si la otra PC ya aparece en Eco con **You on casa**, pasá al punto 3. Para vincularlas por primera vez,
 abrí Eco e iniciá los dos servidores. Usá la misma versión en los dos equipos.
 
-1. **En tu Mac**, abrí **Devices → Pair computer → Create code**.
-   - **En la misma red**, elegí **Same network**. El descubrimiento usa la red local
+1. **En tu Mac**, abrí **Pair → Show a code**.
+   - **En la misma red**, elegí **On the same network**. El descubrimiento usa la red local
      IPv4, sin la VM. Ambos servidores deben usar el mismo puerto (por defecto 8443)
      y la red debe permitir difusión UDP entre los equipos.
-   - **En casas distintas**, elegí **Another network** después de configurar el
+   - **En casas distintas**, elegí **Over the internet** después de configurar el
      coordinador como se indica abajo.
-2. **En la PC de las cuentas**, abrí **Devices → Pair computer → Enter code**.
-   Escribí los ocho caracteres que ves en la Mac y pulsá **Connect**. Podés omitir el
+2. **En la PC de las cuentas**, abrí **Pair → Enter a code**.
+   Escribí los ocho caracteres que ves en la Mac y pulsá **Pair**. Podés omitir el
    guion y usar minúsculas. El nombre es opcional. El código se usa una sola vez y
    vence a los cinco minutos de crearlo, incluso si te queda pendiente la aprobación.
 3. **Compará los ocho dígitos de verificación** que ahora aparecen en las dos pantallas.
    Solo tenés que mirarlos. Si coinciden y reconocés la PC, aceptá en la Mac con
-   **Pair both ways**. Si difieren o la solicitud es inesperada, elegí **Deny**.
+   **Pair**. Si difieren o la solicitud es inesperada, elegí **Deny**.
 
 Podés dictar el código por teléfono y comparar los dígitos en la misma llamada. No hace
 falta pegar un enlace ni abrir WhatsApp Web. Alguien con acceso a la otra pantalla debe
-poder leerla y operar Eco durante esos minutos. **Cancel code** retira la invitación.
-El emparejamiento agrega los equipos nuevos como **Guest**. Los permisos para usar
-carpetas y agentes se otorgan aparte. Reemplazá `casa` y `mac` por los nombres de **Devices**.
+poder leerla y operar Eco durante esos minutos. **Cancel** retira la invitación.
+El emparejamiento agrega los equipos nuevos sin acceso. Los permisos para usar
+carpetas y agentes se otorgan aparte. Reemplazá `casa` y `mac` por los nombres que ves en Eco.
 
 **Configuración inicial entre casas.** Una VM puede actuar como coordinador si
 ejecuta esta versión de Eco y admite las claves públicas de ambos servidores. En cada
@@ -113,8 +113,8 @@ entre las PCs. Si los routers impiden el UDP directo, la VM no retransmite la se
 Una vez vinculadas, verificá `eco --host casa --pc route` en la Mac y
 `eco --host mac --pc route` en la otra PC.
 
-Si la red o el firewall bloquea las respuestas a la difusión local, usá **Pair computer →
-IP address** con una dirección accesible. Para la conexión en ambos sentidos, cada equipo
+Si la red o el firewall bloquea las respuestas a la difusión local, usá **Pair →
+By address** con una dirección accesible. Para la conexión en ambos sentidos, cada equipo
 debe poder recibir tráfico del otro en su puerto de Eco. Si ambas PCs están detrás del
 mismo router, la conexión por Internet también depende de que el router admita el retorno
 hacia su propia IP pública.
@@ -123,39 +123,32 @@ hacia su propia IP pública.
 
 Este paso no hace falta si el dueño de la otra PC ya usó `agents allow` sin `--share`.
 
-1. **En la Mac**, elegí **Folders → Add folder** y agregá la raíz del proyecto con el
-   nombre `mirai`. En **Devices → casa → What you allow casa → mirai**, otorgale a
-   esa PC el permiso de carpeta. Elegí **Read only** para probar. Para editar y correr
-   tests elegí **Custom** y activá lectura, escritura y ejecución. Dejá túneles y GPU
-   desactivados y guardá el permiso.
-2. **En la Mac**, elegí **Devices → casa → Ask to use agents → mirai**.
-   Solo aparecen carpetas locales con permiso para esa PC. También podés ejecutar
-   `eco --host casa --share mirai agents request`. Podés cancelar mientras esperás.
-3. **En la otra PC**, con Eco abierto el ícono cambia a amarillo. Abrí Eco, verificá el
-   dispositivo y la carpeta y elegí **Codex**, **Claude Code** o **Antigravity** en cualquier
-   combinación. **Share limits** permite mostrar
-   las cuotas. Incluso con esa opción apagada, los prompts pueden consumir la suscripción.
-   Elegí **Once** o **Always** y confirmá con **Allow** o rechazá con **Deny**. Si nadie responde
-   en cinco minutos, la solicitud vence y tenés que enviarla otra vez.
-4. **En la Mac**, elegí **Check availability** para consultar las sesiones y los modelos
-   disponibles. T3 solo hace falta en esta máquina.
+1. **En la Mac**, abrí **casa** y elegí **Add folder → Choose from this Mac** para compartir la raíz del proyecto.
+   Eco le pone el nombre de la carpeta (`mirai`). Elegí **Read** para probar, o **Edit and run** para editar y correr tests.
+2. **En la Mac**, en la misma página, elegí **Ask** en **Its AI accounts**. Si compartís varias carpetas con esa PC, elegí
+   cuál. También podés ejecutar `eco --host casa --share mirai agents request`. La cruz cancela la espera.
+3. **En la otra PC** aparece sola una ventana. Elegí **Codex**, **Claude Code** o **Antigravity** en cualquier
+   combinación y después **Allow once**, **Always allow** o **Deny**. Incluye las cuotas, que se pueden ocultar con
+   **Show my limits** en la página del equipo. Si nadie responde en cinco minutos, la solicitud vence y tenés que
+   enviarla otra vez.
+4. **En la Mac**, `eco --host casa agents` muestra las sesiones y los modelos disponibles. T3 solo hace falta en esta
+   máquina.
 
-**Once** sirve para la conexión actual. Podés hacer varias consultas y enviar varios
-prompts por esa conexión. Al reconectar necesitás otra autorización. **Always** dura
+**Allow once** sirve para la conexión actual. Podés hacer varias consultas y enviar varios
+prompts por esa conexión. Al reconectar necesitás otra autorización. **Always allow** dura
 hasta que revoques el permiso. La carpeta tiene su propio permiso. Si se lo sacás, los agentes
 pierden el acceso al proyecto aunque sigan visibles.
 
 **Si va a quedar sola la otra PC**, podés habilitar el acceso de antemano en
-**Devices → mac → What you allow mac → Let it use them…**. En **Its folder** elegí
-**Any folder**, o **Only one folder** y escribí `mirai`. Presioná **Allow all three**.
-Para elegir agentes por terminal, por ejemplo sin compartir las cuotas, usá
+**mac → Use my AI accounts**, y elegir abajo qué cuentas y si se ven las cuotas.
+Para limitarlo a una carpeta usá
 `eco --host mac --share mirai agents allow --no-usage codex claude`. La
-activación manual reemplaza el permiso anterior. Con **Any folder**, o si omitís
+activación manual reemplaza el permiso anterior. Desde Eco, o si omitís
 `--share`, podés usar los agentes en cualquier carpeta de tu Mac, sin compartirla.
 
 ## 4. Agregá los agentes a T3 Code
 
-En tu Mac elegí **Devices → casa → Add to T3 Code**. Eco agrega un proveedor por cada agente
+En tu Mac elegí **casa → Add to T3 Code**. Eco agrega un proveedor por cada agente
 aprobado, por ejemplo **Codex · casa**, y T3 los detecta sin reiniciarse. Si compartiste las
 cuotas, también agrega la fuente. Si el permiso es para una carpeta, abrí en T3 su raíz exacta.
 
@@ -194,7 +187,7 @@ Con `--share`, si el hilo usa otro directorio o un worktree aparte, Eco bloquea 
 
 ## 5. Mostrá las cuotas
 
-Si habilitaste **Share limits**, **Add to T3 Code** ya configuró la fuente. Consultá
+Si compartiste las cuotas, **Add to T3 Code** ya configuró la fuente. Consultá
 **Usage → Limits** en T3. La primera lectura puede tardar unos segundos y después se actualiza
 cada cinco minutos mientras Eco Control esté abierto.
 
@@ -209,10 +202,10 @@ Para asociar los límites a un hilo específico o exigir un token local, consult
   edición, cada comando y cada uso de un servidor MCP.
 - Eco nunca envía a la otra PC los comandos, direcciones ni claves de tus servidores MCP. Solo
   manda el nombre, la descripción y los parámetros de cada herramienta, y sus resultados.
-- Los permisos son por equipo. Una PC puede controlarte y otra no. En **This PC** ves qué puede
-  hacer cada una. El acceso completo, ver la pantalla, las carpetas y los agentes son permisos
+- Los permisos son por equipo. Una PC puede controlarte y otra no. En la página de cada equipo ves qué puede
+  hacer. El acceso completo, ver la pantalla, las carpetas y los agentes son permisos
   separados que podés combinar. Si `casa` ya tiene acceso completo a tu Mac no hace falta darle
-  la carpeta aparte, pero sí tenerla en **Folders**. Sus agentes igual trabajan solo en ella.
+  la carpeta aparte, pero sí compartirla con `eco share add`. Sus agentes igual trabajan solo en ella.
 - El permiso de carpeta es común a los agentes de la otra PC. Si le habilitás ejecución,
   quien use esa PC puede abrir la carpeta y ejecutar comandos en ella incluso por fuera de T3.
   Dalo solo a gente de confianza. Si puede escribir, podría cambiar un script que después ejecutes
@@ -224,8 +217,6 @@ Para asociar los límites a un hilo específico o exigir un token local, consult
 - Antigravity es experimental. Se probó con una sesión real de la CLI 1.6.1 y el modelo
   Gemini Neon (Low) en macOS. Eco admite únicamente respuestas estructuradas del perfil
   temporal. Si el proveedor responde con texto libre, Eco detiene la operación.
-- Para cortar el acceso a las cuentas, en la otra PC abrí **Devices → mac → What you
-  allow mac** y elegí **End agent access** para una conexión o **Revoke agents**
-  para un permiso guardado. También podés ejecutar `eco --host mac agents revoke`.
+- Para cortar el acceso a las cuentas, en la otra PC abrí **mac** y apagá **Use my AI accounts**. También podés ejecutar `eco --host mac agents revoke`.
   Para cortar el acceso al proyecto, revocá la carpeta en la Mac. Hacé ambas cosas si
   dejás de usar la conexión.

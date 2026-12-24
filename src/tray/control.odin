@@ -3,6 +3,7 @@ package tray
 import "core:c"
 import "core:fmt"
 import "core:strings"
+import sdl "vendor:sdl3"
 import eco ".."
 
 Pending :: struct {code, ticket, label, address: string}
@@ -18,9 +19,12 @@ Status :: struct {
     pending: Pending,
     access: Share_Request,
     sessions: map[string]int,
-    once: map[string]string,
+    screens: [dynamic]Screen_Row,
+    once: map[string][dynamic]string, // names of requests, by device
     agent_once: map[string]eco.Agent_Grant,
 }
+// Somebody is using the screen of this computer.
+Screen_Row :: struct {key, label: string, control, once: bool}
 
 hex_id :: proc(s: string, n: int) -> bool {
     if len(s) != n { return false }
@@ -33,7 +37,8 @@ hex_id :: proc(s: string, n: int) -> bool {
 parse_status :: proc(text: string) -> (s: Status, ok: bool) {
     if !strings.has_suffix(text, "\n") { return {}, false }
     s.sessions = make(map[string]int, context.temp_allocator)
-    s.once = make(map[string]string, context.temp_allocator)
+    s.once = make(map[string][dynamic]string, context.temp_allocator)
+    s.screens = make([dynamic]Screen_Row, context.temp_allocator)
     s.agent_once = make(map[string]eco.Agent_Grant, context.temp_allocator)
     rest := text
     for line in strings.split_iterator(&rest, "\n") {
@@ -75,17 +80,12 @@ parse_status :: proc(text: string) -> (s: Status, ok: bool) {
             s.agent_once[f[1]] = {share = f[2], providers = f[3], no_usage = f[4] == "no-usage"}
         case "once":
             if len(f)!=3 || !hex_id(f[1],64) || !eco.valid_request(f[2]) { return {},false }
-            scope := f[2]
-            switch scope {
-            case eco.REQUEST_PC: scope = "Full access"
-            case eco.REQUEST_CONTROL: scope = "Control screen"
-            case eco.REQUEST_WATCH: scope = "Watch screen"
-            }
-            previous := s.once[f[1]]
-            s.once[f[1]] = scope if previous=="" else fmt.tprintf("%s, %s",previous,scope)
+            if f[1] not_in s.once { s.once[f[1]] = make([dynamic]string, context.temp_allocator) }
+            append(&s.once[f[1]], f[2])
         case "screen":
             if len(f) != 5 || !hex_id(f[1], 64) || (f[3] != "watch" && f[3] != "control") ||
                (f[4] != "once" && f[4] != "always") { return {}, false }
+            append(&s.screens, Screen_Row{f[1], f[2], f[3] == "control", f[4] == "once"})
         case "session":
             if len(f) != 6 || !hex_id(f[1], 64) { return {}, false }
             s.sessions[f[1]] += 1
@@ -93,16 +93,6 @@ parse_status :: proc(text: string) -> (s: Status, ok: bool) {
         }
     }
     return s, s.mode != ""
-}
-
-agent_periods :: [?]string{"once","always"}
-agent_labels :: [?]string{"Once","Always"}
-agent_actions :: [?]string{"Allow once","Always allow"}
-
-agent_choices :: proc(a: ^App, ticket: string) {
-    if string(a.agent_ticket[:]) == ticket { return }
-    copy(a.agent_ticket[:], ticket)
-    a.agent_mask, a.agent_period = 15, 0
 }
 
 chosen_agents :: proc(mask: u8) -> (providers: string) {
@@ -113,19 +103,25 @@ chosen_agents :: proc(mask: u8) -> (providers: string) {
     return
 }
 
-agent_answer :: proc(q: Share_Request, mask: u8, period: int) -> string {
-    if !q.agents || !hex_id(q.ticket,32) || mask & 7 == 0 || period < 0 ||
-       period >= len(agent_periods) { return "" }
-    periods := agent_periods
-    return fmt.tprintf("allow-agents\t%s\t%s\t%s\t%s",q.ticket,periods[period],chosen_agents(mask),
-                       "usage" if mask & 8 != 0 else "no-usage")
-}
+Answer :: enum {Deny, Once, Always}
 
-decision :: proc(p: Pending, role: string) -> string {
-    if p.code == "" || p.ticket == "" { return "" }
-    if role == "deny" { return fmt.tprintf("deny\t%s@%s", p.code, p.ticket) }
-    if role != "full" && role != "guest" && role != "both" { return "" }
-    return fmt.tprintf("approve\t%s@%s\t%s", p.code, p.ticket, role)
+// What to tell the server about the request on the screen. Empty when there is nothing to say.
+answer_command :: proc(s: ^Status, ticket: string, answer: Answer, agents: u8) -> string {
+    lives := [Answer]string{.Deny = "", .Once = "once", .Always = "always"}
+    switch {
+    case ticket == "": return ""
+    case ticket == s.pending.ticket:
+        if answer == .Deny { return fmt.tprintf("deny\t%s@%s", s.pending.code, ticket) }
+        return fmt.tprintf("approve\t%s@%s\t%s", s.pending.code, ticket, "both" if eco.return_port(s.pending.label) != 0 else "guest")
+    case ticket != s.access.ticket: return ""
+    case s.access.agents:
+        if answer == .Deny { return fmt.tprintf("reject-agents\t%s", ticket) }
+        if chosen_agents(agents) == "" { return "" }
+        return fmt.tprintf("allow-agents\t%s\t%s\t%s\tusage", ticket, lives[answer], chosen_agents(agents))
+    case answer == .Deny: return fmt.tprintf("reject-share\t%s", ticket)
+    case s.access.mask == 0: return ""
+    }
+    return fmt.tprintf("allow-share\t%s\t%s", ticket, lives[answer])
 }
 
 // A busy or paused server must not block SDL. Only one short owner RPC is in flight.
@@ -137,8 +133,12 @@ Control :: struct {
     sent, size, used: int,
     rx: [8192]byte,
     last: string,
-    action, mark: bool,
+    action, up: bool, // up: the server answers
+    mark_next: u64,
+    waiting: string, // the owner's next action, while one is on its way
 }
+STATUS_EVERY :: 150 // ms, so that the marker follows a session at once
+MARKER_EVERY :: 800
 
 request :: proc(cn: ^Control, text: string, now: u64) -> bool {
     if cn.action || text == "" || len(text)+3 > len(cn.tx) { return false }
@@ -153,14 +153,31 @@ request :: proc(cn: ^Control, text: string, now: u64) -> bool {
     return true
 }
 
+// An action of the owner. It is never lost to one that is still on its way.
+send :: proc(a: ^App, text: string) {
+    if text == "" { return }
+    if a.control.action { replace(&a.control.waiting, text); return }
+    if request(&a.control, text, sdl.GetTicks()) { return }
+    replace(&a.answered, "")
+    notice(a, "Eco is starting. Try again in a moment.")
+}
+
 poll_control :: proc(a: ^App, now: u64) {
     cn := &a.control
     if cn.fd < 0 {
+        if cn.waiting != "" {
+            text := strings.clone(cn.waiting, context.temp_allocator)
+            replace(&cn.waiting, "")
+            send(a, text)
+            return
+        }
         if now < cn.next { return }
-        // The server shares the screen only while Eco keeps saying that it is open.
-        cn.mark = !cn.mark
-        cn.next = now + 250
-        if !request(cn, "marker" if cn.mark else "status", now) {
+        cn.next = now+STATUS_EVERY
+        // The server shares the screen only while Eco keeps saying that it can show who uses it.
+        mark := a.marker_ok && now >= cn.mark_next
+        if mark { cn.mark_next = now+MARKER_EVERY; cn.next = now }
+        if !request(cn, "marker" if mark else "status", now) {
+            cn.up, cn.next = false, now+STATUS_EVERY
             if cn.last != "" { replace(&cn.last, ""); a.dirty = true }
             return
         }
@@ -180,25 +197,18 @@ poll_control :: proc(a: ^App, now: u64) {
     if ok && reply == nil { return }
     eco.close_fd(&cn.fd)
     if cn.action {
-        cn.action, cn.next = false, 0
-        a.refresh = 0
-        message := "" if string(reply) == "ok\n" else "Request changed, expired or failed"
-        if strings.has_prefix(string(reply), "error\t") {
-            message = strings.trim_space(string(reply[6:]))
-        }
-        command := string(cn.tx[3: cn.size])
-        if message == "" && a.adding && strings.has_prefix(command, "approve\t") &&
-           strings.has_suffix(command, "\tboth") {
-            a.adding, a.focus = false, nil
-            message = "Pairing approved"
-        }
-        notice(a, message)
-    } else if string(cn.tx[3:cn.size]) == "marker" {
+        cn.action, cn.next, a.refresh, a.dirty = false, 0, 0, true
+        if string(reply) == "ok\n" { return }
+        // The request comes back if it is still there.
+        replace(&a.answered, "")
+        gone := false
+        for part in ([]string{"request changed", "no pending", "no matching", "access changed"}) { gone ||= strings.contains(string(reply), part) }
+        notice(a, "That request is no longer there." if gone else "That did not work. Try again.")
         return
-    } else {
-        _, valid := parse_status(string(reply))
-        if valid { replace(&cn.last, string(reply)) }
-        else { replace(&cn.last, "") }
     }
-    a.dirty = true
+    if string(cn.tx[3:cn.size]) == "marker" { return }
+    _, cn.up = parse_status(string(reply))
+    if cn.up && a.trouble != "" { replace(&a.trouble, ""); a.dirty = true } // It was started elsewhere.
+    next := string(reply) if cn.up else ""
+    if next != cn.last { replace(&cn.last, next); a.dirty = true }
 }

@@ -1,5 +1,6 @@
 package tray
 
+import "core:c"
 import "core:fmt"
 import "core:mem/virtual"
 import "core:os"
@@ -18,78 +19,92 @@ when ODIN_OS == .Darwin {
         eco_mac_reopened :: proc "c" () -> i32 ---
         eco_mac_window :: proc "c" (visible: i32) ---
         eco_mac_settings :: proc "c" (page: i32) ---
+        eco_mac_panel :: proc "c" () -> rawptr ---
+        eco_mac_front :: proc "c" (panel: rawptr) ---
     }
 }
 
-Page :: enum {Server, Shares, Devices}
-// Permissions that need a second click, with their consequences on screen.
-Confirm :: enum {None, Agents, Full, Watch, Invite, Workspace}
-Remote_Cache :: struct {text: string, known: bool, next: u64}
+THIS :: "this Mac" when ODIN_OS == .Darwin else ("this PC" when ODIN_OS == .Windows else "this computer")
+
+Page :: enum {Devices, Device, Pair, Invite, Settings}
+Menu :: enum {None, Folders, Agents}
+Confirm :: enum {None, Forget, Workspace, Invite}
 App :: struct {
+    using pane: Pane,
     home, config_path, clients, server_key, client_key, desktop_path, focus_path: string,
     cfg: Config,
-    window: ^s.Window,
-    renderer: ^s.Renderer,
-    canvas: ^s.Texture,
-    engine: ^t.TextEngine,
-    fonts: [3]^t.Font,
     icon: Icon,
     visible, dirty, quit, login, selected: bool,
     control: Control,
     status: Status,
     server, helper: ^s.Process,
+    wanted: bool, // the server has to start
+    trouble: string, // why it does not run
+    broken: string, // a file that Eco cannot read
     hosts: []eco.Host,
-    current: string,
     policy: eco.Sharing,
     peers: []eco.Trust_Entry,
-    peer_by_address: map[string]string,
-    paired: map[string]bool,
+    devices: []Device,
     jobs: []Job,
-    load_error: string,
     refresh, focus_check: u64,
-    task, quotas: Task,
+    task, ask, quotas: Task,
     // What remote devices allow this computer. Queried in the background.
     asking: Task,
-    allowed_host, allowed: string,
-    allowed_known: bool,
-    ask_next: u64,
     remote_cache: map[string]Remote_Cache,
     // Screen Recording and Accessibility on macOS, checked only when a device needs them.
     checking: Task,
-    mac_known, mac_screen, mac_input: bool,
+    mac_known, mac_screen, mac_input, mac_due: bool,
     mac_asked: [2]bool,
     mac_next, helper_until, helper_retry: u64,
-    message, result, address, alias, share, folder, peer, grant, inspected: string,
-    request_host, request_name: string,
-    invite_input: string,
+    helper_deaths: int,
+    message: string,
+    notice_until: u64,
+    page: Page,
+    device: string, // the one on the page
+    note, note_device: string, // how the last request to it ended
+    menu: Menu,
+    menu_first: int,
+    confirm: Confirm,
+    confirm_name: string,
+    naming_folder: bool,
+    folder_name, browse_for, browse_name: string,
+    result, address, alias, invite_input: string,
     pair_mode: int,
     // An invite being made, the last one made and those that nobody used yet.
-    inviting: bool,
     offer: Offer,
     invite_code: string,
     invites: []eco.Unattended,
     relay: eco.Saved_Relay,
-    relay_valid: bool,
-    joined: string, // the computer whose invite was just used, when it gave its agents
-    draft_relay: string,
-    host, draft_address, draft_path: string,
-    adding, custom, settings: bool,
-    confirm: Confirm,
-    choosing_agent_folder: bool,
+    advanced: bool,
+    draft_address, draft_path, draft_terminal, draft_relay: string,
     t3: []T3_Entry,
-    host_label: string,
-    agent_ticket: [32]byte,
+    // The request on the screen and who is using it.
+    popup: Pane,
+    popup_ticket, answered: string,
+    popup_since: u64,
     agent_mask: u8,
-    agent_period: int,
-    manual_share: string,
-    manual_one: bool, // only the folder that manual_share names
-    notice_until: u64,
-    rights: u8,
-    page: Page,
+    markers: [8]Marker,
+    marker_ok: bool,
+    blind: bool, // nothing tells a remote click from one of the owner
     focus: ^string,
-    width, height, scroll, bottom, mx, my, top: int,
-    hits: [dynamic]Hit,
-    scale, window_scale: f32,
+    enter: Intent,
+    scroll, bottom: int,
+}
+
+// What the policy, the owner's list and the pinned servers say about one computer.
+Device :: struct {name, key, host, address: string}
+device_id :: proc(d: ^Device) -> string { return d.key if d.key != "" else d.host }
+
+find_device :: proc(a: ^App, id: string) -> ^Device {
+    if id == "" { return nil }
+    for &d in a.devices { if d.key == id || d.host == id { return &d } }
+    return nil
+}
+
+// The name that the owner knows a device by.
+device_name :: proc(a: ^App, key: string, fallback := "") -> string {
+    d := find_device(a, key)
+    return d.name if d != nil else fallback
 }
 
 replace :: proc(dst: ^string, value: string) {
@@ -100,7 +115,7 @@ replace :: proc(dst: ^string, value: string) {
 
 notice :: proc(a: ^App, message: string) {
     replace(&a.message, message)
-    a.notice_until = s.GetTicks()+4000
+    a.notice_until = s.GetTicks()+5000
     a.dirty = true
 }
 
@@ -113,7 +128,7 @@ show :: proc(a: ^App, visible: bool) {
         _ = s.RaiseWindow(a.window)
     } else {
         _ = s.HideWindow(a.window)
-        a.focus, a.hits = nil, nil
+        a.focus, a.hits, a.menu = nil, nil, .None
     }
     a.visible, a.dirty, a.refresh = visible, true, 0
 }
@@ -146,61 +161,82 @@ edit :: proc(a: ^App, text: string, back := false) {
     a.selected, a.dirty = false, true
 }
 
-// SDL window coordinates already include pixel density on macOS and Wayland.
 scale_window :: proc(a: ^App) {
-    density := s.GetWindowPixelDensity(a.window)
-    next := max(1.0, s.GetWindowDisplayScale(a.window)/max(1.0,density))
-    if next == a.window_scale { return }
-    w,h: i32
-    _ = s.GetWindowSize(a.window, &w, &h)
-    ratio := next / max(1.0,a.window_scale)
-    a.window_scale = next
-    _ = s.SetWindowMinimumSize(a.window, i32(700*next), i32(460*next))
-    if ratio != 1 { _ = s.SetWindowSize(a.window, i32(f32(w)*ratio), i32(f32(h)*ratio)) }
+    previous := a.window_scale
+    if !measure(a) || a.window_scale == previous { return }
+    ratio := a.window_scale/max(1, previous)
+    _ = s.SetWindowMinimumSize(a.window, i32(700*a.window_scale), i32(460*a.window_scale))
+    if ratio != 1 { _ = s.SetWindowSize(a.window, i32(f32(a.width)*a.window_scale*ratio), i32(f32(a.height)*a.window_scale*ratio)) }
     a.dirty = true
+}
+
+// The window that an event is about. Without one it is Eco's own.
+pane_of :: proc(a: ^App, id: s.WindowID) -> (^Pane, ^Marker) {
+    window := s.GetWindowFromID(id)
+    if window == nil || window == a.window { return a, nil }
+    if window == a.popup.window { return &a.popup, nil }
+    for &m in a.markers { if m.window == window { return &m, &m } }
+    return a, nil
 }
 
 handle :: proc(a: ^App, e: ^s.Event) {
     #partial switch e.type {
     case .QUIT: a.quit = true
-    case .WINDOW_CLOSE_REQUESTED: show(a, false)
+    case .WINDOW_CLOSE_REQUESTED: if e.window.windowID == s.GetWindowID(a.window) { show(a, false) }
     case .WINDOW_DISPLAY_SCALE_CHANGED: scale_window(a)
     case .WINDOW_RESIZED, .WINDOW_PIXEL_SIZE_CHANGED, .WINDOW_EXPOSED: a.dirty = true
+    case .DISPLAY_ADDED, .DISPLAY_REMOVED, .DISPLAY_MOVED, .DISPLAY_CURRENT_MODE_CHANGED, .DISPLAY_USABLE_BOUNDS_CHANGED:
+        for &m in a.markers { m.placed = false }
+        a.dirty = true
+    case .WINDOW_MOUSE_LEAVE:
+        p, _ := pane_of(a, e.window.windowID)
+        p.mx, p.my, a.dirty = -1, -1, true
     case .USER:
         if e.user.code == -1 {
             if e.user.data1 != nil {
-                replace(&a.folder, string(cstring(e.user.data1)))
+                folder_chosen(a, string(cstring(e.user.data1)))
                 s.free(e.user.data1)
-                a.dirty = true
             }
         } else { quick(a, int(e.user.code)) }
     case .MOUSE_MOTION:
-        a.mx, a.my = int(e.motion.x/a.window_scale), int(e.motion.y/a.window_scale)
-        a.dirty = true
+        p, marker := pane_of(a, e.motion.windowID)
+        p.mx, p.my, a.dirty = int(e.motion.x/p.window_scale), int(e.motion.y/p.window_scale), true
+        if marker != nil && marker.dragging { drag(marker, e.motion.x, e.motion.y) }
     case .MOUSE_WHEEL:
-        a.scroll = clamp(a.scroll-int(e.wheel.y*48), 0, a.bottom)
+        if p, _ := pane_of(a, e.wheel.windowID); p != &a.pane { return }
+        if a.menu != .None { a.menu_first = max(0, a.menu_first-int(e.wheel.y)) }
+        else { a.scroll = clamp(a.scroll-int(e.wheel.y*48), 0, a.bottom) }
         a.dirty = true
+    case .MOUSE_BUTTON_UP:
+        for &m in a.markers { m.dragging = false }
     case .MOUSE_BUTTON_DOWN:
         if e.button.button != 1 { return }
-        a.focus, a.selected, a.dirty = nil, false, true
-        for hit in a.hits {
-            if inside(hit.rect, int(e.button.x/a.window_scale), int(e.button.y/a.window_scale)) {
-                dispatch(a, hit.intent)
-                break
-            }
+        p, marker := pane_of(a, e.button.windowID)
+        hit, found := hit_at(p, int(e.button.x/p.window_scale), int(e.button.y/p.window_scale))
+        a.dirty = true
+        if p == &a.pane {
+            a.focus, a.selected = nil, false
+            if !found { a.menu, a.confirm = .None, .None }
         }
+        if found { dispatch(a, hit.intent) }
+        else if marker != nil { marker.dragging, marker.grab = true, {e.button.x, e.button.y} }
     case .KEY_DOWN:
         ctrl := e.key.mod & (s.KMOD_CTRL | s.KMOD_GUI) != {}
         switch e.key.key {
         case s.K_ESCAPE:
-            if a.focus != nil { a.focus, a.dirty = nil, true }
-            else if a.settings { dispatch(a, {kind=.Settings}) }
-            else if a.adding || a.inviting || a.host != "" || a.peer != "" || a.grant != "" {
-                dispatch(a, {kind=.Page,index=int(a.page)})
-            } else { show(a, false) }
+            a.dirty = true
+            switch {
+            case a.focus != nil: a.focus = nil
+            case a.menu != .None || a.confirm != .None: a.menu, a.confirm = .None, .None
+            case a.page != .Devices: dispatch(a, {kind = .Page})
+            case: show(a, false)
+            }
         case s.K_Q: if ctrl { a.quit = true }
         case s.K_BACKSPACE: edit(a, "", true)
-        case s.K_RETURN: a.focus, a.dirty = nil, true
+        case s.K_RETURN:
+            if a.focus == nil { return }
+            a.focus, a.dirty = nil, true
+            if a.enter.kind != .None { dispatch(a, a.enter) }
         case s.K_A: if ctrl && a.focus != nil { a.selected, a.dirty = true, true }
         case s.K_V:
             if ctrl && a.focus != nil {
@@ -214,40 +250,45 @@ handle :: proc(a: ^App, e: ^s.Event) {
 
 load_data :: proc(a: ^App) {
     if a.visible { a.login, _ = eco.autostart("status") }
-    hosts, valid := eco.load_hosts(fmt.tprintf("%s/hosts.conf", a.home))
-    a.hosts = hosts[:]
-    data, _ := eco.read_config(fmt.tprintf("%s/current", a.home), 132)
-    a.current = strings.trim_space(string(data))
-    a.load_error = ""
-    if !valid { a.load_error = "Invalid hosts.conf" }
     a.t3 = load_t3(a.home)
-    a.policy, valid = eco.load_policy(eco.policy_path())
-    if !valid { a.load_error = "Invalid policy" }
+    broken := ""
+    pins: []eco.Trust_Entry
+    ok: bool
     invites: eco.Invites
-    invites, valid = eco.load_invites()
-    if !valid { a.load_error = "Invalid invites.conf" }
+    if invites, ok = eco.load_invites(); !ok { broken = "invites.conf" }
     a.invites = invites.open[:]
-    a.relay, a.relay_valid = eco.saved_relay()
-    if a.visible {
-        a.peers, valid = eco.trust_load(a.clients)
-        if !valid { a.load_error = "Invalid trust store" }
-        a.peer_by_address = make(map[string]string, context.temp_allocator)
-        a.paired = make(map[string]bool, context.temp_allocator)
-        pins, loaded := eco.trust_load(eco.servers_path())
-        if !loaded { a.load_error = "Invalid server list" }
-        now := eco.unix_now()
-        known := make(map[[32]byte]bool,context.temp_allocator)
-        for &peer in a.peers { if eco.trust_active(&peer,now) { known[peer.key] = true } }
-        for &pin in pins {
-            if known[pin.key] && eco.trust_active(&pin,now) {
-                a.peer_by_address[eco.trust_label(&pin)] = eco.hex_key(pin.key)
-            }
+    if pins, ok = eco.trust_load(eco.servers_path()); !ok { broken = "servers" }
+    hosts: [dynamic]eco.Host
+    if hosts, ok = eco.load_hosts(fmt.tprintf("%s/hosts.conf", a.home)); !ok { broken = "hosts.conf" }
+    a.hosts = hosts[:]
+    if a.peers, ok = eco.trust_load(a.clients); !ok { broken = "clients" }
+    if a.policy, ok = eco.load_policy(eco.policy_path()); !ok { broken = "policy.conf" }
+    if a.broken != "tray.conf" { replace(&a.broken, broken) }
+    a.relay, _ = eco.saved_relay()
+
+    now := eco.unix_now()
+    known := make(map[string]string, context.temp_allocator) // key by address
+    for &pin in pins { if eco.trust_active(&pin, now) { known[eco.trust_label(&pin)] = eco.hex_key(pin.key) } }
+    devices := make([dynamic]Device, context.temp_allocator)
+    listed := make(map[string]bool, context.temp_allocator)
+    for h in a.hosts {
+        d := Device{name = h.name, host = h.name, address = h.address}
+        for &peer in a.peers {
+            if key := eco.hex_key(peer.key); eco.trust_active(&peer, now) && known[h.address] == key && !listed[key] { d.key = key }
         }
-        for h in a.hosts {
-            if key := a.peer_by_address[h.address]; key != "" { a.paired[key] = true }
-        }
-        a.jobs = list_jobs(a.home)
+        listed[d.key] = true
+        append(&devices, d)
     }
+    for &peer in a.peers {
+        key := eco.hex_key(peer.key)
+        if !eco.trust_active(&peer, now) || listed[key] { continue }
+        label := eco.trust_label(&peer)
+        if strings.has_prefix(label, "both:") { label = label[strings.last_index_byte(label, ':')+1:] }
+        append(&devices, Device{name = label if label != "" else fmt.tprintf("pc-%s", key[:12]), key = key})
+    }
+    a.devices = devices[:]
+    if a.page == .Device && find_device(a, a.device) == nil { a.page = .Devices }
+    if a.visible { a.jobs = list_jobs(a.home) }
 }
 
 run :: proc(a: ^App) {
@@ -258,14 +299,9 @@ run :: proc(a: ^App) {
     _ = s.StartTextInput(a.window)
     when ODIN_OS == .Linux { a.icon.item = eco_sni_open() }
     defer destroy_icon(&a.icon)
-    defer stop(&a.task.process)
-    defer stop(&a.quotas.process)
-    defer stop(&a.asking.process)
-    defer stop(&a.checking.process)
+    defer for task in ([]^Task{&a.task, &a.ask, &a.quotas, &a.asking, &a.checking}) { stop(&task.process) }
     defer stop_server(a)
-    start_server(a)
-    a.t3 = load_t3(a.home)
-    sync_quotas(a)
+    a.wanted = true
     for !a.quit && eco.eco_stopping() == 0 {
         now := s.GetTicks()
         if a.message != "" && now >= a.notice_until { notice(a, "") }
@@ -276,6 +312,7 @@ run :: proc(a: ^App) {
         }
         watch_children(a)
         poll_task(a)
+        poll_ask(a)
         poll_control(a, now)
         poll_allowed(a, now)
         when ODIN_OS == .Darwin {
@@ -292,18 +329,25 @@ run :: proc(a: ^App) {
             load_data(a)
             context.temp_allocator = virtual.arena_allocator(&frame)
             a.refresh, a.dirty = now+1500, true
-            sync_helper(a, now)
+            if a.wanted && a.broken == "" { start_server(a) }
+            sync_quotas(a)
         }
+        sync_helper(a, now)
+        if poll_floating(a, now) { a.dirty = true }
         if a.dirty {
-            a.hits = nil
+            a.hits, a.popup.hits = nil, nil
+            for &m in a.markers { m.hits = nil }
             free_all(context.temp_allocator)
             a.status, _ = parse_status(a.control.last)
             a.dirty = false
             update_icon(a)
             if a.visible { draw(a) }
+            draw_floating(a, now)
         }
+        busy := a.control.fd >= 0 || a.visible || a.popup.shown || a.markers[0].shown
+        wait: i32 = 15 if busy else i32(clamp(i64(a.control.next)-i64(now), 5, 80))
         event: s.Event
-        if s.WaitEventTimeout(&event, 20 if a.control.fd >= 0 || a.visible else 80) { handle(a, &event) }
+        for more := s.WaitEventTimeout(&event, wait); more; more = s.PollEvent(&event) { handle(a, &event); if a.dirty { break } }
     }
 }
 
@@ -312,14 +356,13 @@ init_config :: proc(a: ^App) -> bool {
     if err != nil { return false }
     a.config_path = fmt.tprintf("%s/tray.conf", a.home)
     data, e := eco.read_config(a.config_path, 32768)
-    if e != nil && e != .Not_Exist { return false }
-    migrated := false
-    cfg, valid := parse_config(string(data), home, &migrated)
-    if !valid || (e == .Not_Exist || migrated) && !save_config(a.config_path,cfg) { return false }
+    cfg, valid := parse_config(string(data), home)
+    if !valid || e != nil && e != .Not_Exist {
+        replace(&a.broken, "tray.conf")
+        cfg, _ = parse_config("", home)
+    } else if e == .Not_Exist && !save_config(a.config_path, cfg) { return false }
     a.cfg = cfg
-    for field in ([]^string{&a.cfg.address, &a.cfg.root, &a.cfg.terminal}) {
-        field^ = strings.clone(field^)
-    }
+    for field in ([]^string{&a.cfg.address, &a.cfg.root, &a.cfg.terminal}) { field^ = strings.clone(field^) }
     a.clients = fmt.tprintf("%s/clients", a.home)
     a.server_key = fmt.tprintf("%s/server.key", a.home)
     a.client_key = eco.env("ECO_KEY")
@@ -331,45 +374,48 @@ init_config :: proc(a: ^App) -> bool {
         a.desktop_path = fmt.tprintf("%s/desktop.sock", a.home)
     }
     a.control.path, a.control.fd = z(control), -1
+    // The portal of Wayland moves the real pointer and does not say what is under it.
+    a.blind = ODIN_OS == .Linux && eco.env("WAYLAND_DISPLAY") != "" && eco.env("ECO_DESKTOP_BACKEND") != "x11"
     return eco.valid_local_path(control)
 }
 
+fatal :: proc(message: string) {
+    _ = s.ShowSimpleMessageBox({.ERROR}, "Eco", z(message), nil)
+    os.exit(eco.error_exit(message, s.GetError()))
+}
+
 main :: proc() {
-    a := App{home = eco.eco_home(), dirty = true, rights = 1, page = .Devices}
-    if !os.is_absolute_path(a.home) { os.exit(eco.error_exit("Expected an absolute ECO_HOME")) }
+    a := App{home = eco.eco_home(), dirty = true, agent_mask = 7}
+    if !os.is_absolute_path(a.home) { fatal("Eco cannot find its folder. Set ECO_HOME to an absolute path.") }
     when ODIN_OS != .Windows {
-        if eco.eco_check_private_dir(z(a.home)) != 1 {
-            os.exit(eco.error_exit("ECO_HOME must be a private directory (0700)"))
-        }
+        if eco.eco_check_private_dir(z(a.home)) != 1 { fatal(fmt.tprintf("Other users can open %s. Only you should.", a.home)) }
     }
     lock, focus := instance(a.home)
     if lock < 0 { return }
     defer eco.close_fd(&lock)
     a.focus_path = focus
-    if !init_config(&a) { os.exit(eco.error_exit("Invalid tray.conf or control path")) }
+    if !init_config(&a) { fatal(fmt.tprintf("Eco cannot write in %s.", a.home)) }
     _ = s.SetHint(s.HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0")
+    // Wayland lets no window stay on top or choose its place. Under Xwayland the marker can do both.
+    when ODIN_OS == .Linux { _ = s.SetHint(s.HINT_VIDEO_DRIVER, "x11,wayland") }
     when ODIN_OS == .Darwin {
         _ = s.SetHint(s.HINT_MAC_BACKGROUND_APP, "1")
         eco_mac_prepare()
         eco.migrate_login()
     }
-    if !s.Init({.VIDEO}) || !t.Init() { os.exit(eco.error_exit("SDL startup failed", s.GetError())) }
+    if !s.Init({.VIDEO}) || !t.Init() { fatal("Eco cannot open a window here.") }
     defer s.Quit()
     defer t.Quit()
     when ODIN_OS == .Darwin { eco_mac_started() }
     eco.eco_install_signals()
-    if !s.CreateWindowAndRenderer("Eco Control", 820, 680, {.HIDDEN, .RESIZABLE, .HIGH_PIXEL_DENSITY},
-                                  &a.window, &a.renderer) { os.exit(eco.error_exit("Window failed", s.GetError())) }
-    defer s.DestroyWindow(a.window)
-    defer s.DestroyRenderer(a.renderer)
-    defer if a.canvas != nil { s.DestroyTexture(a.canvas) }
+    if !s.CreateWindowAndRenderer("Eco", 820, 680, {.HIDDEN, .RESIZABLE, .HIGH_PIXEL_DENSITY},
+                                  &a.window, &a.renderer) { fatal("Eco cannot open a window here.") }
+    defer close_pane(&a.pane)
+    if !open_pane(&a.pane) || !init_icon(&a) { fatal("Eco cannot find a font for its window.") }
     scale_window(&a)
     if a.window_scale > 1 { _ = s.SetWindowPosition(a.window, s.WINDOWPOS_CENTERED, s.WINDOWPOS_CENTERED) }
-    a.engine = t.CreateRendererTextEngine(a.renderer)
-    defer t.DestroyRendererTextEngine(a.engine)
-    if a.engine == nil || !open_fonts(&a) { os.exit(eco.error_exit("Cannot open UI font", s.GetError())) }
-    defer for font in a.fonts { t.CloseFont(font) }
-    if !init_icon(&a) { os.exit(eco.error_exit("Cannot load Eco artwork", s.GetError())) }
+    open_floating(&a)
+    defer close_floating(&a)
     hidden := len(os.args) >= 2 && os.args[1] == "--hidden"
     when ODIN_OS == .Darwin { hidden ||= eco_mac_at_login() != 0 }
     if !hidden { show(&a, true) }

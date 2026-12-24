@@ -90,7 +90,7 @@ update_icon :: proc(a: ^App) {
     if surface == nil { return }
     defer s.DestroySurface(surface)
     _ = s.SetWindowIcon(a.window, surface)
-    toggle: cstring = "Hide Control Window" if a.visible else "Show Control Window"
+    toggle: cstring = "Hide Eco" if a.visible else "Open Eco"
     for host in icon.hosts { delete(host) }
     clear(&icon.hosts)
     names := make([]cstring, len(a.hosts), context.temp_allocator)
@@ -112,7 +112,7 @@ update_icon :: proc(a: ^App) {
         if icon.tray == nil { show(a, true); return }
         menu := s.CreateTrayMenu(icon.tray)
         icon.toggle = menu_entry(menu, toggle, 1)
-        entry := s.InsertTrayEntryAt(menu, -1, "Control Desktop", {.SUBMENU})
+        entry := s.InsertTrayEntryAt(menu, -1, "Open the screen of", {.SUBMENU})
         sub := s.CreateTraySubmenu(entry)
         if len(names) == 0 { s.SetTrayEntryEnabled(entry, false) }
         for name, i in names { menu_entry(sub, name, 4+i) }
@@ -125,7 +125,12 @@ quick :: proc(a: ^App, id: int) {
     case 1: show(a, !a.visible)
     case 3: a.quit = true
     case:
-        if id >= 4 && id-4 < len(a.icon.hosts) { query(a,.Control,a.icon.hosts[id-4]) }
+        if id < 4 || id-4 >= len(a.icon.hosts) { return }
+        host := a.icon.hosts[id-4]
+        r := a.remote_cache[host]
+        if allowed := parse_allowed(r.text); r.ok && allowed.view { open_desktop(a, host, allowed.control); return }
+        dispatch(a, {kind = .Device, key = host})
+        show(a, true)
     }
 }
 

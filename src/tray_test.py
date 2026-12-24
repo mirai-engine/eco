@@ -105,6 +105,14 @@ class Display:
         self.x.XDestroyImage(image)
         return value
 
+    def find(self, color, x0, y0, x1, y1):
+        """Where a button or a window of that color is."""
+        for y in range(y0, y1, 6):
+            for x in range(x0, x1, 6):
+                if self.pixel(x, y) & 0xffffff == color:
+                    return x, y
+        return None
+
     def click(self, x, y):
         self.xt.XTestFakeMotionEvent(self.d, 0, x, y, 0)
         for down in (1, 0):
@@ -154,7 +162,7 @@ def main():
                                          "--nofork", "--print-address=1", stdout=subprocess.PIPE))
         env["DBUS_SESSION_BUS_ADDRESS"] = bus.stdout.readline().decode().strip()
         watcher = Watcher(env["DBUS_SESSION_BUS_ADDRESS"])
-        xvfb = stack.enter_context(child("Xvfb", "-displayfd", "1", "-screen", "0", "820x680x24",
+        xvfb = stack.enter_context(child("Xvfb", "-displayfd", "1", "-screen", "0", "2000x700x24",
                                           "-nolisten", "tcp", stdout=subprocess.PIPE))
         env["DISPLAY"] = ":" + xvfb.stdout.readline().decode().strip()
         ui = Display(env["DISPLAY"])
@@ -162,192 +170,78 @@ def main():
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as port:
             port.bind(("127.0.0.1", 0))
             address = f"127.0.0.1:{port.getsockname()[1]}"
-        launcher = base/"terminal"
-        launcher.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/launch-args\"\n")
-        launcher.chmod(0o700)
-        agent = base/"codex"
-        agent.write_text("#!/bin/sh\ntouch \"$HOME/agent-launched\"\nexec sleep 25\n")
-        agent.chmod(0o700)
-        env["PATH"] = str(base) + os.pathsep + env["PATH"]
-        (home/"tray.conf").write_text(f"listen_addr={address}\nroot_path={root}\n"
-                                      f"agent_command=claude\nterminal_command={launcher}\n")
+        (home/"tray.conf").write_text(f"listen_addr={address}\nroot_path={root}\nterminal_command=true\n")
         eco("host", "add", "lab", address)
         tray = stack.enter_context(child(TRAY, "--hidden", env=env))
         wait(lambda: watcher.sender)
         # Connections are allowed as soon as the tray opens.
         wait(lambda: watcher.badge() == "ff46dca1")
         menu = watcher.menu()
-        assert menu["Control Desktop"][1][0][1]["label"] == "lab"
+        assert menu["Open the screen of"][1][0][1]["label"] == "lab"
+        # The window is in the middle, and a request at the right of it.
+        page, card, primary, popup, pill = 0x0b1415, 0x122022, 0x7cebc6, 0x143630, 0x28524a
+        left, top = (2000-820)//2, (700-680)//2
+        shown = lambda: ui.find(page, left+200, top+600, left+230, top+630)
         watcher.call(ITEM, "Activate", "(ii)", 0, 0)
-        wait(lambda: ui.pixel(219, 71) == 0x48edc4)
+        wait(shown)
+        ui.click(left+300, top+600)  # Give the newly mapped window the focus.
         ui.type("\x1b")
-        wait(lambda: ui.pixel(219, 71) == 0)
+        wait(lambda: not shown())
         subprocess.run([TRAY], env=env, check=True, timeout=3)
-        wait(lambda: ui.pixel(219, 71) == 0x48edc4)
-        ui.click(40, 30)  # Give the newly mapped X11 window focus before activating controls.
-        time.sleep(.25)
-        ui.click(80, 395)
-        wait(lambda: entry.exists())
-        ui.click(80, 395)
-        wait(lambda: not entry.exists())
-        watcher.click("Stop Allowing Connections")
-        wait(lambda: watcher.badge() == "ff96a2b4" and not (home/"control").exists())
-        watcher.click("Allow Connections")
-        wait(lambda: watcher.badge() == "ff46dca1")
-        assert watcher.menu()["Quit"][0] == menu["Quit"][0]
+        wait(shown)
         assert eco("control", "status") == "running\tRun"
-        ui.click(200, 185)
-        wait(lambda: watcher.badge() == "ff96a2b4" and not (home/"control").exists())
-        ui.click(200, 185)
-        wait(lambda: watcher.badge() == "ff46dca1")
-        assert eco("control", "status") == "running\tRun"
+
         client = dict(env, ECO_HOME=str(base/"client"), ECO_KEY=str(base/"key"))
         key = cli("keygen", client["ECO_KEY"], env=client).stdout.decode().strip()
-        pair = stack.enter_context(child(BINARY, "pair", address, "guest", env=client,
-                                          stdout=subprocess.PIPE, text=True))
+
+        def answer(color=primary):
+            """Presses the button of the request, once it takes clicks."""
+            wait(lambda: watcher.badge() == "ffffba53")
+            spot = wait(lambda: ui.find(color, 1590, 12, 1990, 320))
+            ui.click(*spot)
+            wait(lambda: not ui.find(popup, 1590, 12, 1990, 320))
+
+        pair = stack.enter_context(child(BINARY, "pair", address, "guest", env=client, stdout=subprocess.PIPE, text=True))
         wait(lambda: watcher.badge() == "ffffba53")
         _, code, pub, label, ip, ticket = eco("control", "pending").split("\t")
         assert re.fullmatch(r"\d{4}-\d{4}", code) and re.fullmatch(r"[a-f0-9]{32}", ticket)
         assert code in pair.stdout.readline() and pub == key and label == "guest" and "127.0.0.1" in ip
         assert cli("control", "approve", code+"@"+"0"*32, "full", env=env, check=False).returncode
-        wait(lambda: ui.pixel(16, 98) == 0x322a20)
-        ui.click(120, 148)
-        assert pair.wait(5) == 0 and f"peer\t{key}\tguest" in eco("access", "list")
-        wait(lambda: watcher.badge() == "ff46dca1")
-        ui.click(311, 38)
-        wait(lambda: ui.pixel(311, 71) == 0x48edc4)
-        ui.click(715, 118)
-        wait(lambda: ui.pixel(640, 355) == 0x48edc4)
-        ui.click(230, 192)
-        ui.type("docs")
-        ui.click(220, 252)
-        ui.type(str(root))
-        ui.click(735, 360)
-        wait(lambda: "share\tdocs\t" in eco("share", "list"))
-        wait(lambda: ui.pixel(191, 252) == 0x28524a)
-        ui.click(455, 260)
-        ui.click(680, 346)
-        wait(lambda: eco("share", "list").endswith("rw\t"))
-        ui.click(417, 32)
-        wait(lambda: ui.pixel(417, 71) == 0x48edc4)
-        ui.click(120, 190)
-        wait(lambda: ui.pixel(50, 290) == 0x48edc4)
-        ui.click(695, 159)
-        wait(lambda: (home/"current").exists())
-        assert (home/"current").read_text() == "lab"
-        # Use an explicit daemon so the test owns every process, even after a failure.
-        pin = cli("trust", "list", base/"client"/"servers", env=client).stdout.decode().split("\t")[0]
-        eco("trust", "add", home/"servers", pin, address)
-        eco("host", "add", "lab", address, client["ECO_KEY"])
-        target = dict(row.split("\t") for row in eco("--host", "lab", "status").splitlines())
-        daemon = stack.enter_context(child(BINARY, "client", target["socket"], address,
-                                           client["ECO_KEY"], pin, env=env))
-        wait(lambda: Path(target["socket"]).exists())
-        scoped = dict(row.split("\t") for row in eco("--host","lab","--share","docs","status").splitlines())
-        folder_env = dict(env,ECO_SHARE="docs")
-        folder_daemon = stack.enter_context(child(BINARY,"client",scoped["socket"],address,
-                                                  client["ECO_KEY"],pin,env=folder_env))
-        wait(lambda: Path(scoped["socket"]).exists())
-        # Each desktop action must ask for its precise scope before opening the viewer.
-        for x, scope in ((280, "--watch"), (120, "--control")):
-            ui.click(x, 286)
-            wait(lambda: watcher.badge() == "ffffba53" and ui.pixel(16,98) == 0x112e29)
-            assert eco("control", "pending").split("\t")[4] == scope
-            ui.click(754, 184)
-            wait(lambda: watcher.badge() == "ff46dca1" and ui.pixel(16,98) != 0x112e29)
-            assert f"peer\t{key}\tguest" in eco("access", "list")
-        # The page now shows that this device has no access yet and offers to ask for it.
-        wait(lambda: ui.pixel(50, 290) == 0x1b2e30)
-        assert eco("--host", "lab", "--pc", "permissions") == ""
-        ui.click(484, 286)
-        wait(lambda: ui.pixel(621, 347) == 0x48edc4)
-        ui.click(120, 347)
-        ui.type("docs")
-        ui.click(680, 347)
-        wait(lambda: watcher.badge() == "ffffba53" and ui.pixel(16,98) == 0x112e29)
-        assert f"\t{key}\tguest\tdocs\trw\t" in eco("control", "pending")
-        ui.click(420, 184)
-        wait(lambda: "once\t" in eco("control","status") and watcher.badge() == "ff46dca1")
-        assert "grant" not in eco("access","list")
-        ui.click(530, 347)
-        wait(lambda: "share\tdocs\n" in eco("--host", "lab", "status"))
-        eco("host", "scope", "lab")
-        ui.click(417, 32)
-        wait(lambda: ui.pixel(417, 71) == 0x48edc4)
-        ui.click(496, 286)
-        ui.click(680, 201)  # End this device's temporary access.
-        wait(lambda: "once\t" not in eco("control","status"))
-        wait(lambda: ui.pixel(58,244) == 0x2b4041)
-        pending = stack.enter_context(child(BINARY,"--host","lab","request","docs",env=env))
-        wait(lambda: watcher.badge()=="ffffba53" and ui.pixel(16,98)==0x112e29)
-        ui.click(632,184)
-        assert pending.wait(5)==0
-        wait(lambda: watcher.badge()=="ff46dca1" and f"grant\t{key}\tdocs\trw" in eco("access","list"))
-        ui.click(140, 400)
-        wait(lambda: ui.pixel(390, 207) == 0x28524a)
-        ui.click(680, 212)
-        wait(lambda: ui.pixel(755, 320) == 0x506667)
-        ui.click(680, 320)
-        ui.click(680, 546)
-        wait(lambda: "docs\trwg\t" in eco("access", "list"))
-        ui.click(140, 400)
-        wait(lambda: ui.pixel(604, 207) == 0x28524a)
-        ui.click(100, 546)
-        wait(lambda: "grant" not in eco("access", "list"))
-        wait(lambda: "\tdocs\t" not in eco("control","sessions"))
-        pending = stack.enter_context(child(BINARY, "--host", "lab", "request", "docs", env=env))
-        wait(lambda: watcher.badge() == "ffffba53" and ui.pixel(16,98) == 0x112e29)
-        ui.click(632, 184)
-        assert pending.wait(5) == 0
-        wait(lambda: watcher.badge() == "ff46dca1" and f"grant\t{key}\tdocs\trw" in eco("access", "list"))
-        ui.click(200, 213)  # Full access asks for a second click before it changes anything.
-        wait(lambda: ui.pixel(45, 340) == 0x322a20)
-        assert f"{key}\tfull" not in eco("access", "list")
-        ui.click(666, 418)
-        wait(lambda: f"{key}\tfull" in eco("access", "list"))
-        ui.click(311, 32)
-        wait(lambda: ui.pixel(311, 71) == 0x48edc4)
-        ui.click(100, 192)
-        wait(lambda: ui.pixel(390, 251) == 0x28524a)
-        ui.click(110, 347)
-        wait(lambda: not eco("share", "list"))
-        ui.click(417, 32)
-        wait(lambda: ui.pixel(417, 71) == 0x48edc4)
-        ui.click(140, 190)
-        wait(lambda: ui.pixel(50, 290) == 0x48edc4 and ui.pixel(475, 340) == 0x28524a)
-        for x, command in [(395,"gemini"), (259,"codex")]:
-            ui.click(x, 348)
-            wait(lambda: f"agent_command={command}\n" in (home/"tray.conf").read_text())
-        launch = base/"launch-args"
-        ui.click(475, 286)
-        wait(lambda: launch.exists() and len(launch.read_text().splitlines()) == 4)
-        assert launch.read_text().splitlines() == [str(BINARY), "--host", "lab", "shell"]
-        ui.click(700, 348)
-        wait(lambda: launch.exists() and len(launch.read_text().splitlines()) == 5)
-        args = launch.read_text().splitlines()
-        assert args[:4] == [str(BINARY), "--host", "lab", "attach"], args
-        wait(lambda: (base/"agent-launched").exists())
-        job = args[4]
-        assert job in eco("--host", "lab", "jobs") and key in eco("control", "sessions")
-        ui.click(417, 32)
-        wait(lambda: ui.pixel(417, 71) == 0x48edc4)
-        # One peer, no remaining shares. Inspect then cancel the active PTY.
-        wait(lambda: ui.pixel(703, 473) == 0x2b4041)
-        ui.click(210, 436)
-        ui.click(710, 525)
-        wait(lambda: (home/"jobs"/key/job/"status").exists())
-        daemon.terminate()
-        daemon.wait(3)
-        ui.click(219, 32)
-        wait(lambda: ui.pixel(219, 71) == 0x48edc4)
-        # Desktop follows per-device access in Run mode.
-        wait(lambda: (home/"desktop.sock").exists() and watcher.badge() == "ff46dca1")
+        answer()
+        assert pair.wait(5) == 0 and f"peer\t{key}\tguest\tnone" in eco("access", "list")
+
+        def ask(*args):
+            pin, _ = cli("trust", "list", base/"client/servers", env=client).stdout.decode().split("\t")[:2]
+            return stack.enter_context(child(BINARY, *args, env=dict(client, ECO_ADDR=address, ECO_PEER=pin)))
+
+        # Once lasts for the connection, and changes nothing that is saved.
+        request = ask("request", "--watch")
+        answer()
+        assert request.wait(5) == 0
+        assert f"once\t{key}\t--watch" in eco("control", "status")
+        assert f"peer\t{key}\tguest\tnone" in eco("access", "list")
+
+        # The page of the device: the second one of the list.
+        ui.click(left+300, top+66+8+4+56+28)
+        control = (left+820-42-30, top+66+4+28)
+        wait(lambda: ui.pixel(left+820-34, control[1]) & 0xffffff == card)
+        ui.click(*control)
+        wait(lambda: f"peer\t{key}\tguest\tcontrol" in eco("access", "list"))
+        wait(lambda: (home/"desktop.sock").exists())
+        wait(lambda: ui.find(pill, control[0]-20, control[1]-12, control[0]+20, control[1]+12))
+        full = (left+820-60, top+66+4+3*56+28)
+        ui.click(*full)
+        wait(lambda: f"peer\t{key}\tfull\tcontrol" in eco("access", "list"))
+        ui.click(*full)
+        wait(lambda: f"peer\t{key}\tguest\tcontrol" in eco("access", "list"))
+
         children = Path(f"/proc/{tray.pid}/task/{tray.pid}/children").read_text().split()
         assert len(children) >= 2
         watcher.click("Quit")
         assert tray.wait(6) == 0
         assert not (home/"control").exists() and not (home/"desktop.sock").exists()
         assert not any(Path("/proc", pid).exists() for pid in children)
+
         # A separately owned listener must stay available after the tray exits.
         external = stack.enter_context(child(BINARY, "serve", address, home/"server.key",
                                               home/"clients", root, "read", env=env))
@@ -355,28 +249,11 @@ def main():
         watcher.sender = None
         observer = stack.enter_context(child(TRAY, env=env))
         wait(lambda: watcher.sender and watcher.badge() == "ff46dca1")
-        assert "Managed Elsewhere" in watcher.menu()
-        quit_id = watcher.menu()["Quit"][0]
-        ui.click(417, 32)
-        wait(lambda: ui.pixel(417, 71) == 0x48edc4)
-        ui.click(707, 115)
-        ui.click(250, 187)
-        ui.type("second")
-        ui.click(256, 248)
-        ui.type(address)
-        ui.click(700, 316)
-        wait(lambda: watcher.badge() == "ffffba53")
-        assert "\tsecond\t" in eco("control", "pending")
-        ui.click(104, 148)
-        wait(lambda: "second\t" in eco("host", "list"))
-        wait(lambda: len(watcher.menu()["Control Desktop"][1]) == 2)
-        assert watcher.menu()["Quit"][0] == quit_id
         watcher.click("Quit")
         assert observer.wait(5) == 0
         assert external.poll() is None and eco("control", "status") == "running\tRead"
-        print("Autostart, Xvfb pixels, SNI activation/menu, focus, server lifecycle, pairing, "
-              "share presets, approvals, host scope, grants, agent selection, PTY launch, job cancellation, helper cleanup, "
-              "host pairing, and external listener ownership passed")
+        print("Autostart, SNI activation and menu, focus, server lifecycle, pairing and requests in their window, "
+              "device page, helper cleanup and external listener ownership passed")
 
 
 if __name__ == "__main__":
