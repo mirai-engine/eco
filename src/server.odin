@@ -776,8 +776,6 @@ serve :: proc(endpoint: net.Endpoint, own: tp.Key_Pair, clients: string,
     fd := eco_root(root_c)
     if fd < 0 { return error_exit("cannot open the server root") }
     defer _ = eco_close(fd)
-    shell_path: [SHELL_PATH_MAX]byte
-    if access == .Run && eco_posix_shell(&shell_path[0], SHELL_PATH_MAX) <= 0 { return error_exit(SHELL_MISSING) }
     relay, configured := relay_for_endpoint(endpoint)
     if !configured {
         return error_exit("invalid IPv4 relay configuration")

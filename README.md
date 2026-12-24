@@ -21,10 +21,7 @@ for setup and [Devices](src/README.md#devices) for the difference between viewin
   check [permissions and active clients](src/relay.md#macos-local-network-access).
   v0.11.0 has loose binaries that need `brew install sdl3 sdl3_ttf ffmpeg`.
 - On Windows, extract the whole ZIP and open `Eco.exe`. The `app` folder holds the rest, with the
-  CLI at `app\eco.exe`. For desktop streaming, run `app\install-media.ps1` from PowerShell. It
-  downloads the matching FFmpeg build, verifies its SHA-256 and installs the four shared libraries
-  in `app`. The CLI and tray work without this download. Up to v0.13.0 there is no `Eco.exe`: open
-  `eco-tray.exe`.
+  CLI at `app\eco.exe`.
 - On Linux, see the release notes for the shared libraries required by the binaries.
 
 Upgrade both computers together and restart Eco. A saved desktop grant now permits viewing only.
@@ -33,9 +30,8 @@ Controlling the screen requires full access.
 ## Get started
 
 On macOS or Linux, run `./src/build.sh` to build `bin/eco`. On Windows, use the
-[Windows build instructions](src/README.md#build-and-run-on-windows). ECO on Windows requires
-[Git for Windows](https://git-scm.com/download/win): its Git Bash is the POSIX shell of `--sh`
-scripts, so scripts and agent recipes use one shell language on macOS, Linux and Windows.
+[Windows build instructions](src/README.md#build-and-run-on-windows). `--sh` scripts
+on a Windows computer need [Git for Windows](https://git-scm.com/download/win): they run in its Git Bash, so scripts and agent recipes use one shell language on macOS, Linux and Windows.
 
 Follow the [pairing instructions](src/README.md#build-and-pair) to authorize a client. Choose `run`
 when starting the server if the client should be able to run tools on that machine. Remote processes

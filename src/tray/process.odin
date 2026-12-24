@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:net"
 import "core:os"
 import "core:strings"
+import win "core:sys/windows"
 import s "vendor:sdl3"
 import eco ".."
 
@@ -32,6 +33,9 @@ spawn :: proc(a: ^App, kind: Child, args: []string, with_input := false) -> ^s.P
        !s.SetPointerProperty(props, s.PROP_PROCESS_CREATE_ENVIRONMENT_POINTER, env) ||
        !s.SetNumberProperty(props, s.PROP_PROCESS_CREATE_STDIN_NUMBER,
                             i64(s.ProcessIO.STDIO_APP if with_input else s.ProcessIO.STDIO_NULL)) { return nil }
+    // Windows opens a console window for each child that is not in the background.
+    if (kind == .Detached || ODIN_OS == .Windows) &&
+       !s.SetBooleanProperty(props, s.PROP_PROCESS_CREATE_BACKGROUND_BOOLEAN, true) { return nil }
     if (kind == .Query || kind == .Detached) &&
        !s.SetEnvironmentVariable(env, "ECO_KEY", z(a.client_key), true) { return nil }
     switch kind {
@@ -40,14 +44,39 @@ spawn :: proc(a: ^App, kind: Child, args: []string, with_input := false) -> ^s.P
         if !s.SetEnvironmentVariable(env, "ECO_CONTROL_SOCKET", a.control.path, true) ||
            !s.SetEnvironmentVariable(env, "ECO_POLICY", z(eco.policy_path()), true) ||
            !s.SetEnvironmentVariable(env, "ECO_DESKTOP_SOCKET", z(desktop), true) { return nil }
-    case .Helper:
+    case .Helper, .Detached:
     case .Query:
         if !s.SetNumberProperty(props, s.PROP_PROCESS_CREATE_STDOUT_NUMBER, i64(s.ProcessIO.STDIO_APP)) ||
            !s.SetBooleanProperty(props, s.PROP_PROCESS_CREATE_STDERR_TO_STDOUT_BOOLEAN, true) { return nil }
-    case .Detached:
-        if !s.SetBooleanProperty(props, s.PROP_PROCESS_CREATE_BACKGROUND_BOOLEAN, true) { return nil }
+    }
+    if kind == .Server || kind == .Helper {
+        log := s.IOFromFile(z(fmt.tprintf("%s/%s.log", a.home, "server" if kind == .Server else "screen")), "w")
+        if log != nil {
+            defer _ = s.CloseIO(log)
+            if !s.SetNumberProperty(props, s.PROP_PROCESS_CREATE_STDOUT_NUMBER, i64(s.ProcessIO.STDIO_REDIRECT)) ||
+               !s.SetPointerProperty(props, s.PROP_PROCESS_CREATE_STDOUT_POINTER, log) ||
+               !s.SetBooleanProperty(props, s.PROP_PROCESS_CREATE_STDERR_TO_STDOUT_BOOLEAN, true) { return nil }
+            return s.CreateProcessWithProperties(props)
+        }
     }
     return s.CreateProcessWithProperties(props)
+}
+
+// SDL gives 0 as the exit code of every process in the background.
+wait :: proc(p: ^s.Process, code: ^c.int) -> bool {
+    if !s.WaitProcess(p, false, code) { return false }
+    when ODIN_OS == .Windows {
+        // SDL keeps its handle until DestroyProcess, so the id still names this process.
+        id := s.GetNumberProperty(s.GetProcessProperties(p), s.PROP_PROCESS_PID_NUMBER, 0)
+        handle := win.OpenProcess(win.PROCESS_QUERY_LIMITED_INFORMATION, false, win.DWORD(id))
+        exit := win.DWORD(1)
+        if handle != nil {
+            win.GetExitCodeProcess(handle, &exit)
+            win.CloseHandle(handle)
+        }
+        code^ = c.int(exit)
+    }
+    return true
 }
 
 stop :: proc(slot: ^^s.Process) {
@@ -56,11 +85,11 @@ stop :: proc(slot: ^^s.Process) {
     defer s.DestroyProcess(p)
     slot^ = nil
     code: c.int
-    if s.WaitProcess(p, false, &code) { return }
+    if wait(p, &code) { return }
     _ = s.KillProcess(p, false)
     until := s.GetTicks()+1500
     for s.GetTicks() < until {
-        if s.WaitProcess(p, false, &code) { return }
+        if wait(p, &code) { return }
         s.Delay(10)
     }
     if s.KillProcess(p, true) { _ = s.WaitProcess(p, true, &code) }
@@ -130,7 +159,7 @@ when ODIN_OS == .Darwin {
         if task.process != nil {
             code: c.int
             drain(task)
-            if !s.WaitProcess(task.process, false, &code) { return }
+            if !wait(task.process, &code) { return }
             drain(task)
             s.DestroyProcess(task.process)
             task.process = nil
@@ -258,7 +287,7 @@ poll_allowed :: proc(a: ^App, now: u64) {
     if task.process != nil {
         code: c.int
         drain(task)
-        done := s.WaitProcess(task.process, false, &code)
+        done := wait(task.process, &code)
         if done { drain(task) }
         if done {
             answer := string(task.bytes[:task.used]) if code == 0 else ""
@@ -329,13 +358,13 @@ watch_children :: proc(a: ^App) {
     code: c.int
     if task := &a.quotas; task.process != nil {
         drain(task)
-        if s.WaitProcess(task.process, false, &code) {
+        if wait(task.process, &code) {
             s.DestroyProcess(task.process)
             task.process = nil
             notice(a, "Usage limits for T3 stopped. Check Python and port 9843, then reopen Eco.")
         }
     }
-    if a.server != nil && s.WaitProcess(a.server, false, &code) {
+    if a.server != nil && wait(a.server, &code) {
         s.DestroyProcess(a.server)
         a.server = nil
         stop_server(a)
@@ -347,7 +376,7 @@ watch_children :: proc(a: ^App) {
             notice(a, "Server exited. Check address, root, key and policy.")
         }
     }
-    if a.helper != nil && s.WaitProcess(a.helper, false, &code) {
+    if a.helper != nil && wait(a.helper, &code) {
         s.DestroyProcess(a.helper)
         a.helper = nil
         notice(a, "Screen sharing stopped. Eco will start it again if a device needs it.")
@@ -531,7 +560,7 @@ poll_task :: proc(a: ^App) {
     old := task.used
     drain(task)
     code: c.int
-    done := s.WaitProcess(task.process, false, &code)
+    done := wait(task.process, &code)
     if done { drain(task) }
     if !done && task.used == len(task.bytes) {
         stop(&task.process)

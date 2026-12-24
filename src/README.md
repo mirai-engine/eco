@@ -1103,8 +1103,8 @@ python3 src/windows_app.py windows-amd64.zip 0.14.0   # eco-v0.14.0-windows-amd6
 `src/windows_app_test.py` checks the layout. On Windows, with every product and the SDL DLLs in `bin`,
 it also opens `Eco.exe` from a fresh folder.
 
-ECO on Windows requires [Git for Windows](https://git-scm.com/download/win). `serve ... run`
-refuses to start without it, and `--sh` scripts run with its Git Bash (`Git\bin\bash.exe`, found
+`--sh` scripts sent to a Windows computer need [Git for Windows](https://git-scm.com/download/win) there.
+They run with its Git Bash (`Git\bin\bash.exe`, found
 from `git.exe` on `PATH` or in the machine or per-user install folder), never with WSL's
 `System32\bash.exe`. Git Bash parses its command line through the MSYS2 runtime, which expands
 wildcards and truncates long quoted words, so the server passes the script and its parameters as

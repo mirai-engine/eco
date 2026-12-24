@@ -32,7 +32,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR line, int show
                     L"Extract All) and open Eco.exe in the extracted folder.");
     if (_snwprintf(command, ARRAYSIZE(command) - 1, L"\"%ls\"%ls", path, arguments()) < 0)
         return fail(L"The command line is too long.");
-    STARTUPINFOW startup = {sizeof startup};
+    STARTUPINFOW startup = {.cb = sizeof startup};
     PROCESS_INFORMATION process;
     if (!CreateProcessW(path, command, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &process))
         return fail(L"Eco could not start. Extract the ZIP again into a new folder.");

@@ -39,7 +39,7 @@ def main(work):
     assert sorted(p.name for p in root.iterdir()) == ["Eco.exe", "Start.txt", "app"]
     assert (root / "Eco.exe").read_bytes() == (products / "eco-launcher.exe").read_bytes()
     assert sorted(p.name for p in (root / "app").glob("*.exe")) == ["eco-desktop.exe", "eco-tray.exe", "eco.exe"]
-    for name in (*windows_app.PRODUCTS, "docs/README.md", "licenses/LICENSE", "licenses/stb.txt",
+    for name in (*windows_app.PRODUCTS[:-2], "eco-agents/__main__.py", "docs/README.md", "licenses/LICENSE", "licenses/stb.txt",
                  *("licenses/" + p.name for p in products.glob("*-LICENSE.txt"))):
         assert (root / "app" / name).is_file(), name
     if WINDOWS:

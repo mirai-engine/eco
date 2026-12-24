@@ -72,7 +72,7 @@ jobs:
               8e2abf2c6a0d91593b1cc9af6da5368f916da7fc8defae1bb1921247ba30954b
           Expand-Sdk libsdl-org/SDL_ttf release-3.2.2 SDL3_ttf-devel-3.2.2-VC.zip `
               67805c5babfc49ca0c56882dc9b8cabbcdd1e6f9edde10ddac91ddb38f3afb8c
-          ./src/install-media.ps1 -SdkDirectory "$PWD/ffmpeg"
+          ./src/ffmpeg-sdk.ps1 "$PWD/ffmpeg"
       - name: Build and check x64 binaries
         shell: pwsh
         run: |
@@ -93,7 +93,9 @@ jobs:
           ./src/build-windows.ps1 -Tray
           ./src/build-windows.ps1 -Desktop
           ./src/build-windows.ps1 -Viewer
-          Copy-Item "$Sdl/lib/x64/*.dll", "$Ttf/lib/x64/*.dll", src/install-media.ps1 bin
+          Copy-Item "$Sdl/lib/x64/*.dll", "$Ttf/lib/x64/*.dll" bin
+          foreach ($Dll in 'avcodec-62', 'avutil-60', 'swresample-6', 'swscale-9') { Copy-Item "ffmpeg/bin/$Dll.dll" bin }
+          Copy-Item ffmpeg/LICENSE.txt bin/FFmpeg-LICENSE.txt
           Copy-Item "$Sdl/LICENSE.txt" bin/SDL3-LICENSE.txt
           Copy-Item "$Ttf/LICENSE.txt" bin/SDL3_ttf-LICENSE.txt
           $env:PATH = "$PWD/bin;$PWD/ffmpeg/bin;$env:PATH"

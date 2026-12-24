@@ -12,8 +12,9 @@ import tempfile
 import zipfile
 
 SRC = Path(__file__).resolve().parent
+FFMPEG = ("avcodec-62.dll", "avutil-60.dll", "swresample-6.dll", "swscale-9.dll")
 PRODUCTS = ("eco.exe", "eco-tray.exe", "eco-desktop.exe", "eco-viewer.dll", "SDL3.dll", "SDL3_ttf.dll",
-            "install-media.ps1", "eco-agents/__main__.py")
+            *FFMPEG, "FFmpeg-LICENSE.txt", "eco-agents/__main__.py")
 START = """Eco v{version} · {commit}
 Windows x64
 
@@ -21,7 +22,6 @@ Open Eco.exe. Keep the app folder next to it.
 
 - To give a friend access: Devices > Invite friend. On the other computer: Devices > Pair computer >
   Enter code > Paste. Without a coordinator (app\\docs\\relay.md) an invite works on the same network only.
-- To see or share a screen, run app\\install-media.ps1 once in PowerShell. It downloads FFmpeg and checks it.
 - Scripts need Git for Windows. Remote agents need Python 3.9+ (app\\docs\\agents.md, or agentes.md in Spanish).
 - The command line is app\\eco.exe.
 
@@ -37,7 +37,7 @@ def contents(products, version, commit):
         raise SystemExit(f"{products} lacks {', '.join(missing)}")
     files = {"Eco.exe": (products / "eco-launcher.exe").read_bytes(),
              "Start.txt": START.format(version=version, commit=commit).replace("\n", "\r\n").encode("utf-8-sig")}
-    for name in PRODUCTS[:-1]:
+    for name in PRODUCTS[:-2]:
         files["app/" + name] = (products / name).read_bytes()
     for file in sorted((products / "eco-agents").glob("*.py")):
         files["app/eco-agents/" + file.name] = file.read_bytes()
