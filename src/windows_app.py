@@ -20,8 +20,8 @@ Windows x64
 
 Open Eco.exe. Keep the app folder next to it.
 
-- To give a friend access: Devices > Invite friend. On the other computer: Devices > Pair computer >
-  Enter code > Paste. Without a coordinator (app\\docs\\relay.md) an invite works on the same network only.
+- To give a friend access: Devices > Invite. On the other computer: Devices > Pair > Enter code >
+  Paste. Without a coordinator (app\\docs\\relay.md) an invite works on the same network only.
 - Scripts need Git for Windows. Remote agents need Python 3.9+ (app\\docs\\agents.md, or agentes.md in Spanish).
 - The command line is app\\eco.exe.
 
