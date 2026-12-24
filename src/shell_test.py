@@ -49,7 +49,7 @@ def main():
         public = output(client, "keygen", key).strip()
         output(owner, "trust", "add", base / "clients", public, "test")
         output(owner, "share", "add", "work", work)
-        output(owner, "access", "set", public, "trusted")
+        output(owner, "access", "set", public, "full")
         address = endpoint(port_for())
         server = stack.enter_context(background("serve", address, base / "server.key",
                                                 base / "clients", root, "run", env=owner))

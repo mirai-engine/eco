@@ -40,10 +40,9 @@ spawn :: proc(a: ^App, kind: Child, args: []string, with_input := false) -> ^s.P
        !s.SetEnvironmentVariable(env, "ECO_KEY", z(a.client_key), true) { return nil }
     switch kind {
     case .Server:
-        desktop := a.desktop_path if a.cfg.mode == "run" else ""
         if !s.SetEnvironmentVariable(env, "ECO_CONTROL_SOCKET", a.control.path, true) ||
            !s.SetEnvironmentVariable(env, "ECO_POLICY", z(eco.policy_path()), true) ||
-           !s.SetEnvironmentVariable(env, "ECO_DESKTOP_SOCKET", z(desktop), true) { return nil }
+           !s.SetEnvironmentVariable(env, "ECO_DESKTOP_SOCKET", z(a.desktop_path), true) { return nil }
     case .Helper, .Detached:
     case .Query:
         if !s.SetNumberProperty(props, s.PROP_PROCESS_CREATE_STDOUT_NUMBER, i64(s.ProcessIO.STDIO_APP)) ||
@@ -119,7 +118,7 @@ start_server :: proc(a: ^App) {
     }
     if !os.exists(a.server_key) && eco.keygen(a.server_key) != 0 { notice(a, "Cannot create server key"); return }
     a.server = spawn(a, .Server, {eco.sibling("eco"), "serve", a.cfg.address, a.server_key,
-                                   a.clients, a.cfg.root, a.cfg.mode})
+                                   a.clients, a.cfg.root, "run"})
     if a.server == nil { notice(a, "Cannot launch eco serve"); return }
     a.control.next, a.refresh, a.helper_retry = 0, 0, 0
     notice(a, "")
@@ -128,20 +127,20 @@ start_server :: proc(a: ^App) {
 // The part that can read the screen runs only while a device may use it.
 screen_devices :: proc(a: ^App) -> (watch, control: bool) {
     for peer in a.policy.peers {
-        watch ||= peer.view_only || peer.trusted
-        control ||= peer.trusted
+        watch ||= peer.full || peer.screen != .None
+        control ||= peer.full || peer.screen == .Control
     }
     for _, scope in a.status.once {
-        full := strings.contains(scope, "Full access")
-        watch ||= full || strings.contains(scope, "Watch screen")
-        control ||= full
+        both := strings.contains(scope, "Full access") || strings.contains(scope, "Control screen")
+        watch ||= both || strings.contains(scope, "Watch screen")
+        control ||= both
     }
     return
 }
 
 sync_helper :: proc(a: ^App, now: u64) {
     watch, _ := screen_devices(a)
-    if a.server == nil || a.cfg.mode != "run" || !watch && now >= a.helper_until {
+    if a.server == nil || !watch && now >= a.helper_until {
         stop(&a.helper)
         a.helper_retry = 0  // Only a helper that failed has to wait.
         return
@@ -219,48 +218,34 @@ sync_quotas :: proc(a: ^App) {
     if task.process == nil { notice(a, "Cannot start the usage limits for T3") }
 }
 
-raise_limit :: proc(a: ^App, mode: int) {
-    if a.server == nil && a.control.last != "" {
-        notice(a, "This server was started outside Eco Control. Change its access mode there.")
-        return
-    }
-    previous := a.cfg.mode
-    names := modes; a.cfg.mode = names[mode]
-    if !save(a, true) { a.cfg.mode = previous }
-}
-
 open_desktop :: proc(a: ^App, kind: Remote, host: string) {
     mode := "view" if kind == .View else "control"
     detach(a,{eco.sibling("eco"),"--host",host,"--pc","desktop",mode})
 }
 
 Allowed :: struct {
-    known, full, view: bool,
-    limit: int,
+    known, full, control, view: bool,
     agents, agents_folder: string,
-    agents_left: u64,
     folders: [dynamic]Allowed_Folder,
 }
-Allowed_Folder :: struct {name: string, rights: u8, left: u64}
+Allowed_Folder :: struct {name: string, rights: u8}
 
-// Rows of "eco permissions". Unknown rows are skipped so newer servers keep working.
+// Rows of "eco permissions". Only a computer that did not answer has no text at all.
 parse_allowed :: proc(text: string) -> (r: Allowed) {
+    r.known = text != ""
     r.folders = make([dynamic]Allowed_Folder, context.temp_allocator)
-    r.limit = len(modes)-1
     rest := text
     for line in strings.split_lines_iterator(&rest) {
         f := strings.split(line, "\t", context.temp_allocator)
-        if len(f) < 3 { continue }
-        left, ok := eco.decimal_seconds(f[2])
-        if !ok { continue }
+        if len(f) < 2 { continue }
         switch f[0] {
-        case eco.REQUEST_PC: r.full, r.view = true, true
-        case eco.REQUEST_VIEW: r.view = true
-        case eco.PERMISSION_LIMIT: r.known, r.limit = true, mode_index(f[1])
+        case eco.REQUEST_PC: r.full, r.control, r.view = true, true, true
+        case eco.REQUEST_CONTROL: r.control, r.view = true, true
+        case eco.REQUEST_WATCH: r.view = true
         case eco.PERMISSION_AGENTS:
-            if len(f) == 4 && eco.valid_providers(f[1]) { r.agents, r.agents_folder, r.agents_left = f[1], f[3], left }
+            if len(f) == 3 && eco.valid_providers(f[1]) { r.agents, r.agents_folder = f[1], f[2] }
         case:
-            if eco.valid_name(f[0]) { append(&r.folders, Allowed_Folder{f[0], eco.parse_rights(f[1]), left}) }
+            if eco.valid_name(f[0]) { append(&r.folders, Allowed_Folder{f[0], eco.parse_rights(f[1])}) }
         }
     }
     return
@@ -290,7 +275,7 @@ poll_allowed :: proc(a: ^App, now: u64) {
         done := wait(task.process, &code)
         if done { drain(task) }
         if done {
-            answer := string(task.bytes[:task.used]) if code == 0 else ""
+            answer := fmt.tprintf("%s\n", task.bytes[:task.used]) if code == 0 else ""
             prev := a.remote_cache[task.host]
             if answer != prev.text || !prev.known { a.dirty = true }
             set_remote_cache(a, task.host, answer, now + (15000 if on_host && task.host == a.host else 30000))
@@ -338,19 +323,6 @@ poll_allowed :: proc(a: ^App, now: u64) {
             replace(&a.allowed_host, a.host)
             a.allowed_known, a.ask_next = true, now+15000
         }
-    }
-}
-
-// Both wait out a server restart, on this computer or on the other one.
-apply_later :: proc(a: ^App, now: u64) {
-    if a.raise_at != 0 && now >= a.raise_at {
-        a.raise_at = 0
-        raise_limit(a, len(modes)-1)
-    }
-    if a.connect_at != 0 && now >= a.connect_at {
-        a.connect_at = 0
-        replace(&a.result, "")
-        open_desktop(a, a.connect_kind, a.connect_host)
     }
 }
 
@@ -468,8 +440,9 @@ query :: proc(a: ^App, kind: Remote, host: string, share := "") {
             notice(a, "Cannot open client identity")
             return
         } else { args = {exe, "pair", a.address, host} }
-    case .PC, .Control: args = {exe,"--host",host,"request",eco.REQUEST_PC}
-    case .View: args = {exe,"--host",host,"request",eco.REQUEST_VIEW}
+    case .PC: args = {exe,"--host",host,"request",eco.REQUEST_PC}
+    case .Control: args = {exe,"--host",host,"request",eco.REQUEST_CONTROL}
+    case .View: args = {exe,"--host",host,"request",eco.REQUEST_WATCH}
     case .Agent: args = {exe, "--host", host, "start", "--tty", "--", agent_command(a.cfg.agent)}
     case .DiscoverAgents: args = {exe, "--host", host, "agents"}
     case .RequestAgents:
@@ -496,7 +469,8 @@ query :: proc(a: ^App, kind: Remote, host: string, share := "") {
     message := "Connecting..."
     if kind == .Request { message = fmt.tprintf("Waiting for %s to approve %s...", host, a.request_name) }
     if kind == .RequestAgents { message = fmt.tprintf("Waiting for %s to approve agents for %s…", host, share) }
-    if kind == .PC || kind == .Control { message = fmt.tprintf("Waiting for %s to allow full access…", host) }
+    if kind == .PC { message = fmt.tprintf("Waiting for %s to allow full access…", host) }
+    if kind == .Control { message = fmt.tprintf("Waiting for %s to let you control its screen…", host) }
     if kind == .View { message = fmt.tprintf("Waiting for %s to let you watch its screen…", host) }
     if kind == .Discard { message = "Deleting the workspace…"; notice(a, message) }
     if kind == .T3Add { message = fmt.tprintf("Checking the agents on %s…", host) }
@@ -615,14 +589,8 @@ poll_task :: proc(a: ^App) {
         a.refresh = 0
     }
     else if task.kind == .Control || task.kind == .View {
-        if output == strings.trim_space(eco.RAISING) || strings.has_prefix(output, eco.RAISING) {
-            replace(&a.result, fmt.tprintf("%s allowed it and is applying the change. Connecting…", task.host))
-            replace(&a.connect_host, task.host)
-            a.connect_kind, a.connect_at = task.kind, s.GetTicks()+4000
-        } else {
-            replace(&a.result,"")
-            open_desktop(a, task.kind, task.host)
-        }
+        replace(&a.result,"")
+        open_desktop(a, task.kind, task.host)
     } else if task.kind == .PC {
         if eco.host_cli({"scope",task.host}) != 0 { notice(a,"Could not clear folder selection"); return }
         replace(&a.request_host,"")

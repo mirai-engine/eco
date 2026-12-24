@@ -37,13 +37,24 @@ Binding :: struct {
     length: int,
     checked: time.Tick,
     once: u8, // Rights on this verified link only.
+    left: time.Tick, // since when a screen shown once is not being watched
     agent_once: Agent_Once,
 }
 
 binding_name :: proc(b: ^Binding) -> string { return string(b.name[:b.length]) }
 
 grant_fingerprint :: proc(p: ^Sharing, g: Grant) -> [32]byte {
-    return scope_key(fmt.tprintf("%t\t%s\t%d\t%d", p.enabled, g.scope, g.mask, g.expiry))
+    return scope_key(fmt.tprintf("%t\t%s\t%d", p.enabled, g.scope, g.mask))
+}
+
+// What the policy gives, and what the owner allowed once.
+binding_grant :: proc(p: ^Sharing, b: ^Binding) -> Grant {
+    g := share_grant(p, b.key, binding_name(b))
+    if b.once == 0 { return g }
+    if !p.enabled || peer_index(p, b.key) < 0 { return {} }
+    if b.length == 0 { return Grant{scope = ".", mask = g.mask | b.once} }
+    share := find_share(p, binding_name(b))
+    return Grant{scope = share.path, mask = share.mask} if share != nil && g.mask == 0 else g
 }
 
 binding_valid :: proc(b: ^Binding, force := false) -> bool {
@@ -52,21 +63,34 @@ binding_valid :: proc(b: ^Binding, force := false) -> bool {
     _ , _ = runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
     p, ok := load_policy(b.policy)
     if !ok || !trust_permits(b.clients, b.key[:]) { return false }
-    g := share_grant(&p, b.key, binding_name(b), unix_now())
-    if b.once != 0 {
-        i := peer_index(&p, b.key)
-        if !p.enabled || i < 0 || p.peers[i].trusted { return false }
-        if b.length != 0 {
-            share := find_share(&p, binding_name(b))
-            if share == nil || g.mask != 0 { return false }
-            g = Grant{scope = share.path, mask = share.mask &~ CAP_VIEW}
-        } else {
-            g = Grant{scope = ".", mask = b.once}
-        }
-    }
-    if grant_fingerprint(&p, g) != b.fingerprint { return false }
+    if grant_fingerprint(&p, binding_grant(&p, b)) != b.fingerprint { return false }
     b.checked = time.tick_now()
     return true
+}
+
+// Gives a link without a folder what the policy says now, without ending it. What it may no longer do ends:
+// screen calls by themselves, the rest here.
+rebind_link :: proc(s: ^Server, p: ^Sharing, link: ^Link) {
+    g := binding_grant(p, &link.binding)
+    lost := link.rights &~ g.mask
+    link.rights, link.binding.fingerprint = g.mask, grant_fingerprint(p, g)
+    if g.mask == 0 { close_fd(&link.scope) }
+    else if link.scope < 0 { link.scope = open_scope(s.root, g) }
+    if lost &~ SCREEN_ALL == 0 { return }
+    for stream in link.streams {
+        call := cast(^Server_Call)stream.application if stream != nil else nil
+        if call == nil || call.done || call.agent != {} || desktop_op(call.op) ||
+           call.op == .Request_Share || call.op == .Request_Agents { continue }
+        fail_call(stream, call, "access changed, reconnect")
+    }
+}
+
+rebind_peer :: proc(s: ^Server, p: ^Sharing, key: [32]byte) {
+    for link in s.links {
+        if link == nil || link.closing || link.client_key != key || link.binding.length != 0 || link.invite != {} { continue }
+        if s.policy.required { link.closing = true; continue } // its rights are those of a signed grant
+        rebind_link(s, p, link)
+    }
 }
 
 server_policy :: proc(s: ^Server) -> (Sharing, bool) {
@@ -86,12 +110,12 @@ authorize :: proc(s: ^Server, peer: [32]byte, claim: []byte, b: ^Binding) -> (Gr
         if s.policy.required || !valid_name(string(token[1:])) { return {}, -1 }
         b.length = copy(b.name[:], token[1:])
     }
-    g := share_grant(&p, b.key, binding_name(b), unix_now())
+    g := share_grant(&p, b.key, binding_name(b))
     b.fingerprint = grant_fingerprint(&p, g)
     if b.length != 0 {
         if g.mask == 0 {
             i := peer_index(&p, b.key)
-            if discovery && s.controlled && i >= 0 && !p.peers[i].trusted {
+            if discovery && s.controlled && i >= 0 && !p.peers[i].full {
                 return Grant{scope = "."}, -1
             }
             return {}, -1
@@ -103,13 +127,13 @@ authorize :: proc(s: ^Server, peer: [32]byte, claim: []byte, b: ^Binding) -> (Gr
     if s.policy.required {
         if g.mask != SHARE_ALL {
             i := peer_index(&p, b.key)
-            if discovery && s.controlled && i >= 0 && !p.peers[i].trusted {
+            if discovery && s.controlled && i >= 0 && !p.peers[i].full {
                 return Grant{scope = "."}, -1
             }
             return {}, -1
         }
         g = signed
-        if g.scope == "." && g.mask == CAP_ALL { g.mask |= CAP_VIEW }
+        if g.scope == "." && g.mask == CAP_ALL { g.mask |= SCREEN_ALL }
     }
     // A guest without a selection has a discovery-only link and no filesystem handle.
     if g.mask == 0 { return Grant{scope = "." if discovery else ""}, -1 }
@@ -122,26 +146,25 @@ list_shares :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body: 
     p, ok := server_policy(server)
     if !ok { fail_call(stream, call, "policy unavailable"); return }
     if !server.policy.required {
-        now := unix_now()
         if everything {
             // What the owner allows this device, for its own screens. Every use is still checked.
             link := stream.link
-            g := share_grant(&p, link.client_key, "", now)
-            if link.binding.length == 0 && link.binding.once != 0 { g.mask = link.binding.once }
-            name := REQUEST_PC if g.mask & (CAP_ALL|CAP_VIEW) == CAP_ALL|CAP_VIEW else (REQUEST_VIEW if g.mask & CAP_VIEW != 0 else "")
-            if name != "" { reply(stream, .Entry, transmute([]byte)fmt.tprintf("%s\t%s\t0", name, rights_text(g.mask))) }
-            if agents, _, allowed := active_agents(server, link, &p); allowed {
-                ttl := agents.expiry-now if agents.expiry != 0 else 0
-                reply(stream, .Entry, transmute([]byte)fmt.tprintf("%s\t%s\t%d\t%s", PERMISSION_AGENTS, agents.providers, ttl, agents.share))
+            g := binding_grant(&p, &link.binding) if link.binding.length == 0 else share_grant(&p, link.client_key, "")
+            name := ""
+            switch {
+            case g.mask & CAP_ALL == CAP_ALL: name = REQUEST_PC
+            case g.mask & CAP_CONTROL != 0: name = REQUEST_CONTROL
+            case g.mask & CAP_VIEW != 0: name = REQUEST_WATCH
             }
-            reply(stream, .Entry, transmute([]byte)fmt.tprintf("%s\t%v\t0", PERMISSION_LIMIT, server.access))
+            if name != "" { reply(stream, .Entry, transmute([]byte)fmt.tprintf("%s\t%s", name, rights_text(g.mask))) }
+            if agents, _, allowed := active_agents(server, link, &p); allowed {
+                reply(stream, .Entry, transmute([]byte)fmt.tprintf("%s\t%s\t%s", PERMISSION_AGENTS, agents.providers, agents.share))
+            }
         }
         for s in p.shares {
-            g := share_grant(&p, stream.link.client_key, s.name, now)
+            g := share_grant(&p, stream.link.client_key, s.name)
             if g.mask == 0 { continue }
-            ttl := g.expiry-now if g.expiry != 0 else 0
-            row := fmt.tprintf("%s\t%s\t%d", s.name, rights_text(g.mask), ttl)
-            reply(stream, .Entry, transmute([]byte)row)
+            reply(stream, .Entry, transmute([]byte)fmt.tprintf("%s\t%s", s.name, rights_text(g.mask)))
         }
     }
     finish_call(stream, call, 0)
@@ -154,7 +177,6 @@ Share_Request :: struct {
     nonce: [32]byte,
     return_host: [NAME_MAX]byte,
     return_len: int,
-    previous: [32]byte,
 }
 
 pending_access :: proc(s: ^Server, peer: [32]byte = {}) -> (^Stream, ^Server_Call) {
@@ -176,25 +198,26 @@ pending_access :: proc(s: ^Server, peer: [32]byte = {}) -> (^Stream, ^Server_Cal
     return owner, oldest
 }
 
-// Tells the requesting computer to wait for the owner's server to restart.
-RAISING :: "Allowed. That computer is applying the change.\n"
 REQUEST_PC :: "--pc"
-REQUEST_VIEW :: "--view"
+REQUEST_WATCH :: "--watch"
+REQUEST_CONTROL :: "--control"
 // Rows of "eco permissions" besides folders. Folder names cannot start with "--".
 PERMISSIONS :: "permissions"
 PERMISSION_AGENTS :: "--agents"
-PERMISSION_LIMIT :: "--limit"
 
 valid_request :: proc(name: string) -> bool {
-    return valid_name(name) || name == REQUEST_PC || name == REQUEST_VIEW
+    return valid_name(name) || name == REQUEST_PC || name == REQUEST_WATCH || name == REQUEST_CONTROL
 }
 
 request_target :: proc(p: ^Sharing, name: string) -> ^Share {
+    mask: u8
     switch name {
-    case REQUEST_PC: return new_clone(Share{name = name, path = ".", mask = SHARE_ALL}, context.temp_allocator)
-    case REQUEST_VIEW: return new_clone(Share{name = name, path = ".", mask = CAP_VIEW}, context.temp_allocator)
+    case REQUEST_PC: mask = SHARE_ALL
+    case REQUEST_WATCH: mask = CAP_VIEW
+    case REQUEST_CONTROL: mask = SCREEN_ALL
+    case: return find_share(p, name)
     }
-    return find_share(p,name)
+    return new_clone(Share{name = name, path = ".", mask = mask}, context.temp_allocator)
 }
 
 request_share :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, name: string) {
@@ -206,19 +229,11 @@ request_share :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, name: str
         fail_call(stream, call, "request access on the matching connection")
         return
     }
-    // With a lower access mode the owner still sees the request. Granting it needs a
-    // restart in Run mode, so only the saved permission can be approved.
-    limited := !folder && s.access != .Run
-    if limited && !s.controlled || !folder && !limited && name == REQUEST_VIEW && s.desktop_socket == nil {
+    if !folder && (s.access != .Run || name != REQUEST_PC && s.desktop_socket == nil) {
         fail_call(stream,call,"this server does not offer the requested access")
         return
     }
-    if limited && (full_pc(link) || name == REQUEST_VIEW && link.rights & CAP_VIEW != 0) {
-        fail_call(stream,call,"allowed, but that computer limits all devices. Raise its limit in Eco Control")
-        return
-    }
-    if folder && link.rights != 0 || name == REQUEST_PC && full_pc(link) ||
-       name == REQUEST_VIEW && link.rights & CAP_VIEW != 0 {
+    if folder && link.rights != 0 || !folder && request_target(nil, name).mask &~ link.rights == 0 {
         finish_call(stream,call,0)
         return
     }
@@ -226,33 +241,35 @@ request_share :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, name: str
         fail_call(stream,call,"the owner has not enabled access requests")
         return
     }
-    if _, pending := pending_access(s,key); pending != nil {
-        fail_call(stream,call,"a request from this identity is already pending")
-        return
-    }
     p, ok := server_policy(s)
     i := peer_index(&p,key)
-    if !ok || !p.enabled || i < 0 || p.peers[i].trusted {
+    if !ok || !p.enabled || i < 0 || p.peers[i].full {
         fail_call(stream,call,"only paired guests can request access")
         return
     }
-    queue_access(call, name)
+    queue_access(s, stream, call, name)
 }
 
-queue_access :: proc(call: ^Server_Call, name: string) {
+// The last request of a device is the one that counts.
+queue_access :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, name: string) {
+    for {
+        old_stream, old := pending_access(s, stream.link.client_key)
+        if old == nil { break }
+        fail_call(old_stream, old, "replaced by a newer request from this device")
+    }
     call.request.length = copy(call.request.name[:],name)
     random_bytes(call.request.nonce[:])
     call.deadline = time.tick_add(time.tick_now(),5*time.Minute)
 }
 
-// Bind the owner's decision to the exact folder and preset displayed by the local controller.
+// Bind the owner's decision to the exact folder and rights displayed by the local controller.
 share_ticket :: proc(q: ^Share_Request, share: ^Share) -> string {
     if share == nil { return hex_key(q.nonce)[:32] }
-    return hex_key(scope_key(fmt.tprintf("%s\t%s\t%s\t%d\t%d", hex_key(q.nonce),
-                                        share.name, share.path, share.mask, share.ttl)))[:32]
+    return hex_key(scope_key(fmt.tprintf("%s\t%s\t%s\t%d", hex_key(q.nonce),
+                                        share.name, share.path, share.mask)))[:32]
 }
 
-Share_Decision :: enum {Deny, Preset, Once, Always}
+Share_Decision :: enum {Deny, Once, Always}
 
 share_decision :: proc(s: ^Server, ticket: string, decision: Share_Decision) -> string {
     stream, call := pending_access(s)
@@ -272,30 +289,21 @@ share_decision :: proc(s: ^Server, ticket: string, decision: Share_Decision) -> 
     }
     i := peer_index(&p,key)
     link := stream.link
-    if !p.enabled || i < 0 || p.peers[i].trusted || share == nil ||
-       !binding_valid(&link.binding,true) || time.tick_since(call.deadline) >= 0 ||
-       !valid_name(name) && decision == .Preset { return "error\taccess changed\n" }
-    limited := !valid_name(name) && s.access != .Run
-    if limited && decision == .Once { return "error\traise this computer's limit before allowing once\n" }
-    grant := Grant{scope = share.path, mask = share.mask}
+    if !p.enabled || i < 0 || p.peers[i].full || share == nil ||
+       !binding_valid(&link.binding,true) || time.tick_since(call.deadline) >= 0 { return "error\taccess changed\n" }
+    folder := valid_name(name)
     scope := c.int(-1)
-    if valid_name(name) {
-        grant.mask &~= CAP_VIEW
-        if grant.mask == 0 { return "error\tinvalid folder rights\n" }
+    if folder {
         scope = eco_root(strings.clone_to_cstring(share.path,context.temp_allocator))
-    } else {
-        scope = open_scope(s.root,grant)
+        if scope < 0 { return "error\tcannot open scope\n" }
     }
-    if scope < 0 { return "error\tcannot open scope\n" }
-    if decision == .Once {
-        link.binding.once = grant.mask
-    } else {
+    if decision == .Always {
         switch name {
-        case REQUEST_PC: set_role(&p,key,true)
-        case REQUEST_VIEW: p.peers[i].view_only = true
+        case REQUEST_PC: p.peers[i].full = true
+        case REQUEST_WATCH: p.peers[i].screen = max(p.peers[i].screen, Screen.Watch)
+        case REQUEST_CONTROL: p.peers[i].screen = .Control
         case:
-            if decision == .Preset && share.ttl != 0 { grant.expiry = unix_now()+share.ttl }
-            rule := Rule{key,name,grant.mask,grant.expiry}
+            rule := Rule{key,name,share.mask}
             if j := rule_index(&p,key,name); j >= 0 { p.rules[j] = rule }
             else { append(&p.rules,rule) }
         }
@@ -303,14 +311,54 @@ share_decision :: proc(s: ^Server, ticket: string, decision: Share_Decision) -> 
             close_fd(&scope)
             return "error\tcannot save grant\n"
         }
-        link.binding.once = 0
     }
-    close_fd(&link.scope)
-    link.scope, link.rights, link.grant_expiry = scope,grant.mask,grant.expiry
-    link.confined = valid_name(name)
-    if link.confined { link.scope_key = scope_key(fmt.tprintf("share\x00%s\x00%s",name,grant.scope)) }
-    link.binding.fingerprint = grant_fingerprint(&p,grant)
-    if limited { reply(stream,.Stdout,transmute([]byte)string(RAISING)) }
+    link.binding.once = share.mask if decision == .Once else 0
+    link.binding.left = {}
+    if folder {
+        close_fd(&link.scope)
+        link.scope, link.rights, link.confined = scope, share.mask, true
+        link.scope_key = scope_key(fmt.tprintf("share\x00%s\x00%s",name,share.path))
+        link.binding.fingerprint = grant_fingerprint(&p,binding_grant(&p,&link.binding))
+    } else {
+        rebind_peer(s, &p, key)
+    }
     finish_call(stream,call,0)
     return "ok\n"
+}
+
+// The owner's choice for a device, on the sessions it has now too. Those allowed once stay so.
+screen_action :: proc(s: ^Server, key: [32]byte, screen: Screen) -> string {
+    lock := config_lock(s.policy_file)
+    if lock < 0 { return "error\tpolicy busy\n" }
+    defer close_fd(&lock)
+    p, ok := server_policy(s)
+    i := peer_index(&p, key)
+    if !ok || !p.enabled || i < 0 { return "error\tunknown device\n" }
+    masks := screen_masks
+    once := false
+    for link in s.links {
+        if link == nil || link.closing || link.client_key != key || link.binding.once & CAP_VIEW == 0 { continue }
+        once = true
+        if screen == .Control { link.binding.once |= SCREEN_ALL } else { link.binding.once = masks[screen] }
+    }
+    // Nothing is saved for a device that only got more once.
+    if !once || screen < p.peers[i].screen || p.peers[i].full {
+        set_screen(&p.peers[i], screen)
+        if !save_policy(s.policy_file, &p) { return "error\tcannot save the policy\n" }
+    }
+    rebind_peer(s, &p, key)
+    return "ok\n"
+}
+
+// How long after the last frame of a screen allowed once the device may show it again, as its viewer can fail or
+// start over.
+ONCE_RETRY :: 5*time.Second
+
+end_screen_once :: proc(s: ^Server, link: ^Link) {
+    b := &link.binding
+    if b.left == {} || s.desktop_stream != nil && s.desktop_stream.link == link || time.tick_since(b.left) < ONCE_RETRY { return }
+    p, ok := server_policy(s)
+    if !ok { link.closing = true; return }
+    b.once, b.left = 0, {}
+    rebind_link(s, &p, link)
 }

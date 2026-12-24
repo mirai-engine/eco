@@ -195,17 +195,9 @@ def main():
         watcher.click("Allow Connections")
         wait(lambda: watcher.badge() == "ff46dca1")
         assert watcher.menu()["Quit"][0] == menu["Quit"][0]
-        assert eco("control", "status") == "running\tRead"
+        assert eco("control", "status") == "running\tRun"
         ui.click(200, 185)
         wait(lambda: watcher.badge() == "ff96a2b4" and not (home/"control").exists())
-        # The limit for all devices is under Advanced. Raising it does not start the server.
-        ui.click(120, 476)
-        wait(lambda: ui.pixel(60, 470) == 0x28524a)
-        ui.click(690, 483)
-        wait(lambda: "access_mode=run\n" in (home/"tray.conf").read_text())
-        assert watcher.badge() == "ff96a2b4"
-        ui.type("\x1b")
-        wait(lambda: ui.pixel(60, 470) != 0x28524a and ui.pixel(715, 187) != 0x48edc4)
         ui.click(200, 185)
         wait(lambda: watcher.badge() == "ff46dca1")
         assert eco("control", "status") == "running\tRun"
@@ -217,7 +209,7 @@ def main():
         _, code, pub, label, ip, ticket = eco("control", "pending").split("\t")
         assert re.fullmatch(r"\d{4}-\d{4}", code) and re.fullmatch(r"[a-f0-9]{32}", ticket)
         assert code in pair.stdout.readline() and pub == key and label == "guest" and "127.0.0.1" in ip
-        assert cli("control", "approve", code+"@"+"0"*32, "trusted", env=env, check=False).returncode
+        assert cli("control", "approve", code+"@"+"0"*32, "full", env=env, check=False).returncode
         wait(lambda: ui.pixel(16, 98) == 0x322a20)
         ui.click(120, 148)
         assert pair.wait(5) == 0 and f"peer\t{key}\tguest" in eco("access", "list")
@@ -235,7 +227,7 @@ def main():
         wait(lambda: ui.pixel(191, 252) == 0x28524a)
         ui.click(455, 260)
         ui.click(680, 346)
-        wait(lambda: eco("share", "list").endswith("rw\t3600"))
+        wait(lambda: eco("share", "list").endswith("rw\t"))
         ui.click(417, 32)
         wait(lambda: ui.pixel(417, 71) == 0x48edc4)
         ui.click(120, 190)
@@ -257,7 +249,7 @@ def main():
                                                   client["ECO_KEY"],pin,env=folder_env))
         wait(lambda: Path(scoped["socket"]).exists())
         # Each desktop action must ask for its precise scope before opening the viewer.
-        for x, scope in ((280, "--view"), (120, "--pc")):
+        for x, scope in ((280, "--watch"), (120, "--control")):
             ui.click(x, 286)
             wait(lambda: watcher.badge() == "ffffba53" and ui.pixel(16,98) == 0x112e29)
             assert eco("control", "pending").split("\t")[4] == scope
@@ -266,14 +258,14 @@ def main():
             assert f"peer\t{key}\tguest" in eco("access", "list")
         # The page now shows that this device has no access yet and offers to ask for it.
         wait(lambda: ui.pixel(50, 290) == 0x1b2e30)
-        assert eco("--host", "lab", "--pc", "permissions") == "--limit\tRun\t0"
+        assert eco("--host", "lab", "--pc", "permissions") == ""
         ui.click(484, 286)
         wait(lambda: ui.pixel(621, 347) == 0x48edc4)
         ui.click(120, 347)
         ui.type("docs")
         ui.click(680, 347)
         wait(lambda: watcher.badge() == "ffffba53" and ui.pixel(16,98) == 0x112e29)
-        assert f"\t{key}\tguest\tdocs\trw\t3600\t" in eco("control", "pending")
+        assert f"\t{key}\tguest\tdocs\trw\t" in eco("control", "pending")
         ui.click(420, 184)
         wait(lambda: "once\t" in eco("control","status") and watcher.badge() == "ff46dca1")
         assert "grant" not in eco("access","list")
@@ -290,7 +282,7 @@ def main():
         wait(lambda: watcher.badge()=="ffffba53" and ui.pixel(16,98)==0x112e29)
         ui.click(632,184)
         assert pending.wait(5)==0
-        wait(lambda: watcher.badge()=="ff46dca1" and f"grant\t{key}\tdocs\trw\t0" in eco("access","list"))
+        wait(lambda: watcher.badge()=="ff46dca1" and f"grant\t{key}\tdocs\trw" in eco("access","list"))
         ui.click(140, 400)
         wait(lambda: ui.pixel(390, 207) == 0x28524a)
         ui.click(680, 212)
@@ -307,12 +299,12 @@ def main():
         wait(lambda: watcher.badge() == "ffffba53" and ui.pixel(16,98) == 0x112e29)
         ui.click(632, 184)
         assert pending.wait(5) == 0
-        wait(lambda: watcher.badge() == "ff46dca1" and f"grant\t{key}\tdocs\trw\t0" in eco("access", "list"))
+        wait(lambda: watcher.badge() == "ff46dca1" and f"grant\t{key}\tdocs\trw" in eco("access", "list"))
         ui.click(200, 213)  # Full access asks for a second click before it changes anything.
         wait(lambda: ui.pixel(45, 340) == 0x322a20)
-        assert "trusted" not in eco("access", "list")
+        assert f"{key}\tfull" not in eco("access", "list")
         ui.click(666, 418)
-        wait(lambda: "trusted" in eco("access", "list"))
+        wait(lambda: f"{key}\tfull" in eco("access", "list"))
         ui.click(311, 32)
         wait(lambda: ui.pixel(311, 71) == 0x48edc4)
         ui.click(100, 192)
@@ -382,41 +374,9 @@ def main():
         watcher.click("Quit")
         assert observer.wait(5) == 0
         assert external.poll() is None and eco("control", "status") == "running\tRead"
-        # This computer only allows reading. Accepting a request for full access also raises
-        # that limit, restarts the server and leaves the requesting device connected.
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as port:
-            port.bind(("127.0.0.1", 0))
-            limited = f"127.0.0.1:{port.getsockname()[1]}"
-        low = base/"low"
-        low.mkdir(mode=0o700)
-        env = dict(env, ECO_HOME=str(low), ECO_CONTROL_SOCKET=str(low/"control"))
-        (low/"tray.conf").write_text(f"listen_addr={limited}\nroot_path={root}\naccess_mode=read\n"
-                                     f"terminal_command={launcher}\n")
-        pub = eco("keygen", low/"server.key")
-        eco("trust", "add", low/"clients", key, "guest")
-        eco("access", "set", key, "guest")
-        watcher.sender = None
-        owner = stack.enter_context(child(TRAY, env=env))
-        wait(lambda: watcher.sender and watcher.badge() == "ff46dca1")
-        assert eco("control", "status") == "running\tRead"
-        remote = dict(client, ECO_ADDR=limited, ECO_PEER=pub, ECO_SOCKET=str(base/"low.sock"))
-        link = stack.enter_context(child(BINARY, "client", remote["ECO_SOCKET"], limited,
-                                         client["ECO_KEY"], pub, env=remote))
-        wait(lambda: Path(remote["ECO_SOCKET"]).exists())
-        ask = stack.enter_context(child(BINARY, "request", "--pc", env=remote,
-                                        stdout=subprocess.PIPE, text=True))
-        wait(lambda: watcher.badge() == "ffffba53" and ui.pixel(16, 98) == 0x112e29)
-        ui.click(600, 220)
-        assert ask.wait(5) == 0 and "applying the change" in ask.stdout.read()
-        wait(lambda: "access_mode=run\n" in (low/"tray.conf").read_text(), 8)
-        wait(lambda: cli("control", "status", env=env, check=False).stdout.startswith(b"running\tRun"), 8)
-        assert f"peer\t{key}\ttrusted" in eco("access", "list")
-        wait(lambda: cli("run", "--no-stdin", "--", "/bin/true", env=remote, check=False).returncode == 0, 10)
-        watcher.click("Quit")
-        assert owner.wait(6) == 0
         print("Autostart, Xvfb pixels, SNI activation/menu, focus, server lifecycle, pairing, "
               "share presets, approvals, host scope, grants, agent selection, PTY launch, job cancellation, helper cleanup, "
-              "host pairing, external listener ownership and raising the limit for one device passed")
+              "host pairing, and external listener ownership passed")
 
 
 if __name__ == "__main__":

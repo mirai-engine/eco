@@ -24,8 +24,7 @@ for setup and [Devices](src/README.md#devices) for the difference between viewin
   CLI at `app\eco.exe`.
 - On Linux, see the release notes for the shared libraries required by the binaries.
 
-Upgrade both computers together and restart Eco. A saved desktop grant now permits viewing only.
-Controlling the screen requires full access.
+Upgrade both computers together and restart Eco.
 
 ## Get started
 

@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from threading import Event, Thread
 import time
 
 from smoke import BINARY, background, cli, read_message, send_message
@@ -49,12 +50,12 @@ def pair(server, client, address, alias, key, preset, stale=None):
             assert re.fullmatch(r"[0-9]{4}-[0-9]{4}", code) and peer == key and label == alias
             assert remote.startswith("127.0.0.1:") and code in process.stdout.readline()
             wrong = ("1" if code[0] == "0" else "0") + code[1:]
-            rejected(server, "control", "approve", wrong, "trusted")
+            rejected(server, "control", "approve", wrong, "full")
             rejected(server, "control", "deny", wrong)
             rejected(server, "control", "approve", code, "invalid")
             assert re.fullmatch(r"[0-9a-f]{32}", ticket)
             if stale:
-                rejected(server, "control", "approve", f"{code}@{stale}", "trusted")
+                rejected(server, "control", "approve", f"{code}@{stale}", "full")
                 rejected(server, "control", "deny", f"{code}@{stale}")
             assert pending in output(server, "control", "status")
             if preset:
@@ -65,11 +66,71 @@ def pair(server, client, address, alias, key, preset, stale=None):
             stdout, stderr = process.communicate(timeout=5)
             assert (process.returncode == 0) == bool(preset), (stdout, stderr)
             assert output(server, "control", "pending") == "none\n"
-            rejected(server, "control", "approve", code, "trusted")
+            rejected(server, "control", "approve", code, "full")
             return ticket
         finally:
             if process.poll() is None:
                 process.kill()
+
+
+class Marker:
+    """Eco Control saying that it can show who uses the screen."""
+    def __init__(self, env):
+        self.env, self.on, self.stop = env, Event(), Event()
+        self.thread = Thread(target=self.run)
+
+    def run(self):
+        while not self.stop.is_set():
+            if self.on.is_set():
+                assert output(self.env, "control", "marker") == "ok\n"
+            self.stop.wait(0.5)
+
+    def __enter__(self):
+        self.on.set()
+        assert output(self.env, "control", "marker") == "ok\n"
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.stop.set()
+        self.thread.join()
+
+
+FAILURE, READY = 38, 39
+CONTROL, RELEASE = bytes([2, 14]), bytes([2, 17])
+
+
+def call(env, flags, op, body=b""):
+    """What the server answers to an operation, past the checks of the command line."""
+    with socket.socket(socket.AF_UNIX) as ipc:
+        ipc.settimeout(6)
+        ipc.connect(selection(env, *flags)["socket"])
+        send_message(ipc, op, body)
+        return read_message(ipc)
+
+
+# Stat, List, Read, Write, Hash and Watch, then what runs or forwards, and the agents.
+FILES = [(op, b"which") for op in range(2, 8)]
+SPEC = (1000).to_bytes(4, "little") + bytes([0, 24, 0, 80, 0]) + b".\0/usr/bin/true\0"
+COMMANDS = [(8, SPEC), (9, SPEC), (10, b"127.0.0.1:9"), (11, b"127.0.0.1:9"), (12, bytes(16) + SPEC),
+            (13, bytes(32)), (14, b""), (15, bytes(16)), (29, bytes(16)), (44, bytes(16) + b"x"), (45, bytes(16)),
+            (27, bytes([8]) + (20000).to_bytes(4, "little")), (46, b"")]
+INPUT = [("move", "1", "1"), ("click", "1", "1"), ("mouse-down",), ("scroll", "0", "1"), ("drag", "1", "1", "2", "2"),
+         ("key", "a"), ("type", "a"), ("type", "a"*3000),
+         ("clipboard", "get"), ("clipboard", "set", "sample"), ("clipboard", "set", "z"*20000)]
+
+
+def nothing_but_screen(env, flags):
+    for op, body in FILES + COMMANDS:
+        answer = call(env, flags, op, body)
+        assert answer[0] == FAILURE and re.search(rb"disabled|not granted", answer), (op, answer)
+
+
+def no_input(env, flags, reason):
+    for args in INPUT:
+        assert reason in rejected(env, *flags, "desktop", *args), args[:2]
+    answer = call(env, flags, 31, CONTROL)
+    assert answer[0] == FAILURE and reason in answer, answer
 
 
 def sandbox(env, gpu):
@@ -102,8 +163,26 @@ print('confined')
     print(f"Landlock g={gpu}: /home, sibling share and sockets denied, tested {accessible}")
 
 
+def background_output(env, *args):
+    return ProcessContext(subprocess.Popen([BINARY, *args], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL))
+
+
+class ProcessContext:
+    def __init__(self, process):
+        self.process = process
+
+    def __enter__(self):
+        return self.process
+
+    def __exit__(self, *_):
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait()
+        self.process.stdout.close()
+
+
 def two_way():
-    from desktop_test import DesktopHelper, Queue, Thread, ThreadingUnixStreamServer, read_images
+    from desktop_test import DesktopHelper, Queue, ThreadingUnixStreamServer, read_images
     from extended_test import endpoint, port_for
 
     with tempfile.TemporaryDirectory(prefix="eco-two-") as tmp, ExitStack() as stack:
@@ -173,63 +252,180 @@ def two_way():
             else:
                 output(owner,"control","allow-share",row[1],choice)
                 assert proc.wait(4) == 0, proc.stderr.read()
+        def rows(owner, kind):
+            return [row.split("\t")[1:] for row in output(owner,"control","status").splitlines() if row.startswith(kind+"\t")]
         ask(right,studio,left,"work","once")
         assert output(right,*work,"read","which") == "studio"
         rejected(right,*work,"desktop","info")
         ask(left,mac,right,"--pc","deny")
         rejected(left,*mac,"read","which")
-        ask(left,mac,right,"--view","once")
+
+        # A newer request takes the place of the one before.
+        first = stack.enter_context(background(*mac,"request","--pc",env=left))
+        pending(right)
+        second = stack.enter_context(background(*mac,"request","--watch",env=left))
+        assert first.wait(4) != 0 and b"newer request" in first.stderr.read()
+        row = pending(right)
+        assert row[4] == "--watch"
+        output(right,"control","reject-share",row[1])
+        assert second.wait(4) != 0
+
+        gone, no_right, no_control = b"Eco is not open on that computer", b"permission to watch", b"permission to control"
+        no_input(left,mac,no_right)
+        nothing_but_screen(left,mac)
+        ask(left,mac,right,"--watch","once")
+        # Nobody says that the marker can be shown.
+        for args in (("info",),("capture","--format","png"),("stream","6")):
+            assert gone in rejected(left,*mac,"desktop",*args)
+        assert helper.requests.empty()
+        marker = stack.enter_context(Marker(right))
         assert output(left,*mac,"desktop","info")
         assert cli(*mac,"desktop","capture","--format","png",env=left).stdout == helper.png
         assert helper.requests.qsize() == 2
-        for args in (("move","1","1"), ("key","a"), ("type","a"*3000),
-                     ("clipboard","get"), ("clipboard","set","sample"), ("clipboard","set","z"*3000)):
-            assert b"Full PC" in rejected(left,*mac,"desktop",*args)
-        with socket.socket(socket.AF_UNIX) as control:
-            control.settimeout(4)
-            control.connect(selection(left,*mac)["socket"])
-            send_message(control,31,bytes([2,14]))
-            assert b"Full PC" in read_message(control)
-        assert helper.requests.qsize() == 2
-        rejected(left,*mac,"read","which")
-        def watch_once():
-            with subprocess.Popen([BINARY,*mac,"desktop","stream","6"],env=left,
-                                  stdout=subprocess.PIPE) as video:
-                try:
-                    assert read_images(video.stdout,1)
-                finally:
-                    video.terminate()
-                    video.wait(timeout=4)
-            wait_for(lambda: output(right,"control","sessions") == "none\n")
-        watch_once()
-        rejected(left,*mac,"desktop","info")
-        ask(left,mac,right,"--view","always")
+        no_input(left,mac,no_control)
+        nothing_but_screen(left,mac)
+        assert helper.requests.qsize() == 2 and rows(right,"screen") == []
+        assert "--watch\tv\n" == output(left,*mac,"permissions")
+
+        def stream():
+            video = stack.enter_context(background_output(left,*mac,"desktop","stream","6"))
+            return video
+        def ended(video):
+            video.stdout.read() # what waits in the pipe
+            return video.wait(4) != 0
+        def close(video):
+            video.terminate()
+            video.wait(4)
+            wait_for(lambda: rows(right,"screen") == [])
+        # Once is not over by a try without a frame, nor when the viewer starts again soon.
+        helper.mode = "stale"
+        assert b"rebuild it" in rejected(left,*mac,"desktop","stream","6")
+        helper.mode = ""
+        time.sleep(5.5)
+        for _ in range(2):
+            video = stream()
+            assert read_images(video.stdout,1)
+            label = output(right,"trust","list",Path(right["ECO_HOME"])/"clients")
+            assert rows(right,"screen") == [[lk,rows(right,"screen")[0][1],"watch","once"]]
+            assert rows(right,"screen")[0][1] and rows(right,"screen")[0][1] in label
+            close(video)
         assert output(left,*mac,"desktop","info")
-        ask(left,mac,right,"--pc","deny")
-        assert b"Full PC" in rejected(left,*mac,"desktop","clipboard","get")
-        ask(left,mac,right,"--pc","once")
+        wait_for(lambda: rows(right,"once") == [],8)
+        assert no_right in rejected(left,*mac,"desktop","info")
+
+        # The owner raises and lowers what goes on. Once stays once.
+        def controller():
+            ipc = stack.enter_context(socket.socket(socket.AF_UNIX))
+            ipc.settimeout(4)
+            ipc.connect(selection(left,*mac)["socket"])
+            send_message(ipc,31,CONTROL)
+            assert read_message(ipc)[0] == READY
+            return ipc
+        def screen(value):
+            assert output(right,"control","screen",lk,value) == "ok\n"
+        ask(left,mac,right,"--watch","once")
+        video = stream()
+        assert read_images(video.stdout,1)
+        screen("control")
+        ipc = controller()
+        wait_for(lambda: rows(right,"screen")[0][2:] == ["control","once"])
+        assert "guest\tnone" in output(right,"access","list",lk)
         assert output(left,*mac,"desktop","clipboard","get") == "remote clipboard"
-        watch_once()
-        assert b"Full PC" in rejected(left,*mac,"desktop","clipboard","get")
-        assert output(left,*mac,"desktop","info")
-        rejected(left,*mac,"read","which")
-        output(right,"access","view",lk,"revoke")
-        wait_for(lambda: output(right,"control","sessions") == "none\n")
-        rejected(left,*mac,"desktop","info")
+        nothing_but_screen(left,mac)
+        screen("watch")
+        answer = read_message(ipc)
+        assert answer[0] == FAILURE and no_control in answer
+        assert rows(right,"screen")[0][2:] == ["watch","once"] and len(read_images(video.stdout,12)) == 12
+        no_input(left,mac,no_control)
+        screen("none")
+        assert ended(video)
+        assert no_right in rejected(left,*mac,"desktop","info") and rows(right,"screen") == []
+
+        # Always.
+        ask(left,mac,right,"--watch","always")
+        assert "guest\twatch" in output(right,"access","list",lk)
+        no_input(left,mac,no_control)
+        nothing_but_screen(left,mac)
+        ask(left,mac,right,"--control","always")
+        assert "guest\tcontrol" in output(right,"access","list",lk)
+        output(left,*mac,"desktop","key","a")
+        output(left,*mac,"desktop","type","a"*3000)
+        nothing_but_screen(left,mac)
+        assert "--control\tvc\n" == output(left,*mac,"permissions")
+        video, ipc = stream(), controller()
+        assert read_images(video.stdout,1)
+        wait_for(lambda: rows(right,"screen")[0][2:] == ["control","always"])
+        # The marker cannot be shown any more: everything ends, and nothing starts.
+        marker.on.clear()
+        answer = read_message(ipc)
+        assert answer[0] == FAILURE and gone in answer
+        assert ended(video)
+        for args in (("info",),("capture","--format","png"),("stream","6")):
+            assert gone in rejected(left,*mac,"desktop",*args)
+        no_input(left,mac,gone)
+        screen("none")
+
+        # Full access needs no marker, and what the device has besides comes back without it.
+        output(right,"access","screen",lk,"watch")
+        output(right,"access","grant",lk,"work","r")
+        before = output(right,"access","list",lk)
+        output(right,"control","reload")
         ask(left,mac,right,"--pc","always")
+        assert "full\twatch" in output(right,"access","list",lk)
         assert output(left,*mac,"read","which") == "mac"
         assert output(left,*mac,"desktop","clipboard","get") == "remote clipboard"
         output(left,*mac,"desktop","key","a")
-        assert "Approved" in output(left,*mac,"request","--pc")
-        assert output(left,*mac,"desktop","info")
-        assert "Approved" in output(left,*mac,"request","--view")
+        for target in ("--pc","--watch","--control"):
+            assert "Approved" in output(left,*mac,"request",target)
         assert output(right,"control","pending") == "none\n"
+        output(right,"access","set",lk,"guest")
+        assert output(right,"access","list",lk) == before
+
+        # Less than control ends full access with everything it runs. Reconnecting does not bring it back.
+        marker.on.set()
+        output(right,"control","marker")
+        output(right,"access","set",lk,"full")
+        output(right,"control","reload")
+        wait_for(lambda: cli(*mac,"read","which",env=left,check=False).returncode == 0)
+        video, ipc = stream(), controller()
+        shell = stack.enter_context(background(*mac,"run","--","/bin/sleep","30",env=left))
+        assert read_images(video.stdout,1)
+        screen("watch")
+        assert shell.wait(4) != 0 and read_message(ipc)[0] == FAILURE
+        assert len(read_images(video.stdout,12)) == 12
+        no_input(left,mac,no_control)
+        nothing_but_screen(left,mac)
+        assert output(right,"access","list",lk) == before
+        close(video)
+        output(right,"access","set",lk,"full")
+        output(right,"control","reload")
+        wait_for(lambda: cli(*mac,"read","which",env=left,check=False).returncode == 0)
+        video, ipc = stream(), controller()
+        assert read_images(video.stdout,1)
+        screen("none")
+        assert ended(video) and read_message(ipc)[0] == FAILURE
+        assert "guest\tnone" in output(right,"access","list",lk)
+        peer = selection(left,*mac)["peer"]
+        for _ in range(2):
+            nothing_but_screen(left,mac)
+            no_input(left,mac,no_right)
+            assert no_right in rejected(left,*mac,"desktop","info")
+            # A connection of its own, as a device that starts again.
+            again = dict(left,ECO_SOCKET=str(base/"again"))
+            proc = stack.enter_context(background("client",again["ECO_SOCKET"],endpoint(rp),
+                                                  Path(left["ECO_HOME"])/"server.key",peer,env=again))
+            wait_for(lambda: Path(again["ECO_SOCKET"]).exists() or proc.poll() is not None)
+            again.update(ECO_ADDR=endpoint(rp),ECO_KEY=str(Path(left["ECO_HOME"])/"server.key"),ECO_PEER=peer)
+            for args in (("read","which"),("run","--","/usr/bin/true"),("desktop","info"),("desktop","key","a")):
+                rejected(again,*args)
+            proc.terminate()
+            proc.wait(4)
+        assert output(left,"--host","mac","--share","work","permissions")
         rejected(right,*studio,"read","which")
-    print("Two-way pairing, independent folders, View only and Full PC checks passed")
+    print("Two-way pairing, independent folders, screen permissions, marker and full access checks passed")
 
 
-def main():
-    two_way()
+def shares():
     with tempfile.TemporaryDirectory(prefix="m1-", dir=BINARY.parent) as tmp, ExitStack() as stack:
         base = Path(tmp).resolve()
         clean = {k: v for k, v in os.environ.items() if not k.startswith("ECO_")}
@@ -277,8 +473,8 @@ def main():
         denied = pair(owner, guest, address, "lab", guest_key, None)
         assert not output(owner, "trust", "list", clients)
         pair(owner, guest, address, "lab", guest_key, "guest", denied)
-        pair(owner, trusted, address, "admin", trusted_key, "trusted")
-        assert "trusted" in output(owner, "access", "list", trusted_key)
+        pair(owner, trusted, address, "admin", trusted_key, "full")
+        assert "full" in output(owner, "access", "list", trusted_key)
         assert "guest" in output(owner, "access", "list", guest_key)
         assert "lab\t" in output(guest, "host", "list")
         output(guest, "host", "add", "other", address, guest["ECO_KEY"], "beta")
@@ -331,8 +527,8 @@ def main():
         a, b = ("--share", "alpha"), ("--share", "beta")
         assert daemon(guest, *a) != daemon(guest, *b)
         daemon(guest,"--share","unknown")
-        rejected(owner, "share", "preset", "alpha", "rr", "3600")
-        rejected(owner, "share", "preset", "alpha", "r", "60")
+        rejected(owner, "share", "preset", "alpha", "rr")
+        rejected(owner, "share", "preset", "alpha", "rc")
         def ask(name):
             process = stack.enter_context(background("request", name, env=guest))
             row = wait_for(lambda: next((r for r in output(owner, "control", "pending").splitlines()
@@ -345,18 +541,16 @@ def main():
         output(owner, "control", "reject-share", fields[1])
         assert pending.wait(4) != 0 and output(guest, "shares") == ""
         pending, fields = ask("alpha")
-        assert fields[5:] == ["r", "3600", str(alpha)]
-        rejected(guest, "request", "beta")
-        assert output(guest, "shares") == ""
-        output(owner, "share", "preset", "alpha", "rw", "21600")
+        assert fields[5:] == ["r", str(alpha)]
+        output(owner, "share", "preset", "alpha", "rw")
         rejected(owner, "control", "allow-share", fields[1])
         rejected(owner, "control", "allow-share", fields[1], "always")
         ticket = output(owner, "control", "pending").split("\t")[1]
         assert ticket != fields[1]
-        assert output(owner, "control", "allow-share", ticket) == "ok\n"
+        assert output(owner, "control", "allow-share", ticket, "always") == "ok\n"
         assert pending.wait(4) == 0
         rejected(owner, "control", "allow-share", ticket)
-        assert output(guest, "shares").startswith("alpha\trw\t21")
+        assert output(guest, "shares") == "alpha\trw\n"
         output(owner, "access", "revoke", guest_key, "alpha")
         def settled(name):
             wait_for(lambda: not any(row.startswith(f"session\t{guest_key}\t{name}\t") and
@@ -365,8 +559,8 @@ def main():
         for duration in ("once", "always"):
             settled("alpha")
             pending, fields = ask("alpha")
-            assert fields[5:7] == ["rw", "21600"]
-            rejected(owner, "control", "allow-share", fields[1], "forever")
+            assert fields[5] == "rw"
+            rejected(owner, "control", "allow-share", fields[1], "12h")
             rejected(owner, "control", "allow-share", fields[1], "0")
             assert output(owner, "control", "allow-share", fields[1], duration) == "ok\n"
             assert pending.wait(4) == 0
@@ -379,7 +573,7 @@ def main():
                 settled("alpha")
                 rejected(guest,*a,"read","which")
             else:
-                assert output(guest,"shares") == "alpha\trw\t0\n"
+                assert output(guest,"shares") == "alpha\trw\n"
                 output(owner, "access", "revoke", guest_key, "alpha")
             assert output(guest, "shares") == ""
         settled("alpha")
@@ -396,13 +590,14 @@ def main():
         pending.wait(4)
         wait_for(lambda: output(owner, "control", "pending") == "none\n")
         rejected(owner, "control", "allow-share", fields[1])
-        output(owner, "access", "grant", guest_key, "alpha", "rwxg", "120")
+        output(owner, "access", "grant", guest_key, "alpha", "rwxg")
         rows = output(guest, "shares")
-        assert re.fullmatch(r"alpha\trwxg\t[1-9][0-9]*\n", rows) and str(base) not in rows, rows
+        assert rows == "alpha\trwxg\n", rows
+        rejected(owner, "access", "grant", guest_key, "alpha", "rwxg", "120")
         rejected(guest, "--share", "beta", "ping-early", address, guest["ECO_KEY"], server_key)
         output(owner, "access", "grant", guest_key, "beta", "r")
         assert output(owner, "control", "reload") == "ok\n"
-        assert output(guest, "shares").endswith("beta\tr\t0\n")
+        assert output(guest, "shares").endswith("beta\tr\n")
         wait_for(lambda: not any(row.startswith(f"session\t{guest_key}\tbeta\t\t") for row in
                                 output(owner,"control","sessions").splitlines()))
         daemon(guest, "--host", "other")
@@ -443,20 +638,24 @@ def main():
         assert output(guest, *a, "run", "--sh", "--", "cat which") == "alpha"
         rejected(guest, *a, "run", "--sh", "--", "echo nope > locked")
         assert not (alpha / "locked").exists()
-        output(owner, "access", "grant", guest_key, "alpha", "rwxg", "3")
+        output(owner, "access", "grant", guest_key, "alpha", "rwxg")
         output(owner, "control", "reload")
         start = time.monotonic()
-        rejected(guest, *a, "run", "--sh", "--", "touch started; sleep 8; touch late")
-        assert (alpha / "started").exists() and time.monotonic() - start < 6
+        work = stack.enter_context(background(*a, "run", "--sh", "--", "touch started; sleep 8; touch late", env=guest))
+        wait_for((alpha / "started").exists)
+        output(owner, "access", "revoke", guest_key, "alpha")
+        assert work.wait(4) != 0 and time.monotonic() - start < 6
         assert not (alpha / "late").exists()
-        assert output(guest, "shares") == "beta\tr\t0\n"
+        assert output(guest, "shares") == "beta\tr\n"
         assert output(guest, *b, "read", "which") == "beta"
         output(owner, "access", "revoke", guest_key, "beta")
         output(owner, "control", "reload")
         assert not output(guest, "shares")
         assert f"{guest_key}\tbeta\t" not in output(owner, "control", "sessions")
-        output(owner, "access", "set", guest_key, "guest")
-        assert "grant" not in output(owner, "access", "list", guest_key)
+        output(owner, "access", "grant", guest_key, "alpha", "r")
+        for role in ("full", "guest"):
+            output(owner, "access", "set", guest_key, role)
+            assert f"grant\t{guest_key}\talpha\tr\n" in output(owner, "access", "list", guest_key)
         output(owner, "share", "remove", "alpha")
         assert "alpha" not in output(owner, "share", "list")
         output(guest, "host", "remove", "other")
@@ -467,8 +666,10 @@ def main():
         assert output(owner, "control", "sessions") == "none\n"
         policy.unlink()
         rejected(owner, "control", "reload")
-    print("shares, control, selection, concurrent scopes and expiry passed")
+    print("shares, control, selection, concurrent scopes and revocation passed")
 
 
 if __name__ == "__main__":
-    main()
+    with ThreadPoolExecutor() as both:
+        for part in [both.submit(two_way), both.submit(shares)]:
+            part.result()

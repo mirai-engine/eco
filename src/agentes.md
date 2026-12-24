@@ -46,8 +46,7 @@ En T3 Code te aparecen **Claude · esteban**, **Codex · esteban** y **Antigravi
 En la PC de Esteban los agentes no pueden abrir sus archivos, su terminal ni su pantalla. Con
 `eco --host tomas agents revoke` termina el permiso y se borran las conversaciones guardadas
 en su PC. Si el nombre no coincide, el primer comando muestra los equipos vinculados. También
-podés usar la clave pública en lugar del nombre. Para un plazo fijo agregá `--for 12h`, `1d` o
-`1w` después de `allow`.
+podés usar la clave pública en lugar del nombre.
 
 El resto de la guía explica la vinculación y la variante limitada a **una carpeta compartida**
 con `--share`. Para esa variante, empezá con una carpeta de prueba con un archivo de texto.
@@ -127,33 +126,30 @@ Este paso no hace falta si el dueño de la otra PC ya usó `agents allow` sin `-
 1. **En la Mac**, elegí **Folders → Add folder** y agregá la raíz del proyecto con el
    nombre `mirai`. En **Devices → casa → What you allow casa → mirai**, otorgale a
    esa PC el permiso de carpeta. Elegí **Read only** para probar. Para editar y correr
-   tests elegí **Custom** y activá lectura, escritura y ejecución. Si el límite de tu Mac
-   lo impide, Eco te lo avisa ahí mismo y podés subirlo con **Raise limit**. Dejá túneles y GPU
-   desactivados. Elegí un plazo y guardá el permiso.
+   tests elegí **Custom** y activá lectura, escritura y ejecución. Dejá túneles y GPU
+   desactivados y guardá el permiso.
 2. **En la Mac**, elegí **Devices → casa → Ask to use agents → mirai**.
-   Solo aparecen carpetas locales con permiso vigente para esa PC. También podés ejecutar
+   Solo aparecen carpetas locales con permiso para esa PC. También podés ejecutar
    `eco --host casa --share mirai agents request`. Podés cancelar mientras esperás.
 3. **En la otra PC**, con Eco abierto el ícono cambia a amarillo. Abrí Eco, verificá el
    dispositivo y la carpeta y elegí **Codex**, **Claude Code** o **Antigravity** en cualquier
    combinación. **Share limits** permite mostrar
    las cuotas. Incluso con esa opción apagada, los prompts pueden consumir la suscripción.
-   Elegí la duración y confirmá con **Allow** o rechazá con **Deny**. Si nadie responde
+   Elegí **Once** o **Always** y confirmá con **Allow** o rechazá con **Deny**. Si nadie responde
    en cinco minutos, la solicitud vence y tenés que enviarla otra vez.
 4. **En la Mac**, elegí **Check availability** para consultar las sesiones y los modelos
    disponibles. T3 solo hace falta en esta máquina.
 
 **Once** sirve para la conexión actual. Podés hacer varias consultas y enviar varios
-prompts por esa conexión. Al reconectar necesitás otra autorización. **12 hours**,
-**1 day** y **1 week** cuentan desde la aprobación en la PC de las cuentas. Reconectarte
-no reinicia el plazo. Al vencer se corta la sesión de agentes aunque esté abierta.
-**Always** dura hasta que revoques el permiso. La carpeta tiene un plazo independiente.
-Si vence primero, los agentes pierden el acceso al proyecto aunque sigan visibles.
+prompts por esa conexión. Al reconectar necesitás otra autorización. **Always** dura
+hasta que revoques el permiso. La carpeta tiene su propio permiso. Si se lo sacás, los agentes
+pierden el acceso al proyecto aunque sigan visibles.
 
 **Si va a quedar sola la otra PC**, podés habilitar el acceso de antemano en
 **Devices → mac → What you allow mac → Let it use them…**. En **Its folder** elegí
-**Any folder**, o **Only one folder** y escribí `mirai`. Elegí el plazo y presioná **Allow all three**. El plazo empieza en ese momento.
-Para elegir agentes por terminal, por ejemplo por 12 horas sin compartir las cuotas, usá
-`eco --host mac --share mirai agents allow --for 12h --no-usage codex claude`. La
+**Any folder**, o **Only one folder** y escribí `mirai`. Presioná **Allow all three**.
+Para elegir agentes por terminal, por ejemplo sin compartir las cuotas, usá
+`eco --host mac --share mirai agents allow --no-usage codex claude`. La
 activación manual reemplaza el permiso anterior. Con **Any folder**, o si omitís
 `--share`, podés usar los agentes en cualquier carpeta de tu Mac, sin compartirla.
 

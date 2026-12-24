@@ -15,7 +15,6 @@ import "core:time"
 AGENT_PROVIDERS :: "codex,claude,agy"
 Agent_Grant :: struct {
     host, identity, providers, share: string,
-    expiry: u64, // Absolute seconds on the agent computer. Zero means no time limit.
     no_usage: bool,
 }
 
@@ -25,20 +24,6 @@ Agent_Once :: struct {
     host, share: [NAME_MAX]byte,
     providers: [len(AGENT_PROVIDERS)]byte,
     no_usage: bool,
-}
-
-agent_active :: proc(g: Agent_Grant, now: u64) -> bool {
-    return g.host != "" && (g.expiry == 0 || now < g.expiry)
-}
-
-agent_duration :: proc(value: string) -> (seconds: u64, ok: bool) {
-    switch value {
-    case "12h": return 12*3600, true
-    case "1d": return 24*3600, true
-    case "1w": return 7*24*3600, true
-    case "always": return 0, true
-    }
-    return 0, false
 }
 
 usage_flag :: proc(g: Agent_Grant) -> string {
@@ -56,8 +41,8 @@ valid_providers :: proc(value: string) -> bool {
 }
 
 agent_fingerprint :: proc(g: Agent_Grant) -> [32]byte {
-    return scope_key(fmt.tprintf("%s\t%s\t%s\t%s\t%d\t%s",
-                                g.host, g.identity, g.providers, g.share, g.expiry, usage_flag(g)))
+    return scope_key(fmt.tprintf("%s\t%s\t%s\t%s\t%s",
+                                g.host, g.identity, g.providers, g.share, usage_flag(g)))
 }
 
 // A permission of its own. Changing full access or screen viewing keeps it, forgetting
@@ -82,10 +67,21 @@ forget_agent_sessions :: proc(key: [32]byte) {
     dir := fmt.tprintf("%s/agent-sessions/%s", eco_home(), hex_key(key))
     if !os.exists(dir) { return }
     if prefix, ok := agent_command(); ok {
-        args := make([]string, len(prefix)+2, context.temp_allocator)
-        copy(args, prefix)
-        args[len(prefix)], args[len(prefix)+1] = "forget", hex_key(key)
-        _, _, _, _ = os.process_exec({command = args}, context.temp_allocator)
+        args := make([dynamic]cstring, context.temp_allocator)
+        for arg in prefix { append(&args, strings.clone_to_cstring(arg, context.temp_allocator)) }
+        append(&args, "forget", strings.clone_to_cstring(hex_key(key), context.temp_allocator), nil)
+        // Not os.process_exec, which opens a console on Windows when Eco Control has none.
+        home, output, code := eco_root(strings.clone_to_cstring(eco_home(), context.temp_allocator)), [2]c.int{-1, -1}, u32(0)
+        if pid := eco_spawn(raw_data(args[:]), raw_data(output[:]), home, nil, -1, 0, 0, 0); pid > 0 {
+            began := time.tick_now()
+            for eco_child_poll(pid, 0, &code) == 0 {
+                if time.tick_since(began) >= 30*time.Second { eco_child_kill(pid); break }
+                time.sleep(10*time.Millisecond)
+            }
+        }
+        close_fd(&output[0])
+        close_fd(&output[1])
+        close_fd(&home)
     }
     if os.exists(dir) { _ = os.remove_all(dir) }
 }
@@ -145,12 +141,6 @@ agent_admin :: proc(host: string, args: []string, expected_peer := "", share := 
     if args[0] != "allow" { return error_exit(USAGE) }
     g := Agent_Grant{host = host, identity = target.identity, providers = AGENT_PROVIDERS, share = share}
     rest := args[1:]
-    if len(rest) >= 2 && rest[0] == "--for" {
-        seconds, parsed := agent_duration(rest[1])
-        if !parsed { return error_exit("expected 12h, 1d, 1w or always") }
-        if seconds != 0 { g.expiry = unix_now()+seconds }
-        rest = rest[2:]
-    }
     if len(rest) > 0 && rest[0] == "--no-usage" {
         g.no_usage = true
         rest = rest[1:]
@@ -237,7 +227,7 @@ active_agents :: proc(s: ^Server, link: ^Link, p: ^Sharing) -> (g: Agent_Grant, 
                         providers = strings.trim_right(string(a.providers[:]), "\x00"),
                         share = strings.trim_right(string(a.share[:]), "\x00"), no_usage = a.no_usage}
     }
-    return g, once, agent_active(g, unix_now()) && g.identity == hex_key(own)
+    return g, once, g.host != "" && g.identity == hex_key(own)
 }
 
 // Ends only the agent when its permission ends. The device can keep other work open

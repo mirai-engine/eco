@@ -51,6 +51,7 @@ Server :: struct {
     root_path, jobs: string,
     desktop_socket: cstring,
     desktop_stream: ^Stream,
+    marker: time.Tick, // when Eco Control last said that it can show who uses the screen
     links: [LINKS_MAX]^Link,
 }
 
@@ -653,6 +654,10 @@ process_stream :: proc(server: ^Server, slot: ^^Stream) -> bool {
             call.pid = -1
             fail_call(stream, call, "agent access ended")
         }
+        if d := call.desktop; d != nil && !call.done {
+            d.arrived ||= frame_arrived(stream, d)
+            if error := desktop_refusal(server, stream.link, d.needs); error != "" { fail_call(stream, call, error) }
+        }
         for _ in 0..<CALL_TURNS {
             if call.done { break }
             if call.op == .Desktop_Control && call.desktop.phase != .Waiting { break }
@@ -863,6 +868,7 @@ serve :: proc(endpoint: net.Endpoint, own: tp.Key_Pair, clients: string,
                 close_link(&link)
                 continue
             }
+            end_screen_once(server, link)
             for &stream in link.streams {
                 if stream == nil { continue }
                 timeout = min(timeout, 200) // to end it soon when a right is withdrawn

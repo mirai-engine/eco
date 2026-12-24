@@ -7,34 +7,10 @@ import "core:strings"
 import eco ".."
 
 Config :: struct {
-    address, root, mode, terminal: string,
+    address, root, terminal: string,
     agent: Agent,
 }
 
-modes :: [?]string{"read", "write", "tunnel", "run"}
-// What each mode is called on screen. It is a limit shared by all devices, not a permission.
-mode_labels :: [?]string{"Read files", "Read + write", "Read + tunnel", "Everything"}
-
-mode_index :: proc(mode: string) -> int {
-    for name, i in modes { if strings.equal_fold(name, mode) { return i } }
-    return 0
-}
-
-mode_rights :: proc(mode: int) -> u8 {
-    switch mode {
-    case 1: return eco.CAP_READ|eco.CAP_WRITE
-    case 2: return eco.CAP_READ|eco.CAP_TUNNEL
-    case 3: return eco.SHARE_ALL|eco.CAP_NET
-    }
-    return eco.CAP_READ
-}
-
-// The lowest mode that allows these rights and everything the current mode does.
-mode_for :: proc(rights: u8, current: int) -> int {
-    needed := rights | mode_rights(current)
-    for i in 0..<len(modes) { if needed &~ mode_rights(i) == 0 { return i } }
-    return len(modes)-1
-}
 Agent :: enum {GPT, Gemini, Claude}
 agent_cli :: [Agent]string{.GPT="codex", .Gemini="gemini", .Claude="claude"}
 agent_command :: proc(agent: Agent) -> string {
@@ -54,7 +30,7 @@ default_terminal :: proc() -> string {
 }
 
 parse_config :: proc(text, home: string, migrated: ^bool = nil) -> (cfg: Config, ok: bool) {
-    cfg = Config{"0.0.0.0:8443", home, "read", default_terminal(), .Claude}
+    cfg = Config{"0.0.0.0:8443", home, default_terminal(), .Claude}
     rest := text
     seen := make(map[string]bool, context.temp_allocator)
     for line in strings.split_iterator(&rest, "\n") {
@@ -68,10 +44,6 @@ parse_config :: proc(text, home: string, migrated: ^bool = nil) -> (cfg: Config,
         switch name {
         case "listen_addr": cfg.address = value
         case "root_path": cfg.root = value
-        case "access_mode":
-            found := false
-            for mode in modes { if value == mode { cfg.mode, found = mode, true } }
-            if !found { return {}, false }
         case "agent_command":
             for command, agent in agent_cli { if value == command { cfg.agent = agent } }
             if value != agent_command(cfg.agent) { return {}, false }
@@ -93,10 +65,9 @@ parse_config :: proc(text, home: string, migrated: ^bool = nil) -> (cfg: Config,
 save_config :: proc(path: string, cfg: Config) -> bool {
     text := fmt.tprintf(`listen_addr=%s
 root_path=%s
-access_mode=%s
 agent_command=%s
 terminal_command=%s
-`, cfg.address, cfg.root, cfg.mode, agent_command(cfg.agent), cfg.terminal)
+`, cfg.address, cfg.root, agent_command(cfg.agent), cfg.terminal)
     parsed, ok := parse_config(text, "")
     return ok && parsed == cfg && eco.save_private(path, transmute([]byte)text)
 }

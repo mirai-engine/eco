@@ -309,6 +309,12 @@ stream_read_message :: proc(e: ^Endpoint, stream: Stream, buffer: []u8) -> (mess
     return buffer[:size], true, false, nil
 }
 
+// Bytes written that the other end has not confirmed.
+stream_unacknowledged :: proc(e: ^Endpoint, stream: Stream) -> int {
+    _, s := stream_find(e, stream)
+    return int(s.out.to-s.out.from) if s != nil else 0
+}
+
 @(private)
 stream_readable_bytes :: proc(s: ^Stream_State) -> int {
     if len(s.received) == 0 || s.received[0].from != s.into.from { return 0 }

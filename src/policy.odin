@@ -11,37 +11,44 @@ NAME_MAX :: 64
 CAP_VIEW :: u8(16)
 CAP_GPU :: u8(32)
 CAP_NET :: u8(64) // opens the sandbox of a folder to outbound connections
+CAP_CONTROL :: u8(128) // mouse, keyboard and clipboard. Neither files nor commands
+SCREEN_ALL :: CAP_VIEW | CAP_CONTROL
 // Full access. It runs without a sandbox, so CAP_NET has nothing to open there and stays a choice of each folder.
-SHARE_ALL :: CAP_ALL | CAP_VIEW | CAP_GPU
-RIGHTS :: "rwxtvgn"
+SHARE_ALL :: CAP_ALL | CAP_GPU | SCREEN_ALL
+RIGHTS :: "rwxtvgnc"
 FOLDER_RIGHTS :: "invalid folder rights, use rwxtgn"
-POLICY_HEADER :: "eco-policy-v1\n"
+POLICY_HEADER :: "eco-policy-v2\n"
 
 // Eco makes the directory of a workspace and deletes it with the share. The policy names no path for it.
-Share :: struct {name, path: string, mask: u8, ttl: u64, workspace: bool}
-PRESET_TTLS :: [?]u64{3600, 21600, 86400, 0}
+Share :: struct {name, path: string, mask: u8, workspace: bool}
 
-new_share :: proc(name, path: string) -> Share { return {name, path, CAP_READ, PRESET_TTLS[0], false} }
+new_share :: proc(name, path: string) -> Share { return {name, path, CAP_READ, false} }
 
 // The most that anybody gets on this folder. A tunnel leaves the sandbox, so a workspace never has one.
 share_rights :: proc(share: ^Share) -> u8 {
-    return (SHARE_ALL|CAP_NET) &~ (CAP_VIEW|CAP_TUNNEL if share.workspace else CAP_VIEW)
+    return (CAP_ALL|CAP_GPU|CAP_NET) &~ (CAP_TUNNEL if share.workspace else 0)
 }
 
-set_preset :: proc(share: ^Share, rights, seconds: string) -> bool {
+set_preset :: proc(share: ^Share, rights: string) -> bool {
     mask := parse_rights(rights)
-    ttl, ok := decimal_seconds(seconds)
-    if mask == 0 || mask &~ share_rights(share) != 0 || !ok { return false }
-    for duration in PRESET_TTLS {
-        if duration == ttl {
-            share.mask, share.ttl = mask, ttl
-            return true
-        }
-    }
-    return false
+    if mask == 0 || mask &~ share_rights(share) != 0 { return false }
+    share.mask = mask
+    return true
 }
-Peer :: struct {key: [32]byte, trusted, view_only: bool, agents: Agent_Grant}
-Rule :: struct {key: [32]byte, name: string, mask: u8, expiry: u64}
+
+// Only for an unconfined connection. Control implies watch.
+Screen :: enum u8 {None, Watch, Control}
+screen_names :: [Screen]string{.None = "none", .Watch = "watch", .Control = "control"}
+screen_masks :: [Screen]u8{.None = 0, .Watch = CAP_VIEW, .Control = SCREEN_ALL}
+
+parse_screen :: proc(s: string) -> (Screen, bool) {
+    for name, screen in screen_names { if s == name { return screen, true } }
+    return .None, false
+}
+
+// Full access covers the screen and every folder. What the peer has besides applies again without it.
+Peer :: struct {key: [32]byte, full: bool, screen: Screen, agents: Agent_Grant}
+Rule :: struct {key: [32]byte, name: string, mask: u8}
 Sharing :: struct {
     enabled: bool,
     shares: [dynamic]Share,
@@ -129,23 +136,22 @@ peer_has_rules :: proc(p: ^Sharing, key: [32]byte) -> bool {
     return false
 }
 
-share_grant :: proc(p: ^Sharing, key: [32]byte, name: string, now: u64) -> Grant {
+share_grant :: proc(p: ^Sharing, key: [32]byte, name: string) -> Grant {
     if !p.enabled { return Grant{scope = ".", mask = SHARE_ALL} if name == "" else Grant{} }
     share := find_share(p, name)
-    path := "." if name == "" else (share.path if share != nil else "")
     i := peer_index(p, key)
-    if i < 0 || path == "" { return {} }
-    if p.peers[i].trusted {
-        if share == nil { return Grant{scope = ".", mask = SHARE_ALL} }
-        // Choosing a folder asks for its sandbox, which has a network only when the owner opened it.
-        return Grant{scope = path, mask = SHARE_ALL &~ (CAP_TUNNEL if share.workspace else 0) | share.mask & CAP_NET}
+    if i < 0 || name != "" && share == nil { return {} }
+    if name == "" {
+        masks := screen_masks
+        mask := SHARE_ALL if p.peers[i].full else masks[p.peers[i].screen]
+        return Grant{scope = ".", mask = mask} if mask != 0 else {}
     }
-    if name == "" && p.peers[i].view_only { return Grant{scope = ".", mask = CAP_VIEW} }
+    if p.peers[i].full {
+        // Choosing a folder asks for its sandbox, which has a network only when the owner opened it.
+        return Grant{scope = share.path, mask = share_rights(share) &~ CAP_NET | share.mask & CAP_NET}
+    }
     j := rule_index(p, key, name)
-    if j < 0 { return {} }
-    rule := p.rules[j]
-    if rule.expiry != 0 && now >= rule.expiry { return {} }
-    return Grant{path, rule.expiry, rule.mask &~ CAP_VIEW}
+    return Grant{scope = share.path, mask = p.rules[j].mask} if j >= 0 else {}
 }
 
 decimal_seconds :: proc(value: string) -> (u64, bool) {
@@ -167,49 +173,41 @@ parse_policy :: proc(text: string) -> (p: Sharing, ok: bool) {
         if len(f) < 3 { return {}, false }
         switch f[0] {
         case "share":
-            if (len(f) != 3 && len(f) != 5) || !valid_name(f[1]) || !valid_field(f[2]) || !os.is_absolute_path(f[2]) ||
+            if len(f) != 4 || !valid_name(f[1]) || !valid_field(f[2]) || !os.is_absolute_path(f[2]) ||
                share_path(&p, f[1]) != "" || len(p.shares) >= 256 { return {}, false }
             share := new_share(f[1], f[2])
-            if len(f) == 5 && !set_preset(&share, f[3], f[4]) { return {}, false }
+            if !set_preset(&share, f[3]) { return {}, false }
             append(&p.shares, share)
         case "workspace":
-            if len(f) != 4 || !valid_name(f[1]) || share_path(&p, f[1]) != "" || len(p.shares) >= 256 { return {}, false }
+            if len(f) != 3 || !valid_name(f[1]) || share_path(&p, f[1]) != "" || len(p.shares) >= 256 { return {}, false }
             share := new_share(f[1], workspace_path(f[1]))
             share.workspace = true
-            if share.path == "" || !set_preset(&share, f[2], f[3]) { return {}, false }
+            if share.path == "" || !set_preset(&share, f[2]) { return {}, false }
             append(&p.shares, share)
         case "peer":
             key, valid := parse_peer(f[1])
-            // Old desktop grants migrate to viewing only on the next policy write.
-            view := f[2] == "view" || f[2] == "desktop"
-            if len(f) != 3 || !valid || (f[2] != "trusted" && f[2] != "guest" && !view) ||
+            if len(f) != 4 || !valid || (f[2] != "full" && f[2] != "guest") ||
                peer_index(&p, key) >= 0 || len(p.peers) >= 4096 { return {}, false }
-            append(&p.peers, Peer{key = key, trusted = f[2] == "trusted", view_only = view})
+            screen := parse_screen(f[3]) or_return
+            append(&p.peers, Peer{key = key, full = f[2] == "full", screen = screen})
         case "agents":
-            if len(f) != 5 && len(f) != 8 { return {}, false }
+            if len(f) != 7 { return {}, false }
             key, valid := parse_peer(f[1])
             _, identity := parse_peer(f[3])
             i := peer_index(&p, key)
-            if !valid || !identity || i < 0 || p.peers[i].agents != {} || !valid_name(f[2]) || !valid_providers(f[4]) { return {}, false }
-            g := Agent_Grant{host = f[2], identity = f[3], providers = f[4]}
-            if len(f) == 8 {
-                expiry, parsed := decimal_seconds(f[6])
-                if !parsed || (f[5] != "" && !valid_name(f[5])) ||
-                   (f[7] != "usage" && f[7] != "no-usage") { return {}, false }
-                g.share, g.expiry, g.no_usage = f[5], expiry, f[7] == "no-usage"
-            }
-            p.peers[i].agents = g
+            if !valid || !identity || i < 0 || p.peers[i].agents != {} || !valid_name(f[2]) || !valid_providers(f[4]) ||
+               (f[5] != "" && !valid_name(f[5])) || (f[6] != "usage" && f[6] != "no-usage") { return {}, false }
+            p.peers[i].agents = {host = f[2], identity = f[3], providers = f[4], share = f[5], no_usage = f[6] == "no-usage"}
         case "grant":
-            if len(f) != 5 { return {}, false }
+            if len(f) != 4 { return {}, false }
             key, valid := parse_peer(f[1])
             mask := parse_rights(f[3])
-            expiry, parsed := decimal_seconds(f[4])
             i := peer_index(&p, key)
             share := find_share(&p, f[2])
-            if !valid || !parsed || mask == 0 || share == nil || mask &~ share_rights(share) != 0 ||
-               i < 0 || p.peers[i].trusted || rule_index(&p, key, f[2]) >= 0 ||
+            if !valid || mask == 0 || share == nil || mask &~ share_rights(share) != 0 ||
+               i < 0 || rule_index(&p, key, f[2]) >= 0 ||
                len(p.rules) >= 4096 { return {}, false }
-            append(&p.rules, Rule{key, f[2], mask, expiry})
+            append(&p.rules, Rule{key, f[2], mask})
         case: return {}, false
         }
     }
@@ -249,36 +247,27 @@ policy_text :: proc(p: ^Sharing, filter := "", section := "") -> string {
     if section != "access" {
         for s in p.shares {
             if s.workspace && section != "share" {
-                fmt.sbprintf(&b, "workspace\t%s\t%s\t%d\n", s.name, rights_text(s.mask), s.ttl)
+                fmt.sbprintf(&b, "workspace\t%s\t%s\n", s.name, rights_text(s.mask))
                 continue
             }
-            fmt.sbprintf(&b, "share\t%s\t%s", s.name, s.path)
-            if section == "share" || s.mask != CAP_READ || s.ttl != PRESET_TTLS[0] {
-                fmt.sbprintf(&b, "\t%s\t%d", rights_text(s.mask), s.ttl)
-            }
-            if s.workspace { strings.write_string(&b, "\tworkspace") }
-            strings.write_byte(&b, '\n')
+            fmt.sbprintf(&b, "share\t%s\t%s\t%s%s\n", s.name, s.path, rights_text(s.mask), "\tworkspace" if s.workspace else "")
         }
     }
     if section != "share" {
         for peer in p.peers {
             key := hex_key(peer.key)
             if filter == "" || filter == key {
-                role := "trusted" if peer.trusted else ("view" if peer.view_only else "guest")
-                fmt.sbprintf(&b, "peer\t%s\t%s\n", key, role)
+                names := screen_names
+                fmt.sbprintf(&b, "peer\t%s\t%s\t%s\n", key, "full" if peer.full else "guest", names[peer.screen])
                 if g := peer.agents; g != {} {
-                    fmt.sbprintf(&b, "agents\t%s\t%s\t%s\t%s", key, g.host, g.identity, g.providers)
-                    if g.share != "" || g.expiry != 0 || g.no_usage {
-                        fmt.sbprintf(&b, "\t%s\t%d\t%s", g.share, g.expiry, usage_flag(g))
-                    }
-                    strings.write_byte(&b, '\n')
+                    fmt.sbprintf(&b, "agents\t%s\t%s\t%s\t%s\t%s\t%s\n", key, g.host, g.identity, g.providers, g.share, usage_flag(g))
                 }
             }
         }
         for rule in p.rules {
             key := hex_key(rule.key)
             if filter == "" || filter == key {
-                fmt.sbprintf(&b, "grant\t%s\t%s\t%s\t%d\n", key, rule.name, rights_text(rule.mask), rule.expiry)
+                fmt.sbprintf(&b, "grant\t%s\t%s\t%s\n", key, rule.name, rights_text(rule.mask))
             }
         }
     }
@@ -291,22 +280,20 @@ save_policy :: proc(path: string, p: ^Sharing) -> bool {
     return ok && save_private(path, transmute([]byte)text)
 }
 
-set_peer :: proc(p: ^Sharing, key: [32]byte, trusted: bool) {
+// A device that pairs starts with nothing else.
+set_peer :: proc(p: ^Sharing, key: [32]byte, full := false) {
     i := peer_index(p, key)
-    if i < 0 { append(&p.peers, Peer{key = key, trusted = trusted}) }
-    else { p.peers[i] = Peer{key = key, trusted = trusted} }
-    // Changing presets cannot resurrect old grants.
+    if i < 0 { append(&p.peers, Peer{key = key, full = full}) }
+    else { p.peers[i] = Peer{key = key, full = full} }
     for j := len(p.rules)-1; j >= 0; j -= 1 {
         if p.rules[j].key == key { ordered_remove(&p.rules, j) }
     }
 }
 
-// Agents are a separate permission. They stay as they are when full access changes.
-set_role :: proc(p: ^Sharing, key: [32]byte, trusted: bool) {
-    i := peer_index(p, key)
-    agents := p.peers[i].agents if i >= 0 else Agent_Grant{}
-    set_peer(p, key, trusted)
-    p.peers[peer_index(p, key)].agents = agents
+// Less than control also ends full access, which would bring the rest back.
+set_screen :: proc(peer: ^Peer, screen: Screen) {
+    if screen != .Control { peer.full = false }
+    peer.screen = screen
 }
 
 policy_cli :: proc(args: []string) -> int {
@@ -345,8 +332,8 @@ policy_cli :: proc(args: []string) -> int {
             append(&p.shares, new_share(name, args[3]))
         case "preset":
             share := find_share(&p, name)
-            if len(args) != 5 || share == nil || !set_preset(share, args[3], args[4]) {
-                return error_exit("expected a share, rights and duration 3600, 21600, 86400 or 0")
+            if len(args) != 4 || share == nil || !set_preset(share, args[3]) {
+                return error_exit("expected a share and rights")
             }
         case "remove":
             share := find_share(&p, name)
@@ -362,15 +349,13 @@ policy_cli :: proc(args: []string) -> int {
         key, valid := parse_peer(args[2])
         if !valid || len(args) < 4 { return error_exit("invalid client key or missing argument") }
         switch args[1] {
-        case "view":
-            i := peer_index(&p,key)
-            if len(args) != 4 || i < 0 || p.peers[i].trusted || (args[3] != "allow" && args[3] != "revoke") {
-                return error_exit("expected a guest and allow or revoke")
-            }
-            p.peers[i].view_only = args[3] == "allow"
-        case "set":
-            if len(args) != 4 || (args[3] != "trusted" && args[3] != "guest") { return error_exit(USAGE) }
-            set_role(&p, key, args[3] == "trusted")
+        case "set", "screen":
+            i := peer_index(&p, key)
+            screen, known := parse_screen(args[3])
+            role := args[1] == "set"
+            if len(args) != 4 || role && args[3] != "full" && args[3] != "guest" || !role && !known { return error_exit(USAGE) }
+            if i < 0 { set_peer(&p, key); i = peer_index(&p, key) }
+            if role { p.peers[i].full = args[3] == "full" } else { set_screen(&p.peers[i], screen) }
         case "grant", "revoke":
             name := args[3]
             share := find_share(&p, name)
@@ -380,21 +365,12 @@ policy_cli :: proc(args: []string) -> int {
                 if len(args) != 4 || j < 0 { return error_exit("no such grant") }
                 ordered_remove(&p.rules, j)
             } else {
-                if len(args) < 5 || len(args) > 6 { return error_exit(USAGE) }
+                if len(args) != 5 { return error_exit(USAGE) }
                 mask := parse_rights(args[4])
-                if mask == 0 || mask & CAP_VIEW != 0 { return error_exit(FOLDER_RIGHTS) }
+                if mask == 0 || mask & SCREEN_ALL != 0 { return error_exit(FOLDER_RIGHTS) }
                 if mask &~ share_rights(share) != 0 { return error_exit("a workspace never has a tunnel") }
-                expiry: u64
-                if len(args) == 6 {
-                    ttl, parsed := decimal_seconds(args[5])
-                    now := unix_now()
-                    if !parsed || ttl == 0 || ttl > max(u64)-now { return error_exit("invalid TTL") }
-                    expiry = now+ttl
-                }
-                i := peer_index(&p, key)
-                if i < 0 { set_peer(&p, key, false) }
-                else if p.peers[i].trusted { return error_exit("set peer to guest before granting shares") }
-                rule := Rule{key, name, mask, expiry}
+                if peer_index(&p, key) < 0 { set_peer(&p, key) }
+                rule := Rule{key, name, mask}
                 if j < 0 { append(&p.rules, rule) } else { p.rules[j] = rule }
             }
         case: return error_exit(USAGE)

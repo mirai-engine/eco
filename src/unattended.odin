@@ -27,7 +27,7 @@ UNATTENDED_LIFE_MAX :: 30*24*3600
 UNATTENDED_RETRY :: 60 // seconds in which the computer that used it may ask again, as the answer can get lost
 UNATTENDED_LINK_SECONDS :: 30
 
-INVITES_HEADER :: "eco-invites-v1\n"
+INVITES_HEADER :: "eco-invites-v2\n"
 INVITES_MAX :: 64
 GUESTS_MAX :: 256
 
@@ -44,7 +44,6 @@ Invite_Grant :: struct {
     what: string,   // the agents, or the folder. That of a workspace is made when the invite is used
     no_usage: bool, // of the agents
     mask: u8,       // on the folder
-    ttl: u64,       // seconds from its use, 0 without end
 }
 
 Unattended :: struct {
@@ -165,7 +164,7 @@ invites_path :: proc() -> string {
 
 invite_kinds :: [Invite_Kind]string{.Agents = "agents", .Workspace = "workspace", .Share = "share", .Full = "full"}
 
-// Kind, what, how and for how many seconds. "eco invite join" prints it too.
+// Kind, what and how. "eco invite join" prints it too.
 invite_grant_text :: proc(g: Invite_Grant) -> string {
     kinds := invite_kinds
     how := ""
@@ -173,12 +172,11 @@ invite_grant_text :: proc(g: Invite_Grant) -> string {
     case .Agents: how = "no-usage" if g.no_usage else "usage"
     case .Workspace, .Share: how = rights_text(g.mask)
     }
-    return fmt.tprintf("%s\t%s\t%s\t%d", kinds[g.kind], g.what, how, g.ttl)
+    return fmt.tprintf("%s\t%s\t%s", kinds[g.kind], g.what, how)
 }
 
 parse_invite_grant :: proc(f: []string) -> (g: Invite_Grant, ok: bool) {
-    if len(f) != 4 { return }
-    g.ttl = decimal_seconds(f[3]) or_return
+    if len(f) != 3 { return }
     g.what = f[1]
     switch f[0] {
     case "agents":
@@ -219,15 +217,15 @@ parse_invites :: proc(text: string) -> (p: Invites, ok: bool) {
         switch {
         case f[0] == "guest" && len(f) == 2 && len(p.guests) < GUESTS_MAX:
             append(&p.guests, parse_peer(f[1]) or_return)
-        case f[0] == "invite" && len(f) == 12 && len(p.open) < INVITES_MAX:
+        case f[0] == "invite" && len(f) == 11 && len(p.open) < INVITES_MAX:
             v := Unattended{name = f[5]}
             v.proof = parse_peer(f[1]) or_return
             v.tag = parse_peer(f[2]) or_return
             v.created = decimal_seconds(f[3]) or_return
             v.expires = decimal_seconds(f[4]) or_return
-            v.grant = parse_invite_grant(f[6:10]) or_return
-            v.used = decimal_seconds(f[11]) or_return
-            if f[10] != "" { v.guest = parse_peer(f[10]) or_return }
+            v.grant = parse_invite_grant(f[6:9]) or_return
+            v.used = decimal_seconds(f[10]) or_return
+            if f[9] != "" { v.guest = parse_peer(f[9]) or_return }
             if v.name != "" && !valid_name(v.name) || (v.used != 0) != (v.guest != {}) { return {}, false }
             append(&p.open, v)
         case: return {}, false
@@ -385,7 +383,7 @@ unattended_cli :: proc(args: []string) -> int {
 }
 
 create_cli :: proc(args: []string) -> int {
-    grant := Invite_Grant{kind = .Agents, what = AGENT_PROVIDERS, ttl = 7*24*3600}
+    grant := Invite_Grant{kind = .Agents, what = AGENT_PROVIDERS}
     life, name, address, chosen := u64(24*3600), "", "", 0
     for i := 0; i < len(args); i += 1 {
         switch args[i] {
@@ -406,7 +404,6 @@ create_cli :: proc(args: []string) -> int {
             grant.kind, grant.what, grant.mask = .Share, value, parse_rights(args[i+2])
             chosen += 1
             i += 1
-        case "--for": grant.ttl, valid = agent_duration(value)
         case "--expires": life, valid = invite_life(value)
         case "--name": name = value
         case "--address": address = value
@@ -467,13 +464,12 @@ apply_invite :: proc(s: ^Server, p: ^Sharing, key: [32]byte, label: string, g: I
     for &old in entries { if old.key == key && trust_active(&old, now) { entry, new = old, false; break } }
     known := entry.key == key
     // A device that was removed or expired starts again. What it had does not come back with the invite.
-    if !known || peer_index(p, key) < 0 { set_peer(p, key, false) }
+    if !known || peer_index(p, key) < 0 { set_peer(p, key) }
     if !known { entry, new = trust_entry(key[:], label), true }
     peer := &p.peers[peer_index(p, key)]
-    expiry := now+g.ttl if g.ttl != 0 else 0
     switch g.kind {
     case .Agents:
-        peer.agents = {host = hex_key(key), identity = hex_key(s.identity.public), providers = g.what, expiry = expiry, no_usage = g.no_usage}
+        peer.agents = {host = hex_key(key), identity = hex_key(s.identity.public), providers = g.what, no_usage = g.no_usage}
     case .Workspace, .Share:
         if g.kind == .Workspace {
             share := new_share(g.what, workspace_path(g.what))
@@ -481,15 +477,9 @@ apply_invite :: proc(s: ^Server, p: ^Sharing, key: [32]byte, label: string, g: I
             append(&p.shares, share)
         }
         if find_share(p, g.what) == nil { return {}, false, "the folder of that invite is not shared any more" }
-        if peer.trusted { break }
-        rule := Rule{key, g.what, g.mask, expiry}
+        rule := Rule{key, g.what, g.mask}
         if i := rule_index(p, key, g.what); i >= 0 { p.rules[i] = rule } else { append(&p.rules, rule) }
-    case .Full:
-        if peer.trusted { break }
-        // Full access ends with the trust in the device. That would take from one what it already has.
-        if known && expiry != 0 { return {}, false, "this computer is already paired there. Its owner can give it access in Eco" }
-        set_role(p, key, true)
-        if !known { entry.expires_at = expiry }
+    case .Full: peer.full = true
     }
     return
 }

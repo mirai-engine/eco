@@ -3,6 +3,7 @@ package eco
 import "core:c"
 import "core:time"
 import dw "desktop_wire"
+import tp "transport"
 
 DESKTOP_STREAM_MAX :: dw.DESKTOP_STREAM_MAX
 DESKTOP_TIMEOUT :: 8*time.Second
@@ -34,6 +35,8 @@ Desktop_Call :: struct {
     codec: dw.Codec, // of the frame at hand
     socket: cstring,
     force, control: bool,
+    arrived: bool, // a frame did
+    needs: u8,
     fragments: [dynamic]byte,
     // A video call owns the server's single streaming slot until disposal.
     video_slot: ^^Stream,
@@ -52,27 +55,57 @@ desktop_op :: proc(op: Op) -> bool {
 }
 
 full_pc :: proc(link: ^Link) -> bool {
-    required :: CAP_ALL | CAP_VIEW
+    required :: CAP_ALL | SCREEN_ALL // a signed grant has no GPU of its own
     return !link.confined && link.rights & required == required
 }
 
-allow_desktop :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body: []byte = nil) -> bool {
-    link := stream.link
+// What an operation takes. Reading the clipboard is control too.
+desktop_needs :: proc(op: Op, body: []byte) -> u8 {
+    #partial switch op {
+    case .Desktop_Capture, .Desktop_Stream: return CAP_VIEW
+    case .Desktop_Query: if len(body) == 2 && body[1] == byte(dw.Action.Info) { return CAP_VIEW }
+    }
+    return CAP_CONTROL
+}
+
+// Eco Control says every second that it can show who uses the screen.
+MARKER_LIFE :: 3*time.Second
+MARKER_GONE :: "Eco is not open on that computer"
+
+// Asked before every use of the screen and while it lasts. Empty when it is allowed.
+desktop_refusal :: proc(server: ^Server, link: ^Link, needs: u8) -> string {
     if server.access != .Run || link.confined || link.rights & CAP_VIEW == 0 {
-        fail_call(stream, call, "desktop requires Run mode and View only or Full PC access")
-        return false
+        return "desktop requires Run mode and permission to watch the screen"
     }
-    viewing := call.op == .Desktop_Capture || call.op == .Desktop_Stream ||
-               call.op == .Desktop_Query && len(body) == 2 && body[1] == byte(dw.Action.Info)
-    if !viewing && !full_pc(link) {
-        fail_call(stream, call, "desktop control and clipboard require Full PC access")
-        return false
+    if link.rights & needs == 0 { return "mouse, keyboard and clipboard require permission to control the screen" }
+    if !full_pc(link) && (server.marker == {} || time.tick_since(server.marker) >= MARKER_LIFE) { return MARKER_GONE }
+    return "" if server.desktop_socket != nil else "desktop helper not configured"
+}
+
+allow_desktop :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body: []byte = nil) -> bool {
+    error := desktop_refusal(server, stream.link, desktop_needs(call.op, body))
+    if error != "" { fail_call(stream, call, error) }
+    return error == ""
+}
+
+// Whether the other end has a frame: it said so, or it received all that was sent.
+frame_arrived :: proc(stream: ^Stream, desktop: ^Desktop_Call) -> bool {
+    if desktop.shown > 0 || desktop.sent == 0 { return desktop.shown > 0 }
+    return len(stream.pending) == 0 && stream.link.net != nil &&
+           tp.stream_unacknowledged(&stream.link.net.endpoint, stream.id) == 0
+}
+
+// A link with a live screen: "watch" or "control", once the helper has answered.
+screen_session :: proc(link: ^Link) -> (kind: Screen) {
+    for stream in link.streams {
+        call := cast(^Server_Call)stream.application if stream != nil else nil
+        if call == nil || call.done || call.desktop == nil || call.desktop.response_len == 0 { continue }
+        #partial switch call.op {
+        case .Desktop_Stream: kind = max(kind, Screen.Watch)
+        case .Desktop_Control: kind = .Control
+        }
     }
-    if server.desktop_socket == nil {
-        fail_call(stream, call, "desktop helper not configured")
-        return false
-    }
-    return true
+    return
 }
 
 open_desktop :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body: []byte) {
@@ -95,6 +128,7 @@ open_desktop :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body:
     desktop := new(Desktop_Call)
     desktop.phase, desktop.socket = .Connecting, server.desktop_socket
     desktop.deadline = time.tick_add(time.tick_now(), HELPER_WAIT)
+    desktop.needs = desktop_needs(call.op, body)
     call.desktop = desktop
     request := body[1:] if video else body
     desktop.request = make([]byte, 4+len(request))
@@ -146,8 +180,8 @@ connect_helper :: proc(stream: ^Stream, call: ^Server_Call) -> bool {
 
 dispose_desktop :: proc(desktop: ^Desktop_Call) {
     if desktop.video_slot != nil {
-        if stream := desktop.video_slot^; stream != nil && stream.link.binding.once & CAP_VIEW != 0 {
-            stream.link.closing = true
+        if b := &desktop.video_slot^.link.binding; b.once != 0 && b.once & CAP_ALL == 0 && (desktop.arrived || b.left != {}) {
+            b.left = time.tick_now()
         }
         desktop.video_slot^ = nil
     }

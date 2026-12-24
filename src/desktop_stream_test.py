@@ -178,7 +178,7 @@ def viewer(env, stack, probe, codec, mode="control"):
                         assert not events, events
                         assert window.poll() is None
                         probe.x.XCloseDisplay(display_ptr)
-                        print("View only ignored keyboard and pointer input on a Full PC link")
+                        print("View only ignored keyboard and pointer input on a link that can control")
                         return
                     for kind in (BUTTON_PRESS, BUTTON_RELEASE, KEY_PRESS, KEY_RELEASE):
                         assert any(e[0] == kind for e in events), events

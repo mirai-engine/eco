@@ -12,12 +12,12 @@ Offer :: struct {
     agents: u8,   // of agent_names, and OFFER_LIMITS
     share: string,
     extras: u8, // CAP_NET and CAP_GPU, for what runs in the folder
-    rights, period, life: int,
+    rights, life: int,
     name: string,
 }
 
 OFFER_LIMITS :: 3 // the bit that shares the subscription limits
-OFFER_DEFAULT :: Offer{agents = 15, period = 2, life = 1}
+OFFER_DEFAULT :: Offer{agents = 15, life = 1}
 
 offer_kinds :: [?]string{"Use my AI agents", "Sandbox workspace", "Share a folder", "Full PC access"}
 offer_rights :: [?]u8{eco.CAP_READ, eco.CAP_READ|eco.CAP_WRITE, eco.CAP_READ|eco.CAP_WRITE|eco.CAP_RUN}
@@ -35,9 +35,8 @@ when ODIN_OS == .Darwin {
 
 // What this invite would give. False while something is not chosen.
 offer_grant :: proc(o: ^Offer) -> (g: eco.Invite_Grant, ok: bool) {
-    periods, rights := agent_periods, offer_rights
+    rights := offer_rights
     g.kind = o.kind
-    g.ttl = eco.agent_duration(periods[o.period+1]) or_return // the first is once
     switch o.kind {
     case .Agents:
         g.what, g.no_usage = chosen_agents(o.agents), o.agents & (1<<OFFER_LIMITS) == 0
@@ -54,15 +53,6 @@ offer_grant :: proc(o: ^Offer) -> (g: eco.Invite_Grant, ok: bool) {
     return
 }
 
-offer_mask :: proc(g: eco.Invite_Grant) -> u8 {
-    switch g.kind {
-    case .Agents: return 0
-    case .Workspace, .Share: return g.mask
-    case .Full: return eco.SHARE_ALL
-    }
-    return 0
-}
-
 create_invite :: proc(a: ^App) {
     grant, ok := offer_grant(&a.offer)
     if !ok { notice(a, "Choose what the invite allows."); return }
@@ -75,7 +65,6 @@ create_invite :: proc(a: ^App) {
     replace(&a.offer.name, "")
     a.refresh, a.scroll = 0, 0
     copy_invite(a)
-    if a.server != nil && limited_rights(a, offer_mask(grant)) != 0 { raise_limit(a, mode_for(offer_mask(grant), current_mode(a))) }
 }
 
 copy_invite :: proc(a: ^App) {
@@ -89,15 +78,14 @@ open_invites :: proc(a: ^App) -> int {
 }
 
 invite_summary :: proc(g: eco.Invite_Grant) -> string {
-    what := ""
     switch g.kind {
-    case .Agents: what = fmt.tprintf("%s in any folder", provider_names(g.what))
+    case .Agents: return fmt.tprintf("%s in any folder", provider_names(g.what))
     case .Workspace, .Share:
         folder := "Sandbox workspace" if g.kind == .Workspace else fmt.tprintf("Folder %s", g.what)
-        what = fmt.tprintf("%s, %s", folder, strings.to_lower(rights_summary(g.mask), context.temp_allocator))
-    case .Full: what = "Full access"
+        return fmt.tprintf("%s, %s", folder, strings.to_lower(rights_summary(g.mask), context.temp_allocator))
+    case .Full: return "Full access"
     }
-    return fmt.tprintf("%s   ·   %s", what, "always" if g.ttl == 0 else fmt.tprintf("for %s", span(g.ttl)))
+    return ""
 }
 
 span :: proc(seconds: u64) -> string { left := time_left(seconds, 0); return strings.trim_suffix(left, " left") }
@@ -184,10 +172,7 @@ invite_page :: proc(a: ^App, y0: int) -> int {
     case .Full:
         y = caution(a, y, "Whoever uses this code can control this screen, use the clipboard, open your files and run commands as your user. Give it only to somebody you trust with all of that.")
     }
-    periods, lives := agent_labels, offer_life_labels
-    text(a, {36, y, 132, 42}, "Access lasts")
-    segment(a, {176, y, w-212, 42}, periods[1:], o.period, .OfferPeriod)
-    y += 54
+    lives := offer_life_labels
     text(a, {36, y, 132, 42}, "Use it within")
     segment(a, {176, y, w-212, 42}, lives[:], o.life, .OfferLife)
     y += 54
@@ -198,15 +183,11 @@ invite_page :: proc(a: ^App, y0: int) -> int {
     if a.relay.address == "" {
         y += 8+paragraph(a, 36, y, w-72, "LAN only without a coordinator (set one in Settings > Advanced).", warn)
     }
-    grant, ready := offer_grant(o)
-    if limited_rights(a, offer_mask(grant)) != 0 {
-        y += 8+paragraph(a, 36, y, w-72, raise_note(a, mode_for(offer_mask(grant), current_mode(a)), ""), warn)
-    }
     if a.confirm == .Invite {
         text(a, {36, y+4, w-420, 40}, "Give full access?", warn)
         button(a, {w-374, y+4, 110, 40}, "Cancel", {kind = .OfferKind, index = int(o.kind)})
         button(a, {w-252, y+4, 216, 40}, "Yes, create & copy", {kind = .CreateInvite}, ink, true)
-    } else if ready {
+    } else if _, ready := offer_grant(o); ready {
         button(a, {w-216, y+4, 180, 40}, "Create & copy", {kind = .CreateInvite}, ink, true)
     } else {
         text(a, {36, y+4, w-72, 40}, "Choose at least one agent." if o.kind == .Agents else "Choose a folder.", warn, 0)
