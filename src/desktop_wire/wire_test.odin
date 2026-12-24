@@ -436,7 +436,21 @@ video_options :: proc(t: ^testing.T) {
 @(test)
 control_validation :: proc(t: ^testing.T) {
     testing.expect(t, validate(.Control, []byte{2, 14}) == "")
-    testing.expect(t, validate(.Control, []byte{2, 14, 0}) != "")
+    // Only the server names the device, so a client cannot.
+    testing.expect(t, validate(.Control, []byte{2, 14, 'x'}) != "")
+    label, ok := control_label([]byte{2, 14, 'm', 'a', 'c'})
+    testing.expect(t, ok && label == "mac")
+    label, ok = control_label([]byte{2, 14})
+    testing.expect(t, ok && label == "")
+    long: [3+DESKTOP_LABEL_MAX]byte
+    for &b in long { b = 'x' }
+    long[0], long[1] = 2, 14
+    _, ok = control_label(long[:])
+    testing.expect(t, !ok)
+    for request in ([][]byte{{2}, {1, 14}, {2, 13, 'x'}, {2, 14, 0}, {2, 14, 0xc3, 0xa9}}) {
+        _, ok = control_label(request)
+        testing.expect(t, !ok)
+    }
     for event in ([][]byte{{2, 15, 1, 0, 1, 0, 0, 0, 0}, {2, 16, 1, 0, 0, 'a', 0, 0, 0}, {2, 17}}) {
         testing.expect(t, validate_control(event) == "" && validate(.Input, event) != "")
         for i in 0..<len(event) { testing.expect(t, validate_control(event[:i]) != "") }

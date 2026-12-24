@@ -27,6 +27,18 @@ foreign user32 {
     GetIconInfo :: proc(icon: win.HICON, info: ^win.ICONINFO) -> win.BOOL ---
     DrawIconEx :: proc(hdc: win.HDC, x, y: win.INT, icon: win.HICON, width, height: win.INT, step: win.UINT,
                        brush: win.HBRUSH, flags: win.UINT) -> win.BOOL ---
+    UpdateLayeredWindow :: proc(window: win.HWND, screen: win.HDC, at: ^win.POINT, size: ^win.SIZE, source: win.HDC,
+                                from: ^win.POINT, key: win.COLORREF, blend: ^win.BLENDFUNCTION,
+                                flags: win.DWORD) -> win.BOOL ---
+    SetWindowDisplayAffinity :: proc(window: win.HWND, affinity: win.DWORD) -> win.BOOL ---
+}
+
+foreign import kernel32 "system:Kernel32.lib"
+
+@(default_calling_convention="system")
+foreign kernel32 {
+    QueryFullProcessImageNameW :: proc(process: win.HANDLE, flags: win.DWORD, name: [^]u16,
+                                       size: ^win.DWORD) -> win.BOOL ---
 }
 
 @(default_calling_convention="system")
@@ -46,6 +58,8 @@ WHEEL_DELTA :: 120
 SM_YVIRTUALSCREEN :: 77
 SM_CYVIRTUALSCREEN :: 79
 CLIPBOARD_TRIES :: 10
+WDA_EXCLUDEFROMCAPTURE :: 0x11
+ULW_ALPHA :: 2
 
 Resolved_Key :: struct {
     vk, scan: u16,
@@ -62,6 +76,11 @@ Backend :: struct {
     bitmap: win.HBITMAP,
     bits: rawptr,
     width, height: int,
+    // Where the owner's pointer was when it was borrowed, and where it was put since.
+    home, placed: win.POINT,
+    arrow: win.HWND,
+    arrow_name: string,
+    arrow_dpi: win.UINT,
 }
 
 backend_open :: proc(backend: ^Backend, name: string) -> string {
@@ -83,6 +102,7 @@ backend_open :: proc(backend: ^Backend, name: string) -> string {
 
 backend_close :: proc(backend: ^Backend) {
     release_bitmap(backend)
+    if backend.arrow != nil { win.DestroyWindow(backend.arrow) }
     if backend.window != nil { win.DestroyWindow(backend.window) }
 }
 
@@ -218,37 +238,139 @@ mouse :: proc(flags: win.DWORD, data: i32 = 0, x: i32 = 0, y: i32 = 0) -> win.IN
 
 backend_flush :: proc(backend: ^Backend) {}
 
-backend_move :: proc(backend: ^Backend, x, y: int) -> string {
-    vx, vy := int(win.GetSystemMetrics(win.SM_XVIRTUALSCREEN)), int(win.GetSystemMetrics(SM_YVIRTUALSCREEN))
-    vw := max(2, int(win.GetSystemMetrics(win.SM_CXVIRTUALSCREEN)))
-    vh := max(2, int(win.GetSystemMetrics(SM_CYVIRTUALSCREEN)))
-    nx := ((x-vx)*65535 + (vw-1)/2)/(vw-1)
-    ny := ((y-vy)*65535 + (vh-1)/2)/(vh-1)
-    input := [1]win.INPUT{mouse(win.MOUSEEVENTF_MOVE | win.MOUSEEVENTF_ABSOLUTE | win.MOUSEEVENTF_VIRTUALDESK,
-                                0, i32(nx), i32(ny))}
-    if error := send(input[:]); error != "" { return error }
-    // Normalized coordinates can land one pixel off on wide virtual desktops.
-    point: win.POINT
-    if win.GetCursorPos(&point) && (int(point.x) != x || int(point.y) != y) { win.SetCursorPos(i32(x), i32(y)) }
+// Absolute coordinates of a pixel. Windows rounds down on the way back, hence the 1.
+mouse_move :: proc(point: win.POINT) -> win.INPUT {
+    left, top := win.GetSystemMetrics(win.SM_XVIRTUALSCREEN), win.GetSystemMetrics(SM_YVIRTUALSCREEN)
+    width := i64(max(1, win.GetSystemMetrics(win.SM_CXVIRTUALSCREEN)))
+    height := i64(max(1, win.GetSystemMetrics(SM_CYVIRTUALSCREEN)))
+    return mouse(win.MOUSEEVENTF_MOVE | win.MOUSEEVENTF_ABSOLUTE | win.MOUSEEVENTF_VIRTUALDESK, 0,
+                 i32(i64(point.x-left)*65536/width + 1), i32(i64(point.y-top)*65536/height + 1))
+}
+
+// Windows has a single pointer. All steps go in one SendInput, which nothing of the owner's can split.
+backend_steps :: proc(backend: ^Backend, steps: []Pointer_Step) -> string {
+    BUTTONS := [3][2]win.DWORD{
+        {win.MOUSEEVENTF_LEFTUP, win.MOUSEEVENTF_LEFTDOWN}, {win.MOUSEEVENTF_RIGHTUP, win.MOUSEEVENTF_RIGHTDOWN},
+        {win.MOUSEEVENTF_MIDDLEUP, win.MOUSEEVENTF_MIDDLEDOWN},
+    }
+    inputs: [2*POINTER_STEPS]win.INPUT
+    count := 0
+    for step in steps {
+        switch step.kind {
+        case .Take: win.GetCursorPos(&backend.home)
+        case .Move:
+            backend.placed = {i32(step.x), i32(step.y)}
+            inputs[count] = mouse_move(backend.placed)
+            count += 1
+        case .Down, .Up:
+            inputs[count] = mouse(BUTTONS[step.button][1 if step.kind == .Down else 0])
+            count += 1
+        case .Scroll:
+            dx, dy := i32(step.x), i32(step.y)
+            if dy != 0 { inputs[count] = mouse(win.MOUSEEVENTF_WHEEL, -dy*WHEEL_DELTA); count += 1 }
+            if dx != 0 { inputs[count] = mouse(win.MOUSEEVENTF_HWHEEL, dx*WHEEL_DELTA); count += 1 }
+        case .Give_Back:
+            // Exact, unlike absolute input, and with what the owner moved meanwhile.
+            if error := send(inputs[:count]); error != "" { return error }
+            count = 0
+            now := backend.placed
+            win.GetCursorPos(&now)
+            win.SetCursorPos(backend.home.x + now.x - backend.placed.x, backend.home.y + now.y - backend.placed.y)
+        }
+    }
+    if error := send(inputs[:count]); error != "" { return error }
+    if count > 0 { win.GetCursorPos(&backend.placed) }
     return ""
 }
 
-backend_button :: proc(backend: ^Backend, button: dw.Button, down: bool) -> string {
-    flags := [dw.Button][2]win.DWORD{
-        .Left = {win.MOUSEEVENTF_LEFTUP, win.MOUSEEVENTF_LEFTDOWN},
-        .Right = {win.MOUSEEVENTF_RIGHTUP, win.MOUSEEVENTF_RIGHTDOWN},
-        .Middle = {win.MOUSEEVENTF_MIDDLEUP, win.MOUSEEVENTF_MIDDLEDOWN},
-    }
-    input := [1]win.INPUT{mouse(flags[button][1 if down else 0])}
-    return send(input[:])
+// Eco's windows belong to the eco-tray beside this helper.
+own_window :: proc(window: win.HWND) -> bool {
+    if window == nil { return false }
+    pid: win.DWORD
+    win.GetWindowThreadProcessId(window, &pid)
+    process := win.OpenProcess(win.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+    if process == nil { return false }
+    defer win.CloseHandle(process)
+    paths: [2][1024]u16
+    size := win.DWORD(len(paths[0]))
+    if !QueryFullProcessImageNameW(process, 0, &paths[0][0], &size) { return false }
+    own := win.DWORD(len(paths[1]))
+    if !QueryFullProcessImageNameW(win.GetCurrentProcess(), 0, &paths[1][0], &own) { return false }
+    theirs, _ := win.utf16_to_utf8(paths[0][:size], context.temp_allocator)
+    mine, _ := win.utf16_to_utf8(paths[1][:own], context.temp_allocator)
+    return strings.equal_fold(theirs, fmt.tprintf(`%s\eco-tray.exe`, mine[:max(0, strings.last_index_byte(mine, '\\'))]))
 }
 
-backend_scroll :: proc(backend: ^Backend, dx, dy: int) -> string {
-    inputs: [2]win.INPUT
-    count := 0
-    if dy != 0 { inputs[count] = mouse(win.MOUSEEVENTF_WHEEL, i32(-dy*WHEEL_DELTA)); count += 1 }
-    if dx != 0 { inputs[count] = mouse(win.MOUSEEVENTF_HWHEEL, i32(dx*WHEEL_DELTA)); count += 1 }
-    return send(inputs[:count])
+backend_seen :: proc(backend: ^Backend, x, y: int) -> (seen: Seen_Set) {
+    for key in ([5]win.INT{win.VK_LBUTTON, win.VK_RBUTTON, win.VK_MBUTTON, win.VK_XBUTTON1, win.VK_XBUTTON2}) {
+        if win.GetAsyncKeyState(key) < 0 { seen += {.Owner_Holds} }
+    }
+    if own_window(win.WindowFromPoint({i32(x), i32(y)})) { seen += {.Own_Window} }
+    return
+}
+
+backend_own_focus :: proc(backend: ^Backend) -> bool { return own_window(win.GetForegroundWindow()) }
+
+backend_open_pointer :: proc(backend: ^Backend, pointer: ^Pointer) -> string { return "" }
+
+backend_hide_pointer :: proc(backend: ^Backend) {
+    if backend.arrow != nil { win.ShowWindow(backend.arrow, win.SW_HIDE) }
+}
+
+backend_show_pointer :: proc(backend: ^Backend, x, y: int, name: string) {
+    dpi_x, dpi_y: win.UINT = 96, 96
+    win.GetDpiForMonitor(win.MonitorFromPoint({i32(x), i32(y)}, .MONITOR_DEFAULTTONEAREST), .MDT_EFFECTIVE_DPI,
+                         &dpi_x, &dpi_y)
+    if backend.arrow == nil {
+        class_name: cstring16 = "EcoDesktopPointer"
+        instance := win.HINSTANCE(win.GetModuleHandleW(nil))
+        class := win.WNDCLASSEXW{
+            cbSize = size_of(win.WNDCLASSEXW), lpfnWndProc = win.DefWindowProcW, hInstance = instance,
+            lpszClassName = class_name,
+        }
+        win.RegisterClassExW(&class)
+        backend.arrow = win.CreateWindowExW(win.WS_EX_LAYERED | win.WS_EX_TRANSPARENT | win.WS_EX_TOPMOST |
+                                            win.WS_EX_NOACTIVATE | win.WS_EX_TOOLWINDOW, class_name, nil, win.WS_POPUP,
+                                            0, 0, 0, 0, nil, nil, instance, nil)
+        if backend.arrow == nil { return }
+        // Before Windows 10 2004 this fails and the arrow is in the video too.
+        SetWindowDisplayAffinity(backend.arrow, WDA_EXCLUDEFROMCAPTURE)
+        backend.arrow_dpi = 0
+    }
+    scale := f64(dpi_x)/96
+    if backend.arrow_dpi != dpi_x || backend.arrow_name != name {
+        if !draw_arrow(backend, name, scale) { return }
+        delete(backend.arrow_name)
+        backend.arrow_name, backend.arrow_dpi = strings.clone(name), dpi_x
+    }
+    tip := int(POINTER_TIP*scale)
+    // Topmost again every time: later topmost windows would cover it.
+    win.SetWindowPos(backend.arrow, win.HWND_TOPMOST, i32(x-tip), i32(y-tip), 0, 0,
+                     win.SWP_NOSIZE | win.SWP_NOACTIVATE | win.SWP_SHOWWINDOW)
+}
+
+draw_arrow :: proc(backend: ^Backend, name: string, scale: f64) -> bool {
+    pixels := make([]u32, POINTER_PIXELS, context.temp_allocator)
+    width, height: c.int
+    if eco_pointer_draw(strings.clone_to_cstring(name, context.temp_allocator), 1, scale, raw_data(pixels),
+                        c.int(len(pixels)), &width, &height) == 0 { return false }
+    screen := win.GetDC(nil)
+    defer win.ReleaseDC(nil, screen)
+    header := win.BITMAPINFO{bmiHeader = {
+        biSize = size_of(win.BITMAPINFOHEADER), biWidth = width, biHeight = -height, biPlanes = 1, biBitCount = 32,
+    }}
+    bits: rawptr
+    bitmap := win.CreateDIBSection(screen, &header, win.DIB_RGB_COLORS, &bits, nil, 0)
+    if bitmap == nil { return false }
+    defer win.DeleteObject(win.HGDIOBJ(bitmap))
+    copy(([^]u32)(bits)[:width*height], pixels)
+    memory := win.CreateCompatibleDC(screen)
+    defer win.DeleteDC(memory)
+    before := win.SelectObject(memory, win.HGDIOBJ(bitmap))
+    defer win.SelectObject(memory, before)
+    size, from := win.SIZE{width, height}, win.POINT{}
+    blend := win.BLENDFUNCTION{SourceConstantAlpha = 255, AlphaFormat = 1}  // AC_SRC_ALPHA
+    return bool(UpdateLayeredWindow(backend.arrow, screen, nil, &size, memory, &from, 0, &blend, ULW_ALPHA))
 }
 
 foreground_layout :: proc() -> win.HANDLE {

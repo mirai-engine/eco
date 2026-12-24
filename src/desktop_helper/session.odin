@@ -121,6 +121,7 @@ control_event :: proc(helper: ^Helper, conn: ^Connection, request: []byte) -> st
     case .Key_Down, .Key_Up:
         keys: [1]dw.Key
         _, _ = dw.decode_keys(request, keys[:])
+        commit_pointer(helper)
         free_slot: ^Held_Key
         defer backend_flush(&helper.backend)
         for &entry in conn.held {
@@ -133,6 +134,7 @@ control_event :: proc(helper: ^Helper, conn: ^Connection, request: []byte) -> st
             return ""
         }
         if action == .Key_Up { return "" }
+        if key_refused(helper) != "" { return "" }
         if free_slot == nil { return "too many held keys" }
         resolved, error := backend_resolve_key(&helper.backend, keys[0])
         if error != "" { return error }
@@ -140,7 +142,7 @@ control_event :: proc(helper: ^Helper, conn: ^Connection, request: []byte) -> st
         free_slot^ = {keys[0], resolved}
     case:
         p, _ := dw.decode_pointer(request)
-        if error := pointer_action(helper, p); error != "" { return error }
+        if error := pointer_action(helper, p, true); error != "" { return error }
         if action == .Mouse_Down { conn.buttons += {p.button} }
         if action == .Mouse_Up { conn.buttons -= {p.button} }
     }

@@ -808,7 +808,7 @@ device with full access permits desktop access.
 
 | Host | Helper | Notes |
 | --- | --- | --- |
-| Linux X11 | XShm/XTest/RandR/XFixes | Also Xvfb |
+| Linux X11 | XShm/XTest/RandR/XFixes/XInput 2 | Also Xvfb |
 | Linux Wayland | RemoteDesktop + ScreenCast, PipeWire, libei | One monitor approved in the portal |
 | Windows 10/11 | Odin, per-monitor DPI, `SendInput`, DXGI/GDI | Runs in the interactive session |
 | macOS 14+ | Swift, ScreenCaptureKit, VideoToolbox, CGEvent | Needs Screen Recording and Accessibility |
@@ -820,7 +820,7 @@ On Linux, install the X11 development packages listed below plus pkg-config, FFm
 1.1+ and xkbcommon. For X11 or Xvfb, run
 
 ```sh
-./src/build.sh desktop                      # needs libX11, libXext, libXtst, libXrandr, libXfixes
+./src/build.sh desktop                      # needs libX11, libXext, libXtst, libXrandr, libXfixes, libXi
 mkdir -p -m 700 "$HOME/.eco-desktop"
 DISPLAY=:0 bin/eco-desktop --backend x11 "$HOME/.eco-desktop/helper.sock"
 # Headless: Xvfb :99 -screen 0 1920x1080x24 & DISPLAY=:99 bin/eco-desktop --backend x11 "$HOME/.eco-desktop/helper.sock"
@@ -881,6 +881,33 @@ ECO_DESKTOP_SOCKET="$HOME/.eco-desktop/helper.sock" \
 # Windows: set ECO_DESKTOP_SOCKET=\\.\pipe\eco-desktop
 ```
 
+### The remote pointer
+
+Whoever controls the computer has a pointer of their own: an arrow with the name that the owner's
+computer keeps for that device. Moving it never moves the owner's pointer, and it goes when control
+ends. The pictures sent to the other side leave it out where the system allows that. Single commands
+such as `eco desktop click` use the same pointer, without a name, and it goes three seconds after the last.
+
+| Host | Clicks and drags | In the video |
+| --- | --- | --- |
+| Linux X11 | A second XInput 2 pointer, independent of the owner's. The X server draws it, Eco adds the name | The name is |
+| Windows, macOS | There is one real pointer. A click borrows it for about 40 ms, a drag or a press over 250 ms for as long as it lasts, and scrolling until it pauses. Then it goes back | Left out (Windows 10 2004 or later) |
+| Linux Wayland | The portal moves the real pointer only, so no second one is drawn | The real pointer is |
+
+Where the pointer is borrowed, nothing is clicked while the owner holds a mouse button: a click waits
+half a second and is then dropped, and a single command fails with `the mouse of that computer is in
+use`. Hovering has no effect there, so a menu item lights up only when it is clicked. A click that the
+owner makes in the 40 ms after a remote one lands at the remote pointer.
+
+What stays shared is the keyboard: there is one keyboard focus. A remote click can bring its window
+to the front and take the focus from the owner, and both type into the same window. On X11, programs
+that know only the core protocol, such as some window managers, may follow the owner's pointer when
+the remote one drags a window.
+
+Clicks, scrolling and keys never reach the windows of the `eco-tray` beside the helper, so nobody can
+approve their own request. Wayland does not say what is under the pointer or has the focus, so there
+that protection does not exist. A tray menu that the Linux desktop draws for Eco is not covered either.
+
 ### Commands
 
 After [pairing](#build-and-pair), use the client CLI on the controlling machine:
@@ -907,7 +934,7 @@ bin/eco desktop stream 4 | ffplay -f mjpeg -i -
 | `view`, `control`, `stream --fps N` | `[--codec h264\|hevc\|mjpeg] [--bitrate KBPS] [--monitor ID] [--max-dim N] [--no-cursor]` |
 | `move X Y` | pointer flags |
 | `click X Y [left\|right\|middle]` | `[--count 1\|2\|3]`, `--double`, `--triple`, `[--mods MODS]`, pointer flags |
-| `mouse-down`, `mouse-up` | `[X Y] [BUTTON]`, pointer flags; without a point they act where the pointer is |
+| `mouse-down`, `mouse-up` | `[X Y] [BUTTON]`, pointer flags; without a point they act where the remote pointer is |
 | `drag X1 Y1 X2 Y2 [BUTTON]` | `[--mods MODS]`, pointer flags |
 | `scroll [X Y] DX DY` | notches, \|DX\|, \|DY\| <= 100; `[--mods MODS]`, pointer flags |
 | `type TEXT` | up to 4096 bytes of UTF-8; newline is Return and tab is Tab |
@@ -925,7 +952,8 @@ IDs number the monitors from left to right (then top to bottom) by their positio
 `capture --meta` report a layout serial; pass it as `--layout` and input fails with `desktop layout
 changed; capture again` once monitors were added, removed or moved. `info` reports, per monitor,
 its physical `pixels`, its `bounds` in the OS input space (X11 and Windows: pixels; macOS: points),
-`scale` and the `image` size at `--max-dim`, and the pointer in image coordinates.
+`scale` and the `image` size at `--max-dim`, and the pointer in image coordinates: the remote one once
+it was used, before that the owner's.
 
 **Keys.** A SPEC is `MOD+MOD+KEY`, case-insensitive. Modifiers are `Shift`, `Ctrl`/`Control`,
 `Alt`/`Option`/`Opt` and `Meta`/`Super`/`Win`/`Cmd`/`Command` (Command on macOS, the Windows key,
@@ -1027,7 +1055,8 @@ of adding delay. A lost datagram is sent again and no frame is skipped. An acces
 4 MiB. Plain JPEG requests keep their 256 KiB limit. H.264 and HEVC stdout is raw Annex B with
 repeated parameter sets at keyframes.
 
-`Desktop_Control` opens with version 2 and action 14. Each subsequent `Input` message carries one
+`Desktop_Control` opens with version 2 and action 14. The server passes that to the helper with the
+name it keeps for the device, up to 64 bytes; it refuses a name sent by the client. Each subsequent `Input` message carries one
 validated pointer, wheel, key-down, key-up, release or clipboard action. Large clipboard messages
 can prefix the final `Input` with `Arguments` fragments. The server serializes helper requests
 without waiting for a remote round trip per event. An event that the helper cannot carry out comes back as
@@ -1175,6 +1204,7 @@ python3 -B src/relay_test.py
 python3 -B src/lan_test.py            # Linux, unshare with user namespaces and iproute2
 python3 -B src/terminal_bench.py      # POSIX, optional Neovim or Vim samples
 python3 -B src/desktop_test.py
+python3 -B src/desktop_pointer_test.py  # needs a C compiler
 python3 -B src/desktop_x11_test.py   # needs Xvfb and ./src/build.sh desktop
 ./src/build.sh viewer
 python3 -B src/desktop_viewer_test.py  # a C compiler and FFmpeg with libx264 and libx265
@@ -1207,8 +1237,10 @@ exact helper requests, metadata, hostile helper replies and video under loss;
 `src/desktop_viewer_test.py` runs the viewer without a screen against a server and a helper that fails in every
 way: it checks what the window says, Retry, each codec and its fallback, control, and a link through the
 coordinator. Set `ECO_VIEWER_SHOTS` to a folder to keep a picture of each state.
+`src/desktop_pointer_test.py` checks when the owner's pointer is borrowed and draws the arrow;
 `src/desktop_x11_test.py` runs the real Linux helper under Xvfb with two RandR monitors and checks
-capture pixels, pointer mapping, clicks, drags, scrolling, keys, typing, clipboard and the layout
+capture pixels, pointer mapping, clicks, drags, scrolling, keys, typing, clipboard, that the owner's
+pointer stays put, that the second one goes even after a crash, Eco's own windows and the layout
 serial against an X11 probe window. The streaming test drops a video datagram, checks that every
 frame still arrives, parses NAL types, counts decoded frames and verifies persistent input and clipboard.
 With the viewer built it checks pixels and input on a second Xvfb server. The comparison interleaves ECO and a local OpenSSH instance with

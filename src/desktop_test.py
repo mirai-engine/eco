@@ -17,7 +17,7 @@ from threading import Event, Thread
 import time
 
 from extended_test import endpoint, port_for, wait_ready
-from smoke import BINARY, background, cli, read_exact
+from smoke import BINARY, background, cli, read_exact, read_message, send_message
 
 SOURCE = Path(__file__).resolve().parent
 CAPTURE_MAX = 16 * 1024 * 1024
@@ -286,6 +286,17 @@ def main():
         }
         result = cli("desktop", "clipboard", "get", env=env)
         assert sent() == bytes([2, CLIP_GET]) and result.stdout == helper.clipboard
+
+        # Control reaches the helper with the name that this computer keeps, never one from the client.
+        for hello, accepted in ((bytes([2, 14]), True), (bytes([2, 14]) + b"boss", False)):
+            with socket.socket(socket.AF_UNIX) as control:
+                control.settimeout(4)
+                control.connect(str(local))
+                send_message(control, 31, hello)
+                assert (read_message(control) == bytes([39])) == accepted
+                if accepted:
+                    assert sent() == bytes([2, 14]) + b"desktop"
+        assert helper.requests.empty()
 
         # Hostile helper replies and local usage errors fail cleanly with exit 125.
         for mode, message in (("bad magic", b"invalid PNG"), ("wrong format", b"invalid desktop capture metadata"),

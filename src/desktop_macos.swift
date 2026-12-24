@@ -162,6 +162,7 @@ final class VideoEncoder {
 
 #if !ECO_VIDEO_TEST
 import AppKit
+import ApplicationServices
 import Carbon.HIToolbox
 import CoreGraphics
 import Darwin
@@ -186,6 +187,8 @@ private struct DesktopError: LocalizedError {
     static let inputUnavailable = DesktopError("could not create a desktop input event")
     static let screenPermission = DesktopError("enable Screen Recording for the desktop helper")
     static let inputPermission = DesktopError("enable Accessibility for the desktop helper")
+    static let ownWindow = DesktopError("Eco's own windows take no remote input")
+    static let ownerBusy = DesktopError("the mouse of that computer is in use")
     static let layoutChanged = DesktopError("desktop layout changed; capture again")
 }
 
@@ -303,9 +306,9 @@ private struct Layout {
         return monitors[id - 1]
     }
 
-    func encodeInfo() -> [UInt8] {
+    func encodeInfo(remote: CGPoint?) -> [UInt8] {
         var pointerMonitor = 0, pointerX = 0, pointerY = 0
-        if let location = CGEvent(source: nil)?.location {
+        if let location = remote ?? CGEvent(source: nil)?.location {
             for monitor in monitors {
                 let dx = Double(location.x) - Double(monitor.x), dy = Double(location.y) - Double(monitor.y)
                 if dx >= 0, dy >= 0, dx < Double(monitor.width), dy < Double(monitor.height) {
@@ -388,11 +391,11 @@ private final class VideoFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unch
         let (iw, ih) = fit(monitor.pixelWidth, monitor.pixelHeight, get16(r, 2))
         let w = iw & ~1, h = ih & ~1
         guard w >= 16, h >= 16 else { throw DesktopError.invalid }
-        let available = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let available = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         guard let display = available.displays.first(where: { $0.displayID == monitor.display }) else {
             throw DesktopError.layoutChanged
         }
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let filter = SCContentFilter(display: display, excludingWindows: Overlay.shared.windows(in: available))
         let settings = SCStreamConfiguration()
         settings.width = w
         settings.height = h
@@ -513,11 +516,11 @@ private actor Screen {
         if cachedDisplay == monitor.display, cachedBounds == bounds, let cachedFilter {
             filter = cachedFilter
         } else {
-            let available = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            let available = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             guard let display = available.displays.first(where: { $0.displayID == monitor.display }) else {
                 throw DesktopError("the display is unavailable")
             }
-            filter = SCContentFilter(display: display, excludingWindows: [])
+            filter = SCContentFilter(display: display, excludingWindows: Overlay.shared.windows(in: available))
             cachedDisplay = monitor.display
             cachedBounds = bounds
             cachedFilter = filter
@@ -637,12 +640,282 @@ private func flags(_ mods: UInt8) -> CGEventFlags {
     return result
 }
 
-// Input state; only touched on the input queue.
+// The arrow and name of the remote pointer. macOS 15 ignores sharingType, so captures leave the window
+// out by its number, which exists before the first capture and never changes. Main thread only.
+private final class Overlay: @unchecked Sendable {
+    static let shared = Overlay()
+    private var window: NSWindow?
+    private var drawn: (name: String, scale: Double)?
+
+    private func open() -> NSWindow {
+        if let window { return window }
+        NSApplication.shared.setActivationPolicy(.accessory)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1, height: 1), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = false
+        window.ignoresMouseEvents = true
+        window.animationBehavior = .none
+        window.sharingType = .none
+        window.level = NSWindow.Level(Int(CGWindowLevelForKey(.assistiveTechHighWindow)))
+        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        window.contentView?.wantsLayer = true
+        self.window = window
+        return window
+    }
+
+    var number: Int { window?.windowNumber ?? 0 }
+
+    func windows(in content: SCShareableContent) -> [SCWindow] {
+        var id = 0
+        onMain { id = open().windowNumber }
+        return content.windows.filter { Int($0.windowID) == id }
+    }
+
+    static func picture(_ name: String, scale: Double) -> CGImage? {
+        var pixels = [UInt32](repeating: 0, count: Int(ECO_POINTER_PIXELS))
+        var width: Int32 = 0, height: Int32 = 0
+        guard eco_pointer_draw(name, 1, scale, &pixels, Int32(pixels.count), &width, &height) != 0,
+              let data = CGDataProvider(data: Data(bytes: pixels, count: Int(width * height) * 4) as CFData) else { return nil }
+        let info = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        return CGImage(width: Int(width), height: Int(height), bitsPerComponent: 8, bitsPerPixel: 32,
+                       bytesPerRow: Int(width) * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                       bitmapInfo: CGBitmapInfo(rawValue: info), provider: data, decode: nil,
+                       shouldInterpolate: false, intent: .defaultIntent)
+    }
+
+    func show(_ name: String, at point: CGPoint) {
+        let window = open()
+        let top = CGDisplayBounds(CGMainDisplayID()).height
+        let spot = NSPoint(x: point.x, y: top - point.y)
+        let scale = Double(NSScreen.screens.first { NSMouseInRect(spot, $0.frame, false) }?.backingScaleFactor ?? 2)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if drawn?.name != name || drawn?.scale != scale {
+            guard let image = Overlay.picture(name, scale: scale) else { return CATransaction.commit() }
+            window.setContentSize(NSSize(width: Double(image.width) / scale, height: Double(image.height) / scale))
+            window.contentView?.layer?.contentsScale = scale
+            window.contentView?.layer?.contents = image
+            drawn = (name, scale)
+        }
+        let tip = Double(ECO_POINTER_TIP)
+        window.setFrameTopLeftPoint(NSPoint(x: ((point.x - tip) * scale).rounded() / scale,
+                                            y: ((spot.y + tip) * scale).rounded() / scale))
+        CATransaction.commit()
+        window.orderFrontRegardless()
+    }
+
+    func hide() { window?.orderOut(nil) }
+}
+
+// Eco's windows belong to the eco-tray beside this helper.
+private func isTray(_ pid: pid_t) -> Bool {
+    func path(_ pid: pid_t) -> String {
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        return proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 ? String(cString: buffer) : ""
+    }
+    let own = path(getpid()) as NSString
+    return own.length > 0 && path(pid) == own.deletingLastPathComponent + "/eco-tray"
+}
+
+// The keyboard can be with a panel of a program that is not the active one, so ask for both.
+private func trayHasFocus() -> Bool {
+    var active: pid_t?
+    onMain { active = NSWorkspace.shared.frontmostApplication?.processIdentifier }
+    if let active, isTray(active) { return true }
+    let system = AXUIElementCreateSystemWide()
+    AXUIElementSetMessagingTimeout(system, 0.1)
+    var focused: CFTypeRef?
+    var pid: pid_t = 0
+    guard AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute as CFString, &focused) == .success,
+          let focused, CFGetTypeID(focused) == AXUIElementGetTypeID(),
+          AXUIElementGetPid(focused as! AXUIElement, &pid) == .success else { return false }
+    return isTray(pid)
+}
+
+// The pointer of whoever controls this Mac. macOS has one real pointer: desktop_pointer.c says when to
+// borrow it. Posting to the program under the point instead would leave it alone, but background
+// programs may ignore such clicks, and menus and drags follow the real pointer. Input queue only.
+private final class RemotePointer: @unchecked Sendable {
+    private var state = EcoPointer()
+    private var steps = [EcoPointerStep](repeating: EcoPointerStep(), count: Int(ECO_POINTER_STEPS))
+    private let queue: DispatchQueue
+    private let timer: DispatchSourceTimer
+    private let source: CGEventSource?
+    private var home = CGPoint.zero, placed = CGPoint.zero
+    private var returned = DispatchTime(uptimeNanoseconds: 1)
+    private var pressed: Int32?
+    private var mods: UInt8 = 0
+    private var controllers: [(id: ObjectIdentifier, name: String)] = []
+    private var used = DispatchTime(uptimeNanoseconds: 1)
+
+    init(queue: DispatchQueue) {
+        self.queue = queue
+        timer = DispatchSource.makeTimerSource(queue: queue)
+        // A state of its own keeps these buttons out of what the hardware reports.
+        source = CGEventSource(stateID: .privateState)
+        // The owner's mouse keeps working right after a posted event.
+        source?.localEventsSuppressionInterval = 0
+        timer.setEventHandler { [weak self] in try? self?.run { eco_pointer_tick(&$0, $1, $2, &$3) } }
+        timer.activate()
+    }
+
+    var location: CGPoint? { state.placed != 0 ? CGPoint(x: state.x, y: state.y) : nil }
+
+    private func seen() -> Int32 {
+        var result = 0
+        if state.held == 0 {
+            for button in [CGMouseButton.left, .right, .center]
+                where CGEventSource.buttonState(.hidSystemState, button: button) { result |= ECO_OWNER_HOLDS }
+        }
+        var x = 0.0, y = 0.0
+        eco_pointer_target(&state, &x, &y)
+        var window = 0
+        onMain {
+            let point = NSPoint(x: x, y: CGDisplayBounds(CGMainDisplayID()).height - y)
+            window = NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: Overlay.shared.number)
+        }
+        if window > 0, let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(window)) as? [[CFString: Any]],
+           let pid = info.first?[kCGWindowOwnerPID] as? pid_t, isTray(pid) { result |= ECO_OWN_WINDOW }
+        return Int32(result)
+    }
+
+    private var waiting: Bool { state.pressed != 0 || state.clicks != 0 }
+
+    // Only a press or a scroll asks what is under the pointer.
+    private func run(look: Bool = false, _ call: (inout EcoPointer, Int32, Int64, inout [EcoPointerStep]) -> Int32) throws {
+        let now = Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+        let count = call(&state, look || waiting ? seen() : 0, now, &steps)
+        defer {
+            let wait = eco_pointer_wait(&state, now)
+            timer.schedule(deadline: wait < 0 ? .distantFuture : .now() + .milliseconds(Int(wait)))
+        }
+        for step in steps.prefix(Int(count)) { try perform(step) }
+    }
+
+    private func perform(_ step: EcoPointerStep) throws {
+        let point = CGPoint(x: step.x, y: step.y)
+        switch Int(step.kind) {
+        case ECO_POINTER_TAKE:
+            // The pointer may still be on its way back.
+            if DispatchTime.now() > returned + .milliseconds(50) { home = CGEvent(source: nil)?.location ?? home }
+        case ECO_POINTER_MOVE:
+            try move(to: point)
+            placed = point
+        case ECO_POINTER_DOWN, ECO_POINTER_UP:
+            let down = Int(step.kind) == ECO_POINTER_DOWN
+            let types: [(CGEventType, CGEventType, CGMouseButton)] = [
+                (.leftMouseDown, .leftMouseUp, .left), (.rightMouseDown, .rightMouseUp, .right),
+                (.otherMouseDown, .otherMouseUp, .center),
+            ]
+            let (downType, upType, button) = types[Int(step.button)]
+            let event = CGEvent(mouseEventSource: source, mouseType: down ? downType : upType,
+                                mouseCursorPosition: point, mouseButton: button)
+            event?.setIntegerValueField(.mouseEventClickState, value: Int64(step.count))
+            try post(event)
+            pressed = down ? step.button : nil
+        case ECO_POINTER_SCROLL:
+            try post(CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: Int32(-step.y),
+                             wheel2: Int32(-step.x), wheel3: 0))
+        case ECO_POINTER_GIVE_BACK:
+            // With what the owner moved meanwhile, unless the pointer never got here.
+            if let now = CGEvent(source: nil)?.location, hypot(now.x - home.x, now.y - home.y) >= 1 {
+                home.x += now.x - placed.x
+                home.y += now.y - placed.y
+            }
+            // An event, not a warp: it stays behind the click in the same queue.
+            try move(to: home)
+            returned = .now()
+        default: break
+        }
+    }
+
+    private func move(to point: CGPoint) throws {
+        let drags: [(CGEventType, CGMouseButton)] = [(.leftMouseDragged, .left), (.rightMouseDragged, .right),
+                                                      (.otherMouseDragged, .center)]
+        let (type, button) = pressed.map { drags[Int($0)] } ?? (.mouseMoved, .left)
+        try post(CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button))
+    }
+
+    private func post(_ event: CGEvent?) throws {
+        guard let event else { throw DesktopError.inputUnavailable }
+        event.flags = flags(mods)
+        event.post(tap: .cghidEventTap)
+    }
+
+    // Shows the pointer now, and takes it away some time after the last single command.
+    func touch() {
+        used = .now()
+        let point = CGPoint(x: state.x, y: state.y), name = controllers.last?.name ?? ""
+        DispatchQueue.main.async { Overlay.shared.show(name, at: point) }
+        if controllers.isEmpty { queue.asyncAfter(deadline: .now() + 3) { self.rest() } }
+    }
+
+    private func rest() {
+        guard controllers.isEmpty, DispatchTime.now() >= used + 3 else { return }
+        if state.held != 0 { queue.asyncAfter(deadline: .now() + 1) { self.rest() } }
+        else { DispatchQueue.main.async { Overlay.shared.hide() } }
+    }
+
+    func attach(_ input: Input, name: String) { controllers.append((ObjectIdentifier(input), name)) }
+    func detach(_ input: Input) {
+        controllers.removeAll { $0.id == ObjectIdentifier(input) }
+        if controllers.isEmpty { DispatchQueue.main.async { Overlay.shared.hide() } }
+    }
+
+    func start() {
+        guard state.placed == 0, let now = CGEvent(source: nil)?.location else { return }
+        (state.x, state.y, state.placed) = (now.x, now.y, 1)
+    }
+    func move(to point: CGPoint, mods: UInt8) throws {
+        if !waiting { self.mods = mods }
+        try run { eco_pointer_move(&$0, point.x, point.y, $1, $2, &$3) }
+    }
+    func button(_ button: UInt8, down: Bool, mods: UInt8) throws {
+        self.mods = mods
+        try run(look: true) { eco_pointer_button(&$0, Int32(button), down ? 1 : 0, $1, $2, &$3) }
+    }
+    func scroll(_ dx: Int, _ dy: Int, mods: UInt8) throws {
+        self.mods = mods
+        try run(look: true) { eco_pointer_scroll(&$0, Int32(dx), Int32(dy), $1, $2, &$3) }
+    }
+    func commit() throws {
+        if state.pressed != 0 { try run { eco_pointer_commit(&$0, $1, $2, &$3) } }
+    }
+    func release() {
+        try? run { state, _, _, steps in eco_pointer_release(&state, &steps) }
+    }
+
+    // A single command cannot be taken back later, so it waits for the owner here and says when it fails.
+    func ready() throws {
+        let deadline = DispatchTime.now() + .milliseconds(500)
+        while true {
+            let seen = Int(self.seen())
+            if seen & ECO_OWN_WINDOW != 0 { throw DesktopError.ownWindow }
+            if seen & ECO_OWNER_HOLDS == 0 { break }
+            if DispatchTime.now() >= deadline { throw DesktopError.ownerBusy }
+            usleep(15_000)
+        }
+        state.count = 0
+    }
+}
+
+// The keys and buttons that one connection holds; only touched on the input queue.
 private final class Input: @unchecked Sendable {
     let keyboard = KeyboardLayout()
+    let remote: RemotePointer
+    // From a person: a press may still become a click or a drag.
+    let live: Bool
     var heldButtons: Set<UInt8> = []
     var heldMods: UInt8 = 0
     var heldKeys: [UInt64: UInt16] = [:]
+
+    init(_ remote: RemotePointer, live: Bool = false) {
+        self.remote = remote
+        self.live = live
+    }
 
     func post(_ event: CGEvent?, mods: UInt8) throws {
         guard let event else { throw DesktopError.inputUnavailable }
@@ -658,27 +931,6 @@ private final class Input: @unchecked Sendable {
         }
     }
 
-    func mouse(_ button: UInt8, down: Bool, at point: CGPoint, clicks: Int = 1, mods: UInt8) throws {
-        let types: [(CGEventType, CGEventType, CGMouseButton)] = [
-            (.leftMouseDown, .leftMouseUp, .left), (.rightMouseDown, .rightMouseUp, .right),
-            (.otherMouseDown, .otherMouseUp, .center),
-        ]
-        let (downType, upType, cgButton) = types[Int(button)]
-        let event = CGEvent(mouseEventSource: nil, mouseType: down ? downType : upType,
-                            mouseCursorPosition: point, mouseButton: cgButton)
-        event?.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
-        try post(event, mods: mods)
-        if down { heldButtons.insert(button) } else { heldButtons.remove(button) }
-    }
-
-    func move(to point: CGPoint, dragging button: UInt8?, mods: UInt8) throws {
-        let dragTypes: [(CGEventType, CGMouseButton)] = [(.leftMouseDragged, .left), (.rightMouseDragged, .right),
-                                                          (.otherMouseDragged, .center)]
-        let (type, cgButton) = button.map { dragTypes[Int($0)] } ?? (CGEventType.mouseMoved, CGMouseButton.left)
-        try post(CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: cgButton),
-                 mods: mods)
-    }
-
     func pointer(_ action: Action, _ r: [UInt8]) throws {
         guard r.count == Int(DESKTOP_POINTER_SIZE), r[21] == 0, r[22] == 0, r[23] == 0, r[7] & ~1 == 0,
               Int(r[6]) <= monitorsMax, get16(r, 8) <= dimMax, r[18] <= 2, r[20] <= 15 else {
@@ -692,8 +944,7 @@ private final class Input: @unchecked Sendable {
               action != .scroll || (abs(dx) <= 100 && abs(dy) <= 100 && (dx != 0 || dy != 0)) else {
             throw DesktopError.invalid
         }
-        var point = CGEvent(source: nil)?.location ?? .zero
-        var end = point
+        var point = CGPoint.zero, end = CGPoint.zero
         if hasPoint || layoutSerial != 0 {
             let layout = try Layout.current()
             if layoutSerial != 0 && layoutSerial != layout.serial { throw DesktopError.layoutChanged }
@@ -701,31 +952,37 @@ private final class Input: @unchecked Sendable {
             if hasPoint { point = try monitor.point(x: get16(r, 10), y: get16(r, 12), maxDim: maxDim) }
             if action == .drag { end = try monitor.point(x: get16(r, 14), y: get16(r, 16), maxDim: maxDim) }
         }
-        if hasPoint { try move(to: point, dragging: heldButtons.first, mods: 0) }
+        remote.start()
+        defer { remote.touch() }
+        if hasPoint { try remote.move(to: point, mods: heldMods) }
+        if !live && action != .move && action != .mouseUp { try remote.ready() }
         try setMods(mods, down: true)
         defer { try? setMods(mods, down: false) }
         switch action {
-        case .mouseDown: try mouse(button, down: true, at: point, mods: mods)
-        case .mouseUp: try mouse(button, down: false, at: point, mods: mods)
+        case .mouseDown:
+            heldButtons.insert(button)
+            try remote.button(button, down: true, mods: heldMods)
+            if !live { try remote.commit() }
+        case .mouseUp:
+            heldButtons.remove(button)
+            try remote.button(button, down: false, mods: heldMods)
         case .click:
-            for click in 1...count {
-                try mouse(button, down: true, at: point, clicks: click, mods: mods)
-                try mouse(button, down: false, at: point, clicks: click, mods: mods)
+            for _ in 1...count {
+                try remote.button(button, down: true, mods: heldMods)
+                try remote.button(button, down: false, mods: heldMods)
             }
         case .drag:
-            try mouse(button, down: true, at: point, mods: mods)
+            try remote.button(button, down: true, mods: heldMods)
+            try remote.commit()
             for step in 1...dragSteps {
                 usleep(useconds_t(150_000 / dragSteps))
                 let t = Double(step) / Double(dragSteps)
-                try move(to: CGPoint(x: point.x + (end.x - point.x) * t, y: point.y + (end.y - point.y) * t),
-                         dragging: button, mods: mods)
+                try remote.move(to: CGPoint(x: point.x + (end.x - point.x) * t, y: point.y + (end.y - point.y) * t),
+                                mods: heldMods)
             }
-            try mouse(button, down: false, at: end, mods: mods)
-        case .scroll:
-            try post(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: Int32(-dy),
-                             wheel2: Int32(-dx), wheel3: 0), mods: mods)
-        default:
-            break
+            try remote.button(button, down: false, mods: heldMods)
+        case .scroll: try remote.scroll(dx, dy, mods: heldMods)
+        default: break
         }
     }
 
@@ -754,6 +1011,7 @@ private final class Input: @unchecked Sendable {
             guard mods <= 15, (named == 0) != (char == 0) else { throw DesktopError.invalid }
             resolved.append(try resolve(mods: mods, named: named, char: char))
         }
+        if trayHasFocus() { throw DesktopError.ownWindow }
         for (code, mods) in resolved {
             try setMods(mods, down: true)
             defer { try? setMods(mods, down: false) }
@@ -763,6 +1021,7 @@ private final class Input: @unchecked Sendable {
     }
 
     func type(_ text: String) throws {
+        if trayHasFocus() { throw DesktopError.ownWindow }
         let scalars = Array(text.unicodeScalars)
         for (i, scalar) in scalars.enumerated() {
             if scalar == "\r" && i + 1 < scalars.count && scalars[i + 1] == "\n" { continue }
@@ -790,9 +1049,10 @@ private final class Input: @unchecked Sendable {
         let named = r[4], char = get32(r, 5)
         guard (named == 0) != (char == 0) else { throw DesktopError.invalid }
         let id = (UInt64(named) << 32) | UInt64(char)
+        try remote.commit()
         let code: UInt16
         if down {
-            if heldKeys[id] != nil { return }
+            if heldKeys[id] != nil || trayHasFocus() { return }
             guard heldKeys.count < 64 else { throw DesktopError.invalid }
             code = try resolve(mods: 0, named: named, char: char).0
             heldKeys[id] = code
@@ -812,8 +1072,8 @@ private final class Input: @unchecked Sendable {
             try? post(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false), mods: heldMods)
         }
         heldKeys.removeAll()
-        let point = CGEvent(source: nil)?.location ?? .zero
-        for button in heldButtons { try? mouse(button, down: false, at: point, mods: 0) }
+        for button in heldButtons { try? remote.button(button, down: false, mods: heldMods) }
+        heldButtons = []
         try? setMods(heldMods, down: false)
     }
 }
@@ -917,7 +1177,7 @@ private func handle(_ request: [UInt8], screen: Screen, input: Input, inputQueue
         return try result.value.get()
     case .info:
         guard request.count == 2 else { throw DesktopError.invalid }
-        return try Layout.current().encodeInfo()
+        return try Layout.current().encodeInfo(remote: inputQueue.sync { input.remote.location })
     case .clipboardGet:
         guard request.count == 2 else { throw DesktopError.invalid }
         return try clipboard(get: true)
@@ -947,7 +1207,7 @@ private func servePeer(_ fd: Int32, screen: Screen, input: Input, inputQueue: Di
     var controller: Input?
     defer {
         feed.close()
-        if let controller { inputQueue.sync { controller.releaseAll() } }
+        if let controller { inputQueue.sync { controller.releaseAll(); controller.remote.detach(controller) } }
         Darwin.close(fd)
     }
     while let header = readExactly(fd, length: 4) {
@@ -959,8 +1219,11 @@ private func servePeer(_ fd: Int32, screen: Screen, input: Input, inputQueue: Di
             let payload: [UInt8]
             if request[0] == protocolVersion && action == .video {
                 payload = try feed.frame(request)
-            } else if request == [protocolVersion, Action.control.rawValue] && controller == nil {
-                controller = Input()
+            } else if request[0] == protocolVersion && action == .control && controller == nil,
+                      request.count <= 2 + Int(DESKTOP_LABEL_MAX), request[2...].allSatisfy({ (0x20...0x7e).contains($0) }) {
+                let person = Input(input.remote, live: true)
+                inputQueue.sync { person.remote.attach(person, name: String(decoding: request[2...], as: UTF8.self)) }
+                controller = person
                 payload = []
             } else {
                 if controller == nil && (action == .keyDown || action == .keyUp || action == .release) {
@@ -1007,12 +1270,12 @@ private struct DesktopHelper {
         guard listener >= 0 else { fail("cannot listen on the desktop socket") }
 
         let screen = Screen()
-        let input = Input()
         let workers = DispatchQueue.global(qos: .userInitiated)
         let inputQueue = DispatchQueue(label: "eco.desktop.input", qos: .userInteractive)
+        let input = Input(RemotePointer(queue: inputQueue))
         let slots = DispatchSemaphore(value: 8)
-        // The main thread serves the main queue (Text Input Sources and the pasteboard); a worker
-        // thread accepts connections.
+        // The main thread runs a loop for the main queue (Text Input Sources and the pasteboard) and the
+        // remote pointer's window; a worker thread accepts connections.
         Thread.detachNewThread {
             while eco_stopping() == 0 {
                 guard eco_wait(listener, 250) != 0 else { continue }
@@ -1032,13 +1295,14 @@ private struct DesktopHelper {
                     servePeer(fd, screen: screen, input: input, inputQueue: inputQueue)
                 }
             }
-            inputQueue.sync { input.releaseAll() }
+            inputQueue.sync { input.releaseAll(); input.remote.release() }
             Darwin.close(listener)
             unlink(path)
             Darwin.close(lock)
             exit(0)
         }
-        dispatchMain()
+        RunLoop.main.add(NSMachPort(), forMode: .default)
+        while true { RunLoop.main.run(mode: .default, before: .distantFuture) }
     }
 
     static func fail(_ message: String) -> Never {

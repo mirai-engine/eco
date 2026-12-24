@@ -55,17 +55,20 @@ try {
     Invoke-Checked lib.exe (@('/nologo', '/out:.eco-deps/eco_platform.lib') + $Objects)
     $Compiler = if ($env:ODIN) { $env:ODIN } else { 'odin' }
     if ($Desktop) {
-        $Image = '.eco-deps/windows_amd64/desktop_image.obj'
-        Invoke-Checked cl.exe @('/nologo', '/O2', '/MT', '/std:c11', '/D_CRT_SECURE_NO_WARNINGS',
-                                '/external:I', '.eco-deps/stb', '/external:W0', '/c', 'src/desktop_image.c',
-                                "/Fo$Image")
+        foreach ($Name in @('desktop_image', 'desktop_pointer')) {
+            $Object = ".eco-deps/windows_amd64/$Name.obj"
+            Invoke-Checked cl.exe @('/nologo', '/O2', '/MT', '/std:c11', '/D_CRT_SECURE_NO_WARNINGS',
+                                    '/external:I', '.eco-deps/stb', '/external:W0', '/c', "src/$Name.c",
+                                    "/Fo$Object")
+            $Objects += $Object
+        }
         foreach ($Name in @('desktop_encoder', 'desktop_dxgi')) {
             $Object = ".eco-deps/windows_amd64/$Name.obj"
             Invoke-Checked cl.exe @('/nologo', '/O2', '/MT', '/std:c11', '/D_CRT_SECURE_NO_WARNINGS',
                                     '/c', "src/$Name.c", "/Fo$Object")
             $Objects += $Object
         }
-        Invoke-Checked lib.exe (@('/nologo', '/out:.eco-deps/eco_desktop.lib', $Image) + $Objects)
+        Invoke-Checked lib.exe (@('/nologo', '/out:.eco-deps/eco_desktop.lib') + $Objects)
         $DesktopLinker = '-extra-linker-flags:user32.lib gdi32.lib shcore.lib ws2_32.lib advapi32.lib ' +
                          'bcrypt.lib iphlpapi.lib userenv.lib ole32.lib d3d11.lib dxgi.lib dxguid.lib ' +
                          'avcodec.lib avutil.lib swscale.lib ' + ($DelayMedia -join ' ')

@@ -2,6 +2,9 @@ package main
 
 import "core:c"
 import "core:fmt"
+import "core:os"
+import "core:path/filepath"
+import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
@@ -12,6 +15,8 @@ import dw "../desktop_wire"
 foreign import xext "system:Xext"
 foreign import xtst "system:Xtst"
 foreign import xfixes "system:Xfixes"
+foreign import xinput "system:Xi"
+foreign import x11lib "system:X11"
 
 // Declarations the vendor binding lacks.
 XShmSegmentInfo :: struct {
@@ -39,6 +44,48 @@ foreign xext {
     XShmDetach :: proc(display: ^xlib.Display, info: ^XShmSegmentInfo) -> b32 ---
     XShmGetImage :: proc(display: ^xlib.Display, drawable: xlib.Drawable, image: ^xlib.XImage, x, y: i32,
                          plane_mask: c.ulong) -> b32 ---
+    XShapeCombineRectangles :: proc(display: ^xlib.Display, window: xlib.Window, kind, x, y: c.int, rects: rawptr,
+                                    count, op, ordering: c.int) ---
+    XShapeCombineMask :: proc(display: ^xlib.Display, window: xlib.Window, kind, x, y: c.int, mask: xlib.Pixmap,
+                              op: c.int) ---
+}
+
+// XIAddMasterInfo and XIRemoveMasterInfo share their first member; the union has room for each.
+XIHierarchyChange :: struct #raw_union {
+    add: struct { type: c.int, name: cstring, send_core, enable: b32 },
+    remove: struct { type, device, return_mode, return_pointer, return_keyboard: c.int },
+}
+
+XIDeviceInfo :: struct {
+    id: c.int,
+    name: cstring,
+    use, attachment: c.int,
+    enabled: b32,
+    class_count: c.int,
+    classes: rawptr,
+}
+
+XI_ADD_MASTER :: 1
+XI_REMOVE_MASTER :: 2
+XI_ATTACH_TO_MASTER :: 1
+XI_ALL_MASTERS :: 1
+XI_MASTER_POINTER :: 1
+
+@(default_calling_convention="c")
+foreign x11lib {
+    XGetDefault :: proc(display: ^xlib.Display, program, option: cstring) -> cstring ---
+    XCreateBitmapFromData :: proc(display: ^xlib.Display, drawable: xlib.Drawable, data: [^]byte,
+                                  width, height: u32) -> xlib.Pixmap ---
+}
+
+@(default_calling_convention="c")
+foreign xinput {
+    XIQueryVersion :: proc(display: ^xlib.Display, major, minor: ^c.int) -> c.int ---
+    XIQueryDevice :: proc(display: ^xlib.Display, device: c.int, count: ^c.int) -> [^]XIDeviceInfo ---
+    XIFreeDeviceInfo :: proc(info: [^]XIDeviceInfo) ---
+    XIChangeHierarchy :: proc(display: ^xlib.Display, changes: [^]XIHierarchyChange, count: c.int) -> c.int ---
+    XISetClientPointer :: proc(display: ^xlib.Display, window: xlib.Window, device: c.int) -> c.int ---
+    XISetFocus :: proc(display: ^xlib.Display, device: c.int, focus: xlib.Window, time: xlib.Time) -> c.int ---
 }
 
 @(default_calling_convention="c")
@@ -99,6 +146,19 @@ X11 :: struct {
     clipboard, targets, utf8_string, text_plain, incr, property: xlib.Atom,
     owned: bool,
     clipboard_text: [dynamic]byte,
+    own: Own_Pointer,
+}
+
+// A second master pointer, driven over a connection whose core requests all go to it.
+Own_Pointer :: struct {
+    display: ^xlib.Display,
+    id: c.int,
+    // Holding this pipe open keeps the watcher waiting.
+    alive: ^os.File,
+    watcher: os.Process,
+    label: xlib.Window,
+    label_name: string,
+    label_x, label_y: int,
 }
 
 @(private="file")
@@ -164,6 +224,7 @@ x11_close :: proc(x: ^X11) {
         xlib.ChangeKeyboardMapping(x.display, i32(remap.keycode), i32(x.per_keycode), &original[0], 1)
     }
     x11_release_shm(x)
+    x11_remove_pointer(x)
     xlib.Sync(x.display, false)
     xlib.CloseDisplay(x.display)
     delete(x.keymap)
@@ -179,6 +240,10 @@ x11_pump :: proc(x: ^X11) {
         event: xlib.XEvent
         xlib.NextEvent(x.display, &event)
         x11_event(x, &event)
+    }
+    for x.own.display != nil && xlib.Pending(x.own.display) > 0 {
+        event: xlib.XEvent
+        xlib.NextEvent(x.own.display, &event)
     }
 }
 
@@ -331,31 +396,289 @@ backend_grab :: proc(backend: ^Backend, monitor: ^dw.Monitor, cursor: bool, rgb:
 }
 
 backend_flush :: proc(backend: ^Backend) {
-    if backend.portal == nil { xlib.Sync(backend.x11.display, false) }
+    if backend.portal != nil { return }
+    if backend.x11.own.display != nil { xlib.Sync(backend.x11.own.display, false) }
+    xlib.Sync(backend.x11.display, false)
 }
 
-backend_move :: proc(backend: ^Backend, x, y: int) -> string {
-    if backend.portal != nil { return portal_input(backend.portal, 0, x, y) }
-    XTestFakeMotionEvent(backend.x11.display, -1, i32(x), i32(y), 0)
-    return ""
-}
-
-backend_button :: proc(backend: ^Backend, button: dw.Button, down: bool) -> string {
-    if backend.portal != nil { return portal_input(backend.portal, 1, int(button), int(down)) }
-    numbers := [dw.Button]u32{.Left = 1, .Middle = 2, .Right = 3}
-    XTestFakeButtonEvent(backend.x11.display, numbers[button], b32(down), 0)
-    return ""
-}
-
-backend_scroll :: proc(backend: ^Backend, dx, dy: int) -> string {
-    if backend.portal != nil { return portal_input(backend.portal, 2, dx, dy) }
-    // Buttons 4/5 scroll up/down and 6/7 left/right, one press per notch.
-    for i in 0..<abs(dy) + abs(dx) {
-        button: u32 = (5 if dy > 0 else 4) if i < abs(dy) else (7 if dx > 0 else 6)
-        XTestFakeButtonEvent(backend.x11.display, button, true, 0)
-        XTestFakeButtonEvent(backend.x11.display, button, false, 0)
+backend_steps :: proc(backend: ^Backend, steps: []Pointer_Step) -> string {
+    for step in steps {
+        a, b := int(step.x), int(step.y)
+        #partial switch step.kind {
+        case .Move:
+            if backend.portal != nil {
+                if error := portal_input(backend.portal, 0, a, b); error != "" { return error }
+            } else {
+                XTestFakeMotionEvent(backend.x11.own.display, -1, i32(a), i32(b), 0)
+            }
+        case .Down, .Up:
+            down := step.kind == .Down
+            if backend.portal != nil {
+                if error := portal_input(backend.portal, 1, int(step.button), int(down)); error != "" { return error }
+            } else {
+                numbers := [dw.Button]u32{.Left = 1, .Middle = 2, .Right = 3}
+                XTestFakeButtonEvent(backend.x11.own.display, numbers[dw.Button(step.button)], b32(down), 0)
+            }
+        case .Scroll:
+            if backend.portal != nil {
+                if error := portal_input(backend.portal, 2, a, b); error != "" { return error }
+                continue
+            }
+            // Buttons 4/5 scroll up/down and 6/7 left/right, one press per notch.
+            for i in 0..<abs(b) + abs(a) {
+                button: u32 = (5 if b > 0 else 4) if i < abs(b) else (7 if a > 0 else 6)
+                XTestFakeButtonEvent(backend.x11.own.display, button, true, 0)
+                XTestFakeButtonEvent(backend.x11.own.display, button, false, 0)
+            }
+        }
     }
     return ""
+}
+
+REMOVE_POINTER :: "--remove-pointer"
+POINTER_NAME :: "Eco remote "
+
+// Masters outlive the client that made them. Removes those of a helper, and of helpers that are gone.
+x11_sweep_pointers :: proc(display: ^xlib.Display, helper: int) {
+    count: c.int
+    devices := XIQueryDevice(display, XI_ALL_MASTERS, &count)
+    defer if devices != nil { XIFreeDeviceInfo(devices) }
+    for device in devices[:max(count, 0)] {
+        name := string(device.name)
+        if device.use != XI_MASTER_POINTER || !strings.has_prefix(name, POINTER_NAME) { continue }
+        pid, ok := strconv.parse_int(strings.trim_suffix(name[len(POINTER_NAME):], " pointer"), 10)
+        if !ok || pid <= 0 || pid != helper && posix.kill(posix.pid_t(pid), .NONE) == .OK { continue }
+        // The virtual core pair always has the ids 2 and 3.
+        change := XIHierarchyChange{remove = {XI_REMOVE_MASTER, device.id, XI_ATTACH_TO_MASTER, 2, 3}}
+        XIChangeHierarchy(display, &change, 1)
+    }
+    xlib.Sync(display, false)
+}
+
+// `eco-desktop --remove-pointer PID` waits for the helper that started it to end, however it does.
+watch_pointer :: proc(pid: string) {
+    helper, ok := strconv.parse_int(pid, 10)
+    if !ok { fail(USAGE) }
+    buffer: [16]byte
+    for {
+        n, error := os.read(os.stdin, buffer[:])
+        if n <= 0 || error != nil { break }
+    }
+    xlib.SetErrorHandler(record_x11_error)
+    display := xlib.OpenDisplay(nil)
+    if display == nil { return }
+    x11_sweep_pointers(display, helper)
+    xlib.CloseDisplay(display)
+}
+
+backend_open_pointer :: proc(backend: ^Backend, pointer: ^Pointer) -> string {
+    pointer.direct = 1
+    x := &backend.x11
+    if backend.portal != nil || x.own.display != nil { return "" }
+    own := &x.own
+    own.display = xlib.OpenDisplay(nil)
+    if own.display == nil { return "cannot open a second connection to the X display" }
+    major, minor: c.int = 2, 0
+    opcode, event_base, error_base: i32
+    // Asked for by name first: without XInput the version request would only fail.
+    if !xlib.QueryExtension(own.display, "XInputExtension", &opcode, &event_base, &error_base) ||
+       XIQueryVersion(own.display, &major, &minor) != 0 || major < 2 {
+        x11_remove_pointer(x)
+        return "the X server lacks XInput 2, which gives the remote side a pointer of its own"
+    }
+    helper := os.get_pid()
+    x11_sweep_pointers(own.display, helper)
+    x11_watch_self(own, helper)
+    name := fmt.ctprintf("%s%d", POINTER_NAME, helper)
+    change := XIHierarchyChange{add = {XI_ADD_MASTER, name, true, true}}
+    XIChangeHierarchy(own.display, &change, 1)
+    count: c.int
+    devices := XIQueryDevice(own.display, XI_ALL_MASTERS, &count)
+    defer if devices != nil { XIFreeDeviceInfo(devices) }
+    for device in devices[:max(count, 0)] {
+        if device.use != XI_MASTER_POINTER || string(device.name) != fmt.tprintf("%s pointer", name) { continue }
+        own.id = device.id
+        XISetClientPointer(own.display, 0, device.id)
+        // Its keyboard only lends modifiers to clicks; typing stays with the one keyboard focus.
+        XISetFocus(own.display, device.attachment, 0, xlib.CurrentTime)
+        if pointer.placed != 0 {
+            XTestFakeMotionEvent(own.display, -1, i32(pointer.x), i32(pointer.y), 0)
+        }
+    }
+    xlib.Sync(own.display, false)
+    if own.id == 0 || x11_failed(x) {
+        x11_remove_pointer(x)
+        return "the X server gave no second pointer"
+    }
+    return ""
+}
+
+x11_watch_self :: proc(own: ^Own_Pointer, helper: int) {
+    path, path_error := os.get_executable_path(context.temp_allocator)
+    read, write, pipe_error := os.pipe()
+    if path_error != nil || pipe_error != nil { return }
+    process, error := os.process_start({command = {path, REMOVE_POINTER, fmt.tprint(helper)}, stdin = read})
+    os.close(read)
+    if error != nil { os.close(write); return }
+    own.watcher, own.alive = process, write
+}
+
+x11_remove_pointer :: proc(x: ^X11) {
+    own := &x.own
+    if own.display == nil { return }
+    if own.label != 0 { xlib.DestroyWindow(x.display, own.label) }
+    if own.id != 0 { x11_sweep_pointers(own.display, os.get_pid()) }
+    xlib.CloseDisplay(own.display)
+    if own.alive != nil {
+        os.close(own.alive)
+        _, _ = os.process_wait(own.watcher, time.Second)
+    }
+    delete(own.label_name)
+    own^ = {}
+}
+
+backend_hide_pointer :: proc(backend: ^Backend) {
+    if backend.portal == nil { x11_remove_pointer(&backend.x11) }
+}
+
+// The X server already draws the second pointer, so only the name goes beside it.
+backend_show_pointer :: proc(backend: ^Backend, x, y: int, name: string) {
+    if backend.portal != nil || backend.x11.own.display == nil { return }
+    b := &backend.x11
+    own := &b.own
+    if own.label == 0 || own.label_name != name {
+        if own.label != 0 { xlib.DestroyWindow(b.display, own.label) }
+        delete(own.label_name)
+        own.label_name = strings.clone(name)
+        own.label = x11_label(b, name)
+        own.label_x = -1
+    }
+    if own.label == 0 || own.label_x == x && own.label_y == y { return }
+    own.label_x, own.label_y = x, y
+    xlib.MoveWindow(b.display, own.label, i32(x-POINTER_TIP), i32(y-POINTER_TIP))
+    xlib.MapRaised(b.display, own.label)
+    xlib.Flush(b.display)
+}
+
+x11_label :: proc(x: ^X11, name: string) -> xlib.Window {
+    pixels := make([]u32, POINTER_PIXELS, context.temp_allocator)
+    width, height: c.int
+    if eco_pointer_draw(strings.clone_to_cstring(name, context.temp_allocator), 0, x11_scale(x), raw_data(pixels),
+                        c.int(len(pixels)), &width, &height) == 0 { return 0 }
+    // With a compositor the edges are smooth. Without one the window is cut to its solid pixels.
+    info: xlib.XVisualInfo
+    smooth: b32 = xlib.GetSelectionOwner(x.display, xlib.InternAtom(x.display, fmt.ctprintf("_NET_WM_CM_S%d", x.screen), false)) != 0 &&
+              xlib.MatchVisualInfo(x.display, x.screen, 32, xlib.TrueColor, &info)
+    visual, depth := xlib.DefaultVisual(x.display, x.screen), xlib.DefaultDepth(x.display, x.screen)
+    attributes := xlib.XSetWindowAttributes{override_redirect = true}
+    mask := xlib.WindowAttributeMask{.CWOverrideRedirect, .CWBackPixel, .CWBorderPixel}
+    if smooth {
+        visual, depth = info.visual, 32
+        attributes.colormap = xlib.CreateColormap(x.display, x.root, visual, .AllocNone)
+        mask += {.CWColormap}
+    }
+    window := xlib.CreateWindow(x.display, x.root, 0, 0, u32(width), u32(height), 0, depth, .InputOutput, visual, mask,
+                                &attributes)
+    // Clicks pass through: the window has no input area.
+    XShapeCombineRectangles(x.display, window, 2, 0, 0, nil, 0, 0, 0)
+    if !smooth {
+        shape := make([]byte, (width+7)/8*height, context.temp_allocator)
+        for pixel, i in pixels[:width*height] {
+            column, row := c.int(i)%width, c.int(i)/width
+            if pixel>>24 >= 128 { shape[row*((width+7)/8) + column/8] |= 1 << uint(column%8) }
+            if a := pixel>>24; a > 0 && a < 255 {
+                // Undo the premultiplication: what stays is solid.
+                pixels[i] = min(255, (pixel>>16&255)*255/a)<<16 | min(255, (pixel>>8&255)*255/a)<<8 |
+                            min(255, (pixel&255)*255/a)
+            }
+        }
+        bitmap := XCreateBitmapFromData(x.display, window, raw_data(shape), u32(width), u32(height))
+        XShapeCombineMask(x.display, window, 0, 0, 0, bitmap, 0)
+        xlib.FreePixmap(x.display, bitmap)
+    }
+    // As its background, so the server repaints it by itself.
+    picture := xlib.CreatePixmap(x.display, window, u32(width), u32(height), u32(depth))
+    gc := xlib.CreateGC(x.display, picture, {}, nil)
+    image := xlib.CreateImage(x.display, visual, u32(depth), .ZPixmap, 0, raw_data(pixels), u32(width), u32(height),
+                              32, 4*width)
+    if image != nil {
+        xlib.PutImage(x.display, picture, gc, image, 0, 0, 0, 0, u32(width), u32(height))
+        image.data = nil  // Not Xlib's to free.
+        image.f.destroy_image(image)
+    }
+    xlib.FreeGC(x.display, gc)
+    xlib.SetWindowBackgroundPixmap(x.display, window, picture)
+    xlib.FreePixmap(x.display, picture)
+    if attributes.colormap != 0 { xlib.FreeColormap(x.display, attributes.colormap) }
+    return window
+}
+
+// Desktops publish their scale as the Xft.dpi resource.
+x11_scale :: proc(x: ^X11) -> f64 {
+    text := XGetDefault(x.display, "Xft", "dpi")
+    dpi, ok := strconv.parse_f64(string(text) if text != nil else "")
+    return clamp(dpi/96, 1, 4) if ok else 1
+}
+
+// Whether a window, or one that holds it, belongs to the eco-tray beside this helper.
+x11_own_window :: proc(x: ^X11, window: xlib.Window) -> bool {
+    window := window
+    for window > 1 && window != x.root {
+        type: xlib.Atom
+        format: i32
+        count, after: uint
+        data: [^]u8
+        pid := xlib.InternAtom(x.display, "_NET_WM_PID", false)
+        if xlib.GetWindowProperty(x.display, window, pid, 0, 1, false, 6, &type, &format, &count, &after, &data) == 0 &&
+           data != nil {
+            owner := (^c.ulong)(data)^ if count == 1 && format == 32 else 0
+            xlib.Free(data)
+            if owner != 0 { return is_tray(int(owner)) }
+        }
+        root, parent: xlib.Window
+        children: [^]xlib.Window
+        total: u32
+        if !xlib.QueryTree(x.display, window, &root, &parent, &children, &total) { break }
+        if children != nil { xlib.Free(children) }
+        window = parent
+    }
+    return false
+}
+
+is_tray :: proc(pid: int) -> bool {
+    mine, mine_error := os.get_executable_path(context.temp_allocator)
+    path, error := os.read_link(fmt.tprintf("/proc/%d/exe", pid), context.temp_allocator)
+    // An update replaces the file under a running program.
+    return mine_error == nil && error == nil &&
+           strings.trim_suffix(path, " (deleted)") == fmt.tprintf("%s/eco-tray", filepath.dir(mine))
+}
+
+backend_seen :: proc(backend: ^Backend, x, y: int) -> (seen: Seen_Set) {
+    // Wayland does not say what is under the pointer.
+    if backend.portal != nil { return }
+    b := &backend.x11
+    // Down through the frames of the window manager to the innermost window at the point.
+    window := b.root
+    for {
+        child: xlib.Window
+        at_x, at_y: i32
+        if !xlib.TranslateCoordinates(b.display, b.root, window, i32(x), i32(y), &at_x, &at_y, &child) ||
+           child == 0 { break }
+        window = child
+    }
+    if x11_own_window(b, window) { seen += {.Own_Window} }
+    _ = x11_failed(b)  // The window may be gone by now.
+    return
+}
+
+backend_own_focus :: proc(backend: ^Backend) -> bool {
+    if backend.portal != nil { return false }
+    focus: xlib.Window
+    revert: xlib.FocusRevert
+    xlib.GetInputFocus(backend.x11.display, &focus, &revert)
+    own := x11_own_window(&backend.x11, focus)
+    _ = x11_failed(&backend.x11)
+    return own
 }
 
 x11_load_keymap :: proc(x: ^X11) -> string {
@@ -428,6 +751,13 @@ backend_resolve_key :: proc(backend: ^Backend, key: dw.Key) -> (X11_Key, string)
 
 x11_press :: proc(x: ^X11, keycode: u32, down: bool) {
     XTestFakeKeyEvent(x.display, keycode, b32(down), 0)
+    // A click takes its modifiers from the keyboard paired with its pointer.
+    index := (int(keycode)-x.min_keycode)*x.per_keycode
+    if x.own.display == nil || index < 0 || index >= len(x.keymap) { return }
+    if sym := uint(x.keymap[index]); sym >= 0xffe1 && sym <= 0xffee {
+        XTestFakeKeyEvent(x.own.display, keycode, b32(down), 0)
+        xlib.Sync(x.own.display, false)
+    }
 }
 
 backend_tap :: proc(backend: ^Backend, key: X11_Key) -> string {

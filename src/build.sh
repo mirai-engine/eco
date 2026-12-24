@@ -25,23 +25,30 @@ desktop_dependencies() {
     dependency stb https://github.com/nothings/stb.git 6b5799bae8a1fe3792691ef4b72ae26434c3e799
 }
 
+pointer_object() {
+    "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -isystem .eco-deps/stb -c src/desktop_pointer.c \
+        -o .eco-deps/desktop_pointer.o "$@"
+}
+
 # The Linux helper's library: stb encoders and the platform IPC, without io_uring.
 desktop_library() {
     desktop_dependencies
     "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -isystem .eco-deps/stb -c src/desktop_image.c \
         -o .eco-deps/desktop_image.o
+    pointer_object
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Wno-deprecated-declarations -O2 -c src/platform.c \
         -o .eco-deps/desktop_platform.o
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -O2 -c src/platform_linux.c -o .eco-deps/desktop_linux.o
     media="libavcodec libavutil libswscale libportal libpipewire-0.3 libei-1.0 xkbcommon"
     "${CC:-cc}" -std=gnu11 -O2 -Wall -Wextra -Werror $(pkg-config --cflags $media) \
         -c src/desktop_portal.c -o .eco-deps/desktop_portal.o
-    desktop_flags="-extra-linker-flags:-lutil $(pkg-config --libs $media)"
+    desktop_flags="-extra-linker-flags:-lutil -lm $(pkg-config --libs $media)"
     "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror $(pkg-config --cflags $media) \
         -c src/desktop_encoder.c -o .eco-deps/desktop_encoder.o
     rm -f .eco-deps/libeco_desktop.a
     ar rcs .eco-deps/libeco_desktop.a .eco-deps/desktop_image.o .eco-deps/desktop_platform.o \
-        .eco-deps/desktop_linux.o .eco-deps/desktop_encoder.o .eco-deps/desktop_portal.o
+        .eco-deps/desktop_linux.o .eco-deps/desktop_encoder.o .eco-deps/desktop_portal.o \
+        .eco-deps/desktop_pointer.o
 }
 
 if [ "${1:-}" = viewer ]; then
@@ -61,11 +68,14 @@ fi
 if [ "${1:-}" = desktop ]; then
     shift
     if [ "$(uname -s)" = Darwin ]; then
+        desktop_dependencies
+        pointer_object -mmacosx-version-min=14.0
         "${CC:-cc}" -mmacosx-version-min=14.0 -std=c11 -O2 -c src/platform.c -o .eco-deps/desktop-platform.o
         "${CC:-cc}" -mmacosx-version-min=14.0 -std=c11 -O2 -c src/platform_linux.c -o .eco-deps/desktop-linux.o
         exec swiftc -O -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
             -import-objc-header src/desktop_ipc.h src/desktop_macos.swift \
-            .eco-deps/desktop-platform.o .eco-deps/desktop-linux.o -o bin/eco-desktop "$@"
+            .eco-deps/desktop-platform.o .eco-deps/desktop-linux.o .eco-deps/desktop_pointer.o \
+            -o bin/eco-desktop "$@"
     fi
     desktop_library
     exec "${ODIN:-odin}" build src/desktop_helper -o:speed -out:bin/eco-desktop \
@@ -130,7 +140,7 @@ if [ "${1:-}" = test ]; then
         "${ODIN:-odin}" test src/desktop_wire
         "${ODIN:-odin}" test src/transport -o:minimal
         if [ "$(uname -s)" = Linux ] && command -v pkg-config >/dev/null &&
-           pkg-config --exists x11 xext xtst xrandr xfixes; then
+           pkg-config --exists x11 xext xtst xrandr xfixes xi; then
             desktop_library
             "${ODIN:-odin}" test src/desktop_helper "$desktop_flags"
         fi

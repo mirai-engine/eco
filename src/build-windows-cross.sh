@@ -47,9 +47,10 @@ if [ "$mode" = desktop ]; then
         "$compiler" -O2 -std=c11 -Wall -Wextra -Werror -isystem "$FFMPEG_ROOT/include" \
             -c "src/$source.c" -o "$target/$source.obj"
     done
-    "$compiler" -O2 -Wall -Wextra -Werror -isystem .eco-deps/stb -c src/desktop_image.c \
-        -o "$target/desktop_image.obj"
-    "$toolchain/llvm-ar" rcs .eco-deps/eco_desktop.lib "$target/desktop_image.obj" \
+    for source in desktop_image desktop_pointer; do
+        "$compiler" -O2 -Wall -Wextra -Werror -isystem .eco-deps/stb -c "src/$source.c" -o "$target/$source.obj"
+    done
+    "$toolchain/llvm-ar" rcs .eco-deps/eco_desktop.lib "$target/desktop_image.obj" "$target/desktop_pointer.obj" \
         "$target/desktop_encoder.obj" "$target/desktop_dxgi.obj" \
         "$target/platform_windows_io.obj" "$target/platform_windows_fs.obj" "$target/platform_windows_process.obj"
     program=eco-desktop

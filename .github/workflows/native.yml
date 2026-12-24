@@ -30,6 +30,7 @@ jobs:
           ./bin/eco help
           swiftc -DECO_VIDEO_TEST src/desktop_macos{,_test}.swift -o bin/desktop_macos_test
           ./bin/desktop_macos_test
+          python3 -B src/desktop_pointer_test.py
           python3 -B src/tools_test.py
           python3 -B src/relay_test.py
           python3 -B src/desktop_viewer_test.py
