@@ -30,6 +30,7 @@ DESKTOP_KEY_SIZE :: 6
 DESKTOP_META_SIZE :: 28
 DESKTOP_INFO_HEADER :: 12
 DESKTOP_MONITOR_HEADER :: 19
+DESKTOP_LABEL_MAX :: 64
 DESKTOP_REQUEST_MAX :: 2+131072
 DESKTOP_RESPONSE_MAX :: 1+28+16*1024*1024
 DESKTOP_DRAG_STEPS :: 12
@@ -351,6 +352,16 @@ validate :: proc(call: Call, body: []byte) -> string {
         return validate_request(body)
     }
     return "invalid desktop request"
+}
+
+// The server opens control at the helper with the owner's name for the device, in printable ASCII.
+control_label :: proc(request: []byte) -> (label: string, ok: bool) {
+    if len(request) < 2 || len(request) > 2+DESKTOP_LABEL_MAX || request[0] != DESKTOP_VERSION ||
+       Action(request[1]) != .Control {
+        return
+    }
+    for b in request[2:] { if b < 0x20 || b > 0x7e { return } }
+    return string(request[2:]), true
 }
 
 encode_meta :: proc(out: []byte, meta: Meta) -> []byte {

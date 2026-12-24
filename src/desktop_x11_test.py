@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The real Linux helper under Xvfb with two RandR monitors: eco drives it through a server and
-client, and an Xlib probe window checks capture pixels, pointer, keys, typing and clipboard."""
+client, and an Xlib probe window checks capture pixels, pointer, keys, typing and clipboard. The
+remote side has a pointer of its own, so the core pointer must stay where the test put it."""
 from contextlib import ExitStack
 import base64
 import ctypes as C
@@ -8,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
@@ -49,6 +51,11 @@ class ScreenResources(C.Structure):
                 ("crtcs", C.c_void_p), ("noutput", C.c_int), ("outputs", C.POINTER(C.c_ulong))]
 
 
+class DeviceInfo(C.Structure):
+    _fields_ = [("id", C.c_int), ("name", C.c_char_p), ("use", C.c_int), ("attachment", C.c_int),
+                ("enabled", C.c_int), ("count", C.c_int), ("classes", C.c_void_p)]
+
+
 class Probe:
     """An Xlib client that owns the RandR monitors (they vanish with it) and a 1600x900 window."""
 
@@ -62,6 +69,7 @@ class Probe:
         x.XCreateSimpleWindow.argtypes = [C.c_void_p, C.c_ulong, C.c_int, C.c_int, C.c_uint, C.c_uint, C.c_uint,
                                           C.c_ulong, C.c_ulong]
         x.XInternAtom.argtypes = [C.c_void_p, C.c_char_p, C.c_int]
+        x.XDestroyWindow.argtypes = [C.c_void_p, C.c_ulong]
         x.XLookupKeysym.argtypes = [C.c_void_p, C.c_int]
         x.XLookupString.argtypes = [C.c_void_p, C.c_char_p, C.c_int, C.POINTER(C.c_ulong), C.c_void_p]
         x.XSelectInput.argtypes = [C.c_void_p, C.c_ulong, C.c_long]
@@ -81,6 +89,12 @@ class Probe:
                                          C.POINTER(C.c_ulong), C.POINTER(C.c_void_p)]
         x.XFree.argtypes = [C.c_void_p]
         x.XConnectionNumber.argtypes = [C.c_void_p]
+        x.XWarpPointer.argtypes = [C.c_void_p, C.c_ulong, C.c_ulong] + [C.c_int] * 6
+        x.XQueryPointer.argtypes = [C.c_void_p, C.c_ulong] + [C.c_void_p] * 7
+        self.i = C.CDLL("libXi.so.6")
+        self.i.XIQueryDevice.restype = C.POINTER(DeviceInfo)
+        self.i.XIQueryDevice.argtypes = [C.c_void_p, C.c_int, C.c_void_p]
+        self.i.XIFreeDeviceInfo.argtypes = [C.c_void_p]
         r.XRRGetScreenResources.restype = C.POINTER(ScreenResources)
         r.XRRGetScreenResources.argtypes = [C.c_void_p, C.c_ulong]
         r.XRRAllocateMonitor.restype = C.POINTER(MonitorInfo)
@@ -89,6 +103,7 @@ class Probe:
         r.XRRDeleteMonitor.argtypes = [C.c_void_p, C.c_ulong, C.c_ulong]
         self.display = x.XOpenDisplay(None)
         assert self.display, "cannot open the Xvfb display"
+        self.watch = x.XOpenDisplay(None)
         self.root = x.XDefaultRootWindow(self.display)
         self.atom = lambda name: x.XInternAtom(self.display, name, 0)
         output = r.XRRGetScreenResources(self.display, self.root).contents.outputs[0]
@@ -112,6 +127,39 @@ class Probe:
         x.XSync(self.display, 0)
         self.event = C.create_string_buffer(192)
         self.events(0.3)
+
+    def warp(self, x, y):
+        self.x.XWarpPointer(self.display, 0, self.root, 0, 0, 0, 0, x, y)
+        self.x.XSync(self.display, 0)
+
+    def pointer(self):
+        """The core pointer, which is the owner's, and its buttons. On a connection without grabs,
+        because a client that holds one is told about the pointer that made it."""
+        out = [C.c_ulong() for _ in range(2)] + [C.c_int() for _ in range(5)]
+        self.x.XQueryPointer(self.watch, self.root, *[C.byref(value) for value in out])
+        return out[2].value, out[3].value, out[6].value & 0x1F00
+
+    def remote_pointers(self):
+        count = C.c_int()
+        devices = self.i.XIQueryDevice(self.display, 1, C.byref(count))
+        names = [devices[i].name.decode() for i in range(count.value) if devices[i].use == 1]
+        self.i.XIFreeDeviceInfo(devices)
+        return [name for name in names if name.startswith("Eco remote ")]
+
+    def no_remote_pointer(self, seconds):
+        deadline = time.monotonic() + seconds
+        while self.remote_pointers():
+            assert time.monotonic() < deadline, self.remote_pointers()
+            time.sleep(0.05)
+
+    def eco_window(self, pid, x, y, width, height):
+        """A window that says it belongs to process `pid`."""
+        window = self.x.XCreateSimpleWindow(self.display, self.window, x, y, width, height, 0, 0, 0)
+        self.x.XChangeProperty(self.display, window, self.atom(b"_NET_WM_PID"), 6, 32, 0,
+                               C.byref(C.c_long(pid)), 1)
+        self.x.XMapWindow(self.display, window)
+        self.x.XSync(self.display, 0)
+        return window
 
     def delete_monitor(self, name):
         self.r.XRRDeleteMonitor(self.display, self.root, self.atom(name))
@@ -185,6 +233,31 @@ class Probe:
             self.x.XSync(self.display, 0)
 
 
+class Control:
+    """The connection that the server opens for a person in control, with the owner's name for them."""
+
+    def __init__(self, path, name):
+        self.socket = socket.socket(socket.AF_UNIX)
+        self.socket.settimeout(5)
+        self.socket.connect(str(path))
+        self.send(bytes([2, 14]) + name)
+
+    def send(self, body):
+        self.socket.sendall(struct.pack("<I", len(body)) + body)
+        size = struct.unpack("<I", self.socket.recv(4, socket.MSG_WAITALL))[0]
+        reply = self.socket.recv(size, socket.MSG_WAITALL)
+        assert reply == b"\0", reply
+
+    def pointer(self, action, x, y, button=0):
+        self.send(struct.pack("<BBIBBHHHhhBBBxxx", 2, action, 0, 1, 1, 0, x, y, 0, 0, button, 0, 0))
+
+    def scroll(self, dx, dy):
+        self.send(struct.pack("<BBIBBHHHhhBBBxxx", 2, 8, 0, 0, 0, 0, 0, 0, dx, dy, 0, 0, 0))
+
+    def key(self, down, char):
+        self.send(struct.pack("<BBBBBI", 2, 15 if down else 16, 1, 0, 0, ord(char)))
+
+
 def png_pixels(data):
     """Width, height and RGB rows of an 8-bit RGB PNG."""
     assert data[:8] == b"\x89PNG\r\n\x1a\n"
@@ -247,8 +320,15 @@ def main():
         os.environ["DISPLAY"] = f":{number}"
         probe = Probe()
 
+        # The helper knows Eco's own windows by the program beside it.
+        shutil.copy(HELPER, base / "eco-desktop")
+        subprocess.run([os.environ.get("CC", "cc"), "-x", "c", "-", "-o", base / "eco-tray"], check=True,
+                       input=b"#include <unistd.h>\nint main(void) { sleep(600); return 0; }\n")
+        tray = subprocess.Popen([base / "eco-tray"])
+        stack.callback(tray.wait)
+        stack.callback(tray.terminate)
         socket_path = base / "desktop"
-        helper = subprocess.Popen([HELPER, socket_path], env=x11_env, stderr=subprocess.PIPE)
+        helper = subprocess.Popen([base / "eco-desktop", socket_path], env=x11_env, stderr=subprocess.PIPE)
         stack.callback(helper.wait, 5)
         stack.callback(helper.terminate)
         while not socket_path.exists():
@@ -296,13 +376,16 @@ def main():
         assert jpeg[:2] == b"\xff\xd8" and jpeg[-2:] == b"\xff\xd9"
         probe.events()
 
-        # 3. Image coordinates map to root pixels and back.
+        # 3. Image coordinates map to root pixels and back. The owner's pointer stays.
+        probe.warp(700, 700)
+        probe.events()
         desktop("move", "123", "45", "--monitor", "2", "--max-dim", "400")
         expected = (800 + to_pixel(123, 356, 800), to_pixel(45, 400, 900))
         motions = [e for e in probe.events() if e[0] == MOTION]
         assert motions and motions[-1][1:3] == expected, (motions, expected)
         pointer = json.loads(desktop("info", "--max-dim", "400").stdout)["pointer"]
         assert pointer == {"monitor": 2, "x": 123, "y": 45}, pointer
+        assert probe.pointer() == (700, 700, 0) and len(probe.remote_pointers()) == 1, probe.pointer()
 
         # 4. Double middle click with Ctrl.
         desktop("click", "10", "10", "middle", "--count", "2", "--mods", "Ctrl", "--monitor", "1")
@@ -321,6 +404,10 @@ def main():
         desktop("scroll", "0", "-3")
         presses = [e[4] for e in probe.events() if e[0] == BUTTON_PRESS]
         assert presses == [4, 4, 4], presses
+
+        # The remote pointer is taken away some time after the last command.
+        assert probe.pointer() == (700, 700, 0), probe.pointer()
+        probe.no_remote_pointer(6)
 
         # 7-8. Keys with modifiers and named keys.
         desktop("key", "Ctrl+Shift+t")
@@ -344,6 +431,61 @@ def main():
             probe.own_clipboard(b"xyz", getter)
             output, errors = getter.communicate(timeout=5)
         assert getter.returncode == 0 and output == b"xyz", (getter.returncode, output, errors)
+
+        # A person in control: their name beside a second pointer, drags, scrolling and typing.
+        control = Control(socket_path, b"studio")
+        probe.events()
+        control.pointer(3, 200, 200)
+        control.pointer(4, 200, 200)
+        control.pointer(3, 260, 240)
+        events = probe.events()
+        assert (BUTTON_PRESS, 200, 200) in [e[:3] for e in events], events
+        assert events[-1][:3] == (MOTION, 260, 240) and events[-1][3] & 0x100, events
+        assert probe.pointer() == (700, 700, 0), probe.pointer()
+        control.scroll(0, 2)
+        assert [e[1:3] + e[4:] for e in probe.events() if e[0] == BUTTON_PRESS] == [(260, 240, 5)] * 2
+        control.key(True, "x")
+        control.key(False, "x")
+        assert [e[2] for e in probe.events() if e[0] == KEY_PRESS] == [ord("x")]
+        shot = desktop("capture", "--format", "png", "--max-dim", "0", "--monitor", "1", "--no-cursor").stdout
+        width, height, rows = png_pixels(shot)
+        accent = bytes.fromhex("7cebc6")
+        points = [(x, y) for y in range(230, 300) for x in range(250, 400) if rows[y][3 * x:3 * x + 3] == accent]
+        assert len(points) > 300, "no name beside the pointer"
+        left, top = min(x for x, _ in points), min(y for _, y in points)
+        assert 270 <= left <= 278 and 250 <= top <= 259, (left, top)
+        assert any(rows[y][3 * x:3 * x + 3] == bytes.fromhex("0b1415") for y in range(top, top + 20)
+                   for x in range(left, left + 60)), "no dark text"
+
+        # Leaving releases the button and removes the pointer and the name.
+        control.socket.close()
+        assert BUTTON_RELEASE in [e[0] for e in probe.events()]
+        probe.no_remote_pointer(1)
+        rows = png_pixels(desktop("capture", "--format", "png", "--max-dim", "0", "--monitor", "1",
+                                  "--no-cursor").stdout)[2]
+        assert rows[points[0][1]][3 * points[0][0]:3 * points[0][0] + 3] == LEFT.to_bytes(3, "big")
+
+        # Eco's own windows take neither clicks nor keys from outside.
+        own = probe.eco_window(tray.pid, 100, 600, 80, 60)
+        refused = cli("desktop", "click", "120", "620", "--max-dim", "0", "--monitor", "1", env=env, check=False)
+        assert refused.returncode == 125 and b"Eco's own windows" in refused.stderr, refused.stderr
+        probe.x.XSetInputFocus(probe.display, own, 2, 0)
+        probe.x.XSync(probe.display, 0)
+        refused = cli("desktop", "type", "yes", env=env, check=False)
+        assert refused.returncode == 125 and b"Eco's own windows" in refused.stderr, refused.stderr
+        control = Control(socket_path, b"studio")
+        control.pointer(4, 120, 620)
+        control.pointer(5, 120, 620)
+        control.key(True, "y")
+        control.key(False, "y")
+        assert not {BUTTON_PRESS, KEY_PRESS} & {e[0] for e in probe.events()}
+        control.pointer(4, 400, 620)
+        control.pointer(5, 400, 620)
+        assert [e[1:3] for e in probe.events() if e[0] == BUTTON_PRESS] == [(400, 620)]
+        control.socket.close()
+        probe.x.XDestroyWindow(probe.display, own)
+        probe.x.XSetInputFocus(probe.display, probe.window, 2, 0)
+        probe.x.XSync(probe.display, 0)
 
         # Drive the second monitor from an MCP screenshot and verify actual X11 events.
         with tools(env) as agent:
@@ -369,8 +511,22 @@ def main():
         assert stale.returncode == 125 and b"desktop layout changed" in stale.stderr, stale.stderr
         assert len(json.loads(desktop("info").stdout)["monitors"]) == 1
 
+        # The second pointer goes with the helper, even one that is killed.
+        desktop("move", "1", "1")
+        assert probe.remote_pointers()
+        helper.kill()
+        helper.wait(5)
+        probe.no_remote_pointer(5)
+        helper = subprocess.Popen([base / "eco-desktop", base / "again"], env=x11_env, stderr=subprocess.PIPE)
+        while not (base / "again").exists():
+            assert helper.poll() is None, helper.stderr.read()
+            time.sleep(0.02)
+        control = Control(base / "again", b"studio")
+        control.pointer(3, 10, 10)
+        assert probe.remote_pointers()
         helper.terminate()
         assert helper.wait(5) == 0, helper.stderr.read()
+        probe.no_remote_pointer(1)
     print("Desktop X11 helper: monitors, capture, pointer, keys, typing, clipboard and layout checks passed")
 
 

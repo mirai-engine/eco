@@ -45,6 +45,8 @@ Connection :: struct {
     encoder: rawptr,
     video: Video_History,
     control: bool,
+    label: [dw.DESKTOP_LABEL_MAX]byte,
+    label_len: int,
     held: [64]Held_Key,
     buttons: bit_set[dw.Button],
 }
@@ -57,8 +59,10 @@ Helper :: struct {
     info: dw.Info,
     // Native capture, scaled copy and encoded image, reused between captures.
     rgb, scaled, encoded: [dynamic]byte,
-    held_buttons: bit_set[dw.Button],
     held_mods: u8,
+    pointer: Pointer,
+    pointer_used: time.Tick,
+    controlled: bool,
 }
 
 fail :: proc(message: string, args: ..any) -> ! {
@@ -69,6 +73,9 @@ fail :: proc(message: string, args: ..any) -> ! {
 
 main :: proc() {
     args := os.args[1:]
+    when ODIN_OS == .Linux {
+        if len(args) == 2 && args[0] == REMOVE_POINTER { watch_pointer(args[1]); return }
+    }
     backend_name := os.get_env("ECO_DESKTOP_BACKEND", context.temp_allocator)
     if len(args) == 3 && args[0] == "--backend" {
         backend_name, args = args[1], args[2:]
@@ -97,7 +104,11 @@ serve :: proc(helper: ^Helper, listener: c.int) {
     for &connection in connections { connection.fd = -1 }
     for eco_stopping() == 0 {
         free_all(context.temp_allocator)
-        if helper.ready { backend_pump(&helper.backend) }
+        timeout := backend_timeout()
+        if helper.ready {
+            backend_pump(&helper.backend)
+            timeout = pump_pointer(helper, connections[:], timeout)
+        }
         fds: [CONNECTIONS_MAX+2]c.int
         events: [CONNECTIONS_MAX+2]c.int
         slots: [CONNECTIONS_MAX+2]int
@@ -116,7 +127,7 @@ serve :: proc(helper: ^Helper, listener: c.int) {
                 count += 1
             }
         }
-        if eco_poll(&fds[0], &events[0], c.int(count), backend_timeout()) < 0 { continue }
+        if eco_poll(&fds[0], &events[0], c.int(count), timeout) < 0 { continue }
         if events[0] & POLL_READ != 0 {
             for {
                 fd := eco_accept_local(listener)
@@ -246,8 +257,9 @@ handle_request :: proc(helper: ^Helper, connection: ^Connection, request: []byte
         if error := video_request(helper, connection, request, out); error != "" { respond_error(out, error) }
         return
     }
-    if action == .Control && !connection.control && dw.validate(.Control, request) == "" {
+    if label, ok := dw.control_label(request); ok && !connection.control {
         connection.control = true
+        connection.label_len = copy(connection.label[:], label)
         respond(out, true)
         return
     }
@@ -282,7 +294,7 @@ handle_request :: proc(helper: ^Helper, connection: ^Connection, request: []byte
         pointer, _ := dw.decode_pointer(request)
         error = pointer_action(helper, pointer)
     case .Type:
-        error = backend_type(&helper.backend, string(request[2:]))
+        if error = key_refused(helper); error == "" { error = backend_type(&helper.backend, string(request[2:])) }
     case .Key:
         keys: [dw.DESKTOP_KEYS_MAX]dw.Key
         count, _ := dw.decode_keys(request, keys[:])
@@ -323,7 +335,7 @@ refresh_info :: proc(helper: ^Helper) -> string {
     }
     if primary < 0 { info.monitors[0].primary = true }
     info.layout = dw.layout_serial(info.monitors[:info.count])
-    x, y, known := backend_pointer_position(&helper.backend)
+    x, y, known := pointer_position(helper)
     if known {
         for monitor in info.monitors[:info.count] {
             if x >= monitor.x && y >= monitor.y && x < monitor.x+monitor.width && y < monitor.y+monitor.height {
@@ -357,91 +369,13 @@ capture_image :: proc(helper: ^Helper, capture: dw.Capture, meta: []byte) -> ([]
     return image, ""
 }
 
-// Input coordinates of the image point of a pointer request, after the layout check.
-Target :: struct {
-    x, y, x2, y2: int,
-}
-
-pointer_target :: proc(helper: ^Helper, pointer: dw.Pointer) -> (target: Target, error: string) {
-    if error = refresh_info(helper); error != "" { return }
-    if pointer.layout != 0 && pointer.layout != helper.info.layout { return {}, dw.LAYOUT_CHANGED }
-    monitor: ^dw.Monitor
-    if monitor, error = dw.find_monitor(&helper.info, pointer.monitor); error != "" { return }
-    points := [2][2]int{{pointer.x, pointer.y}, {pointer.x2, pointer.y2}}
-    out: [2][2]int
-    for point, i in points {
-        if i == 1 && pointer.action != .Drag { break }
-        px, py: int
-        if px, py, error = dw.point_to_pixel(monitor, pointer.max_dim, point[0], point[1]); error != "" { return }
-        out[i] = {dw.pixel_to_input(px, monitor.pixel_width, monitor.x, monitor.width),
-                  dw.pixel_to_input(py, monitor.pixel_height, monitor.y, monitor.height)}
-    }
-    return {out[0][0], out[0][1], out[1][0], out[1][1]}, ""
-}
-
-MOD_ORDER :: [4]u8{dw.MOD_SHIFT, dw.MOD_CTRL, dw.MOD_ALT, dw.MOD_META}
-
-set_mods :: proc(helper: ^Helper, mods: u8, down: bool) -> string {
-    order := MOD_ORDER
-    for i in 0..<4 {
-        bit := order[i] if down else order[3-i]
-        if mods & bit == 0 { continue }
-        if error := backend_modifier(&helper.backend, bit, down); error != "" { return error }
-        if down { helper.held_mods |= bit } else { helper.held_mods &~= bit }
-    }
-    return ""
-}
-
-set_button :: proc(helper: ^Helper, button: dw.Button, down: bool) -> string {
-    if error := backend_button(&helper.backend, button, down); error != "" { return error }
-    if down { helper.held_buttons += {button} } else { helper.held_buttons -= {button} }
-    return ""
-}
-
-pointer_action :: proc(helper: ^Helper, pointer: dw.Pointer) -> string {
-    target: Target
-    if pointer.has_point {
-        error: string
-        if target, error = pointer_target(helper, pointer); error != "" { return error }
-        if error = backend_move(&helper.backend, target.x, target.y); error != "" { return error }
-    } else if pointer.layout != 0 {
-        if error := refresh_info(helper); error != "" { return error }
-        if pointer.layout != helper.info.layout { return dw.LAYOUT_CHANGED }
-    }
-    defer backend_flush(&helper.backend)
-    if error := set_mods(helper, pointer.mods, true); error != "" { return error }
-    error: string
-    #partial switch pointer.action {
-    case .Mouse_Down: error = set_button(helper, pointer.button, true)
-    case .Mouse_Up: error = set_button(helper, pointer.button, false)
-    case .Click:
-        for _ in 0..<pointer.count {
-            if error = set_button(helper, pointer.button, true); error != "" { break }
-            if error = set_button(helper, pointer.button, false); error != "" { break }
-        }
-    case .Drag:
-        if error = set_button(helper, pointer.button, true); error != "" { break }
-        for step in 1..=dw.DESKTOP_DRAG_STEPS {
-            backend_flush(&helper.backend)
-            time.sleep(150*time.Millisecond/dw.DESKTOP_DRAG_STEPS)
-            x := target.x + (target.x2-target.x)*step/dw.DESKTOP_DRAG_STEPS
-            y := target.y + (target.y2-target.y)*step/dw.DESKTOP_DRAG_STEPS
-            if error = backend_move(&helper.backend, x, y); error != "" { break }
-        }
-        if release := set_button(helper, pointer.button, false); error == "" { error = release }
-    case .Scroll:
-        error = backend_scroll(&helper.backend, pointer.x2, pointer.y2)
-    }
-    if release := set_mods(helper, pointer.mods, false); error == "" { error = release }
-    return error
-}
-
 press_keys :: proc(helper: ^Helper, keys: []dw.Key) -> string {
     resolved: [dw.DESKTOP_KEYS_MAX]Resolved_Key
     for key, i in keys {
         error: string
         if resolved[i], error = backend_resolve_key(&helper.backend, key); error != "" { return error }
     }
+    if error := key_refused(helper); error != "" { return error }
     defer backend_flush(&helper.backend)
     for key, i in keys {
         if error := set_mods(helper, key.mods, true); error != "" { return error }
@@ -453,8 +387,9 @@ press_keys :: proc(helper: ^Helper, keys: []dw.Key) -> string {
 }
 
 release_held :: proc(helper: ^Helper) {
-    for button in helper.held_buttons { _ = backend_button(&helper.backend, button, false) }
+    steps: [POINTER_STEPS]Pointer_Step
+    _ = run_steps(helper, steps[:eco_pointer_release(&helper.pointer, &steps[0])])
     _ = set_mods(helper, helper.held_mods, false)
-    helper.held_buttons, helper.held_mods = {}, 0
+    helper.held_mods = 0
     backend_flush(&helper.backend)
 }

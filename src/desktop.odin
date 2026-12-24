@@ -70,6 +70,14 @@ allow_desktop :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body
     return true
 }
 
+client_label :: proc(server: ^Server, key: [32]byte) -> string {
+    entries, _ := trust_load(server.clients)
+    for &entry in entries {
+        if entry.key == key { return trust_label(&entry) }
+    }
+    return ""
+}
+
 open_desktop :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body: []byte) {
     if !allow_desktop(server, stream, call, body) { return }
     if error := dw.validate(dw.Call(call.op), body); error != "" {
@@ -94,6 +102,13 @@ open_desktop :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body:
     #partial switch call.op {
     case .Desktop_Control:
         desktop.control = true
+        // The helper shows the owner's name for this device, never one that the device sends.
+        label := client_label(server, stream.link.client_key)
+        delete(desktop.request)
+        desktop.request = make([]byte, 4+2+len(label))
+        put_u32(desktop.request, u32(2+len(label)))
+        desktop.request[4], desktop.request[5] = dw.DESKTOP_VERSION, byte(dw.Action.Control)
+        copy(desktop.request[6:], label)
     case .Desktop_Capture, .Desktop_Stream:
         if video {
             desktop.codec = dw.stream_codec(body)

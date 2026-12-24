@@ -1,6 +1,8 @@
 #ifndef ECO_DESKTOP_IPC_H
 #define ECO_DESKTOP_IPC_H
 
+#include "desktop_pointer.h"
+
 // Desktop protocol v2. Literal numbers only, so Swift imports them; desktop_test.py checks that
 // they match src/desktop_wire/wire.odin.
 #define DESKTOP_VERSION 2
@@ -25,6 +27,7 @@
 #define DESKTOP_META_SIZE 28
 #define DESKTOP_INFO_HEADER 12
 #define DESKTOP_MONITOR_HEADER 19
+#define DESKTOP_LABEL_MAX 64
 #define DESKTOP_REQUEST_MAX 131074
 #define DESKTOP_RESPONSE_MAX 16777245
 #define DESKTOP_DRAG_STEPS 12
