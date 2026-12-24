@@ -391,11 +391,12 @@ private final class VideoFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unch
         let (iw, ih) = fit(monitor.pixelWidth, monitor.pixelHeight, get16(r, 2))
         let w = iw & ~1, h = ih & ~1
         guard w >= 16, h >= 16 else { throw DesktopError.invalid }
+        let pointer = Overlay.shared.id()
         let available = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         guard let display = available.displays.first(where: { $0.displayID == monitor.display }) else {
             throw DesktopError.layoutChanged
         }
-        let filter = SCContentFilter(display: display, excludingWindows: Overlay.shared.windows(in: available))
+        let filter = SCContentFilter(display: display, excludingWindows: available.windows.filter { $0.windowID == pointer })
         let settings = SCStreamConfiguration()
         settings.width = w
         settings.height = h
@@ -516,11 +517,12 @@ private actor Screen {
         if cachedDisplay == monitor.display, cachedBounds == bounds, let cachedFilter {
             filter = cachedFilter
         } else {
+            let pointer = Overlay.shared.id()
             let available = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             guard let display = available.displays.first(where: { $0.displayID == monitor.display }) else {
                 throw DesktopError("the display is unavailable")
             }
-            filter = SCContentFilter(display: display, excludingWindows: Overlay.shared.windows(in: available))
+            filter = SCContentFilter(display: display, excludingWindows: available.windows.filter { $0.windowID == pointer })
             cachedDisplay = monitor.display
             cachedBounds = bounds
             cachedFilter = filter
@@ -668,10 +670,11 @@ private final class Overlay: @unchecked Sendable {
 
     var number: Int { window?.windowNumber ?? 0 }
 
-    func windows(in content: SCShareableContent) -> [SCWindow] {
+    // Ask before listing the windows: the list only has those that exist by then.
+    func id() -> CGWindowID {
         var id = 0
         onMain { id = open().windowNumber }
-        return content.windows.filter { Int($0.windowID) == id }
+        return CGWindowID(max(0, id))
     }
 
     static func picture(_ name: String, scale: Double) -> CGImage? {
