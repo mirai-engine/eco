@@ -21,6 +21,7 @@ when ODIN_OS == .Darwin {
         eco_mac_settings :: proc "c" (page: i32) ---
         eco_mac_panel :: proc "c" () -> rawptr ---
         eco_mac_front :: proc "c" (panel: rawptr) ---
+        eco_mac_shadow :: proc "c" (panel: rawptr) ---
     }
 }
 
@@ -40,6 +41,7 @@ App :: struct {
     server, helper: ^s.Process,
     wanted: bool, // the server has to start
     trouble: string, // why it does not run
+    trouble_address: bool, // another address would solve it
     broken: string, // a file that Eco cannot read
     hosts: []eco.Host,
     policy: eco.Sharing,
@@ -61,13 +63,16 @@ App :: struct {
     notice_until: u64,
     page: Page,
     device: string, // the one on the page
-    note, note_device: string, // how the last request to it ended
+    note, note_device, note_name: string, // how the last request to it ended, and what it was for when its row says it
     menu: Menu,
-    menu_first: int,
+    menu_first, menu_at: int,
     confirm: Confirm,
     confirm_name: string,
+    confirm_since: u64, // until it takes clicks
+    copied: string,
+    copied_until: u64,
     naming_folder: bool,
-    folder_name, browse_for, browse_name: string,
+    folder_name, browse_for, browse_name, browse_ask: string,
     result, address, alias, invite_input: string,
     pair_mode: int,
     // An invite being made, the last one made and those that nobody used yet.
@@ -78,6 +83,7 @@ App :: struct {
     advanced: bool,
     draft_address, draft_path, draft_terminal, draft_relay: string,
     t3: []T3_Entry,
+    t3_here: bool, // T3 Code is on this computer
     // The request on the screen and who is using it.
     popup: Pane,
     popup_ticket, answered: string,
@@ -165,7 +171,7 @@ scale_window :: proc(a: ^App) {
     previous := a.window_scale
     if !measure(a) || a.window_scale == previous { return }
     ratio := a.window_scale/max(1, previous)
-    _ = s.SetWindowMinimumSize(a.window, i32(700*a.window_scale), i32(460*a.window_scale))
+    _ = s.SetWindowMinimumSize(a.window, i32(460*a.window_scale), i32(340*a.window_scale))
     if ratio != 1 { _ = s.SetWindowSize(a.window, i32(f32(a.width)*a.window_scale*ratio), i32(f32(a.height)*a.window_scale*ratio)) }
     a.dirty = true
 }
@@ -212,6 +218,8 @@ handle :: proc(a: ^App, e: ^s.Event) {
     case .MOUSE_BUTTON_DOWN:
         if e.button.button != 1 { return }
         p, marker := pane_of(a, e.button.windowID)
+        // The second click of a double one is not an answer.
+        if p == &a.pane && a.confirm != .None && a.confirm_since != 0 { return }
         hit, found := hit_at(p, int(e.button.x/p.window_scale), int(e.button.y/p.window_scale))
         a.dirty = true
         if p == &a.pane {
@@ -250,7 +258,7 @@ handle :: proc(a: ^App, e: ^s.Event) {
 
 load_data :: proc(a: ^App) {
     if a.visible { a.login, _ = eco.autostart("status") }
-    a.t3 = load_t3(a.home)
+    a.t3, a.t3_here = load_t3(a.home), t3_installed()
     broken := ""
     pins: []eco.Trust_Entry
     ok: bool
@@ -305,6 +313,8 @@ run :: proc(a: ^App) {
     for !a.quit && eco.eco_stopping() == 0 {
         now := s.GetTicks()
         if a.message != "" && now >= a.notice_until { notice(a, "") }
+        if a.copied != "" && now >= a.copied_until { replace(&a.copied, ""); a.dirty = true }
+        if a.confirm_since != 0 && now >= a.confirm_since+CLICK_GUARD { a.confirm_since, a.dirty = 0, true }
         when ODIN_OS == .Linux {
             action := eco_sni_poll(a.icon.item)
             if action > 0 { quick(a, int(action)) }
@@ -408,7 +418,7 @@ main :: proc() {
     defer t.Quit()
     when ODIN_OS == .Darwin { eco_mac_started() }
     eco.eco_install_signals()
-    if !s.CreateWindowAndRenderer("Eco", 820, 680, {.HIDDEN, .RESIZABLE, .HIGH_PIXEL_DENSITY},
+    if !s.CreateWindowAndRenderer("Eco", 600, 500, {.HIDDEN, .RESIZABLE, .HIGH_PIXEL_DENSITY},
                                   &a.window, &a.renderer) { fatal("Eco cannot open a window here.") }
     defer close_pane(&a.pane)
     if !open_pane(&a.pane) || !init_icon(&a) { fatal("Eco cannot find a font for its window.") }

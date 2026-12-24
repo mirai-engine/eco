@@ -180,11 +180,11 @@ def main():
         assert menu["Open the screen of"][1][0][1]["label"] == "lab"
         # The window is in the middle, and a request at the right of it.
         page, card, primary, popup, pill = 0x0b1415, 0x122022, 0x7cebc6, 0x143630, 0x28524a
-        left, top = (2000-820)//2, (700-680)//2
-        shown = lambda: ui.find(page, left+200, top+600, left+230, top+630)
+        left, top = (2000-600)//2, (700-500)//2
+        shown = lambda: ui.find(page, left+200, top+460, left+230, top+490)
         watcher.call(ITEM, "Activate", "(ii)", 0, 0)
         wait(shown)
-        ui.click(left+300, top+600)  # Give the newly mapped window the focus.
+        ui.click(left+300, top+460)  # Give the newly mapped window the focus.
         ui.type("\x1b")
         wait(lambda: not shown())
         subprocess.run([TRAY], env=env, check=True, timeout=3)
@@ -221,18 +221,20 @@ def main():
         assert f"once\t{key}\t--watch" in eco("control", "status")
         assert f"peer\t{key}\tguest\tnone" in eco("access", "list")
 
-        # The page of the device: the second one of the list.
-        ui.click(left+300, top+66+8+4+56+28)
-        control = (left+820-42-30, top+66+4+28)
-        wait(lambda: ui.pixel(left+820-34, control[1]) & 0xffffff == card)
+        # The page of the device: the second one of the list, under the heading of the icons.
+        ui.click(left+300, top+48+4+20+3+40+20)
+        rows = top+48+26+3+20
+        control = (left+600-60, rows)
+        wait(lambda: ui.pixel(left+600-22, control[1]) & 0xffffff == card)
         ui.click(*control)
         wait(lambda: f"peer\t{key}\tguest\tcontrol" in eco("access", "list"))
         wait(lambda: (home/"desktop.sock").exists())
         wait(lambda: ui.find(pill, control[0]-20, control[1]-12, control[0]+20, control[1]+12))
-        full = (left+820-60, top+66+4+3*56+28)
-        ui.click(*full)
+        ui.click(left+600-44, rows+3*40)
         wait(lambda: f"peer\t{key}\tfull\tcontrol" in eco("access", "list"))
-        ui.click(*full)
+        # Full access hides the screen and the folders.
+        wait(lambda: ui.pixel(left+600-22, rows+3*40) & 0xffffff == page)
+        ui.click(left+600-44, rows+40)
         wait(lambda: f"peer\t{key}\tguest\tcontrol" in eco("access", "list"))
 
         children = Path(f"/proc/{tray.pid}/task/{tray.pid}/children").read_text().split()

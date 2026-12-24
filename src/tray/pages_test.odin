@@ -13,14 +13,14 @@ import eco ".."
 
 @(test)
 offers :: proc(t: ^testing.T) {
-    o := Offer{agents = 15, life = 1}
+    o := Offer{agents = 7 | LIMITS, life = 1}
     g, ok := offer_grant(&o)
     testing.expect(t, ok && g == {kind = .Agents, what = "codex,claude,agy"})
     o.agents = 1<<1
     g, ok = offer_grant(&o)
     testing.expect(t, ok && g == {kind = .Agents, what = "claude", no_usage = true})
     testing.expect_value(t, invite_summary(g), "Claude Code")
-    o.agents = 1<<OFFER_LIMITS
+    o.agents = LIMITS
     _, ok = offer_grant(&o)
     testing.expect(t, !ok, "no agent")
     o.kind = .Share
@@ -30,8 +30,8 @@ offers :: proc(t: ^testing.T) {
     g, ok = offer_grant(&o)
     testing.expect(t, ok && g == {kind = .Share, what = "docs", mask = eco.CAP_READ|eco.CAP_WRITE|eco.CAP_RUN})
     testing.expect_value(t, invite_summary(g), "docs, edit and run")
-    // The network and the GPU are for programs, and off until the owner turns them on.
-    o.extras = eco.CAP_NET
+    // The network is for programs, and off until the owner turns it on.
+    o.network = true
     g, _ = offer_grant(&o)
     testing.expect_value(t, g.mask, eco.WORKSPACE_RIGHTS|eco.CAP_NET)
     o.rights = 1
@@ -41,7 +41,7 @@ offers :: proc(t: ^testing.T) {
     g, ok = offer_grant(&o)
     testing.expect(t, ok && g == {kind = .Workspace, mask = eco.WORKSPACE_RIGHTS|eco.CAP_NET})
     testing.expect_value(t, invite_summary(g), "A new empty folder")
-    o.extras = 0
+    o.network = false
     g, _ = offer_grant(&o)
     testing.expect_value(t, g.mask, eco.WORKSPACE_RIGHTS)
     o.kind = .Full
@@ -72,7 +72,7 @@ open_bench :: proc(b: ^Bench, t: ^testing.T, base, name: string) -> bool {
     b.app = new(App)
     a := b.app
     a.home, a.visible, a.agent_mask = b.home, true, 7
-    if !init_config(a) || !s.CreateWindowAndRenderer("Eco", 820, 680, {.HIDDEN}, &a.window, &a.renderer) { return false }
+    if !init_config(a) || !s.CreateWindowAndRenderer("Eco", 600, 500, {.HIDDEN}, &a.window, &a.renderer) { return false }
     if !open_pane(&a.pane) || !measure(&a.pane) || !init_icon(a) { return false }
     open_floating(a)
     return a.marker_ok && a.popup.window != nil
@@ -128,7 +128,7 @@ press :: proc(b: ^Bench, kind: Action, index := 0, key := "", value := "", loc :
         step(b)
         for hit in a.hits {
             i := hit.intent
-            if i.kind == kind && i.index == index && (key == "" || i.key == key) && (value == "" || i.value == value) { dispatch(a, i); step(b); return true }
+            if i.kind == kind && i.index == index && (key == "" || i.key == key) && (value == "" || i.value == value) { dispatch(a, i); step(b); a.confirm_since = 0; return true }
         }
         if a.scroll >= a.bottom { break }
     }
@@ -162,7 +162,7 @@ open_folder :: proc(t_: ^testing.T, name: string) -> (base: string, ok: bool) {
     e: os.Error
     base, e = os.make_directory_temp("/tmp" when ODIN_OS != .Windows else "", name, context.allocator)
     if !testing.expect(t_, e == nil) { return }
-    for name in ([]string{"ECO_KEY", "ECO_POLICY", "ECO_RELAY", "ECO_RELAY_PEER", "ECO_CONTROL_SOCKET", "ECO_PEER"}) { _ = os.unset_env(name) }
+    for name in ([]string{"ECO_KEY", "ECO_POLICY", "ECO_RELAY", "ECO_RELAY_PEER", "ECO_CONTROL_SOCKET", "ECO_PEER", "T3CODE_HOME"}) { _ = os.unset_env(name) }
     _ = s.SetHint(s.HINT_VIDEO_DRIVER, "dummy")
     _ = s.SetHint(s.HINT_RENDER_DRIVER, "software")
     testing.expect(t_, s.Init({.VIDEO}) && t.Init(), string(s.GetError()))
@@ -229,6 +229,9 @@ a_friend_joins_with_one_paste :: proc(t_: ^testing.T) {
     testing.expectf(t_, friend.app.page == .Device && page_host(friend.app) == "casa", "%q %q", friend.app.message, friend.app.result)
     set_remote(friend.app, "casa", "--agents\tcodex,claude\t\n", "", true, max(u64))
     step(&friend)
+    testing.expect(t_, shown(friend.app, .Copy) && !shown(friend.app, .T3Add), "without T3 Code there is the command")
+    _ = os.make_directory_all(fmt.tprintf("%s/.t3/userdata", friend.home))
+    step(&friend)
     testing.expect(t_, shown(friend.app, .T3Add), "one press adds the accounts to T3 Code")
 
     step(&owner)
@@ -237,7 +240,7 @@ a_friend_joins_with_one_paste :: proc(t_: ^testing.T) {
     key := strings.clone(owner.app.devices[0].key, context.temp_allocator)
     testing.expect_value(t_, owner.app.devices[0].name, "tomas")
     grant := device_access(owner.app, key).agents
-    testing.expect(t_, grant.providers == "codex,claude" && grant.share == "" && !grant.no_usage)
+    testing.expect(t_, grant.providers == "codex,claude" && grant.share == "" && grant.no_usage)
 
     // The accounts are one switch, and each provider a choice under it.
     press(&owner, .Device, key = key)
@@ -247,12 +250,13 @@ a_friend_joins_with_one_paste :: proc(t_: ^testing.T) {
     testing.expect(t_, device_access(owner.app, key).agents == {} && !shown(owner.app, .Provider))
     press(&owner, .Accounts, 1)
     testing.expect_value(t_, device_access(owner.app, key).agents.providers, eco.AGENT_PROVIDERS)
+    testing.expect(t_, device_access(owner.app, key).agents.no_usage, "the limits are shared only when the owner says so")
 
     // An empty folder of its own. It goes with its files.
     press(&owner, .Page)
     press(&owner, .Page, int(Page.Invite))
     press(&owner, .OfferKind, 1)
-    press(&owner, .OfferExtra, int(eco.CAP_NET))
+    press(&owner, .OfferNetwork)
     press(&owner, .CreateInvite)
     testing.expect_value(t_, open_invites(owner.app), 1)
     enter(&friend)
@@ -275,11 +279,14 @@ a_friend_joins_with_one_paste :: proc(t_: ^testing.T) {
     step(&owner)
     testing.expect(t_, !os.exists(folder) && len(owner.app.policy.shares) == 0)
 
-    // The coordinator is set in the settings.
+    // The coordinator is set in the settings, one press away from where it is missed.
     press(&owner, .Page)
     press(&owner, .Page, int(Page.Settings))
     testing.expect(t_, !shown(owner.app, .Save))
-    press(&owner, .Advanced)
+    press(&owner, .Page)
+    press(&owner, .Page, int(Page.Pair))
+    press(&owner, .Page, int(Page.Settings))
+    testing.expect(t_, shown(owner.app, .Save) && owner.app.focus == &owner.app.draft_relay)
     replace(&owner.app.draft_relay, "nonsense")
     press(&owner, .Save)
     testing.expect(t_, owner.app.message != "" && owner.app.server != nil)
@@ -327,7 +334,7 @@ what_a_device_may_do :: proc(t_: ^testing.T) {
     press(&b, .Folder, 1)
     testing.expect(t_, device_access(a, KEY).folders[0].mask == eco.CAP_READ|eco.CAP_WRITE && !shown(a, .Network))
 
-    // Full access leaves the rest as it was, without clicks.
+    // Full access hides the rest and leaves it as it was.
     press(&b, .Full, 1)
     testing.expect(t_, device_access(a, KEY).full && !shown(a, .Screen) && !shown(a, .Folder))
     press(&b, .Full, 0)
@@ -344,6 +351,29 @@ what_a_device_may_do :: proc(t_: ^testing.T) {
     step(&b)
     testing.expect(t_, shown(a, .Retry) && !shown(a, .View))
 
+    // A refusal is in the row that was asked, and a folder keeps a row for it.
+    set_remote(a, "studio", "work\trwx\n", "", true, max(u64))
+    tell(a, "studio", SAID_NO, "music")
+    step(&b)
+    again := false
+    for hit in a.hits { again ||= hit.intent == {kind = .Ask, key = a.devices[0].host, value = a.note_name} }
+    testing.expect(t_, again && shown(a, .Copy))
+    // Its agents ask for a folder, which is given with the same press.
+    press(&b, .Ask, value = ASK_AGENTS)
+    testing.expect(t_, a.menu == .Agents && shown(a, .AskAgents) && len(device_access(a, KEY).folders) == 0)
+    press(&b, .AskAgents, value = "My-photos")
+    testing.expect(t_, asked(a, "studio", ASK_AGENTS) && len(device_access(a, KEY).folders) == 1)
+    press(&b, .CancelAsk)
+    // Or for one that was never shared, chosen in the dialog of the system.
+    projects := fmt.tprintf("%s/projects", base)
+    _ = os.make_directory(projects, {.Read_User, .Write_User, .Execute_User})
+    replace(&a.browse_for, KEY)
+    replace(&a.browse_ask, "studio")
+    folder_chosen(a, projects)
+    step(&b)
+    testing.expect(t_, asked(a, "studio", ASK_AGENTS) && len(device_access(a, KEY).folders) == 2)
+    press(&b, .CancelAsk)
+
     // A file that Eco cannot read. The devices stay and can ask again.
     policy := eco.policy_path()
     testing.expect(t_, os.write_entire_file(policy, "old\n", {.Read_User, .Write_User}) == nil)
@@ -359,8 +389,12 @@ what_a_device_may_do :: proc(t_: ^testing.T) {
     for entry in entries { kept ||= strings.has_prefix(entry.name, "policy.conf.old-") }
     testing.expect(t_, kept)
 
-    // Remove takes both directions away.
+    // Remove takes both directions away. The second click of a double one does nothing.
     press(&b, .Confirm, int(Confirm.Forget))
+    a.confirm_since = s.GetTicks()
+    step(&b)
+    testing.expect(t_, a.confirm == .Forget && !shown(a, .Forget) && !shown(a, .Cancel))
+    a.confirm_since = 0
     press(&b, .Forget)
     testing.expect(t_, a.page == .Devices && len(a.devices) == 1 && a.devices[0].name == "office")
 }
@@ -388,10 +422,21 @@ what_floats :: proc(t_: ^testing.T) {
     other :: "ab"+KEY[2:]
     status(a, "running\tRun\nscreen\t"+KEY+"\tmac\tcontrol\tonce\nscreen\t"+other+"\tana\twatch\talways\n", now+1000)
     testing.expect(t_, !a.popup.shown && a.markers[0].shown && a.markers[1].shown && a.markers[1].row.label == "ana")
-    testing.expect(t_, len(a.markers[0].hits) == 3 && a.markers[0].hits[0].intent == {kind = .Screen, key = a.markers[0].key})
+    testing.expect(t_, len(a.markers[0].hits) == 1 && a.markers[0].hits[0].intent == {kind = .Manage, key = a.markers[0].key})
     // One leaves, and the other stays where it was.
     status(a, "running\tRun\nscreen\t"+other+"\tana\twatch\talways\n", now+2000)
     testing.expect(t_, !a.markers[0].shown && a.markers[1].shown && a.markers[1].key == other && a.marker_ok)
     status(a, "running\tRun\n", now+3000)
     testing.expect(t_, !a.markers[1].shown)
+    // Clicks and pictures that take turns look like one session of control, while the device may control.
+    pub, _ := eco.parse_peer(KEY)
+    eco.set_peer(&a.policy, pub, false)
+    i := eco.peer_index(&a.policy, pub)
+    a.policy.peers[i].screen = .Control
+    status(a, "running\tRun\nscreen\t"+KEY+"\tmac\tcontrol\talways\n", now+4000)
+    status(a, "running\tRun\nscreen\t"+KEY+"\tmac\twatch\talways\n", now+5000)
+    testing.expect(t_, a.markers[0].row.control)
+    a.policy.peers[i].screen = .Watch
+    status(a, "running\tRun\nscreen\t"+KEY+"\tmac\twatch\talways\n", now+5100)
+    testing.expect(t_, !a.markers[0].row.control)
 }

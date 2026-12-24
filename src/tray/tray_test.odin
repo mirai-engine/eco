@@ -82,7 +82,8 @@ answers :: proc(t: ^testing.T) {
     testing.expect(t, ok && answer_command(&status, TICKET, .Once, 0) == "")
     status, ok = parse_status("running\tRead\nagents-request\t"+TICKET+"\t"+KEY+"\tmac\tmirai\nagents-once\t"+KEY+"\tmirai\tcodex,agy\tno-usage\n")
     testing.expect(t, ok && status.access.agents && status.agent_once[KEY].no_usage)
-    testing.expect_value(t, answer_command(&status, TICKET, .Once, 5), "allow-agents\t"+TICKET+"\tonce\tcodex,agy\tusage")
+    testing.expect_value(t, answer_command(&status, TICKET, .Once, 5), "allow-agents\t"+TICKET+"\tonce\tcodex,agy\tno-usage")
+    testing.expect_value(t, answer_command(&status, TICKET, .Always, 5|LIMITS), "allow-agents\t"+TICKET+"\talways\tcodex,agy\tusage")
     testing.expect_value(t, answer_command(&status, TICKET, .Once, 0), "")
     testing.expect_value(t, answer_command(&status, TICKET, .Deny, 0), "reject-agents\t"+TICKET)
 }
@@ -92,7 +93,7 @@ request_words :: proc(t: ^testing.T) {
     a := App{}
     a.devices = {{name = "esteban", key = KEY}}
     for part in ([][2]string{{"--control\tvc\t.", "esteban wants to control your screen"}, {"--watch\tv\t.", "esteban wants to watch your screen"},
-                             {"--pc\trwxtvgc\t.", "esteban wants full access to this computer"}, {"docs\trw\t/docs", "esteban wants to edit docs"},
+                             {"--pc\trwxtvgc\t.", "esteban wants full access: your screen, all files and a terminal"}, {"docs\trw\t/docs", "esteban wants to edit docs"},
                              {"docs\t\t", "esteban asks for a folder called docs"}}) {
         ok: bool
         a.status, ok = parse_status(fmt.tprintf("running\tRun\nrequest\t%s\t%s\tmac\t%s\n", TICKET, KEY, part[0]))
@@ -152,6 +153,7 @@ a_remote_click_gives_nothing :: proc(t: ^testing.T) {
     a.policy, _ = eco.parse_policy(eco.POLICY_HEADER)
     eco.set_peer(&a.policy, pub, false)
     a.policy.peers[0].screen = .Control
+    a.devices = {{name = "mac", key = KEY, host = "mac"}}
     append(&a.policy.shares, eco.Share{name = "work", path = "/work"})
     append(&a.policy.rules, eco.Rule{pub, "work", eco.CAP_READ|eco.CAP_WRITE})
     a.status, _ = parse_status("running\tRun\nscreen\t"+KEY+"\tmac\tcontrol\talways\n")
@@ -159,7 +161,7 @@ a_remote_click_gives_nothing :: proc(t: ^testing.T) {
     more := []Intent{
         {kind = .Answer, key = TICKET, index = int(Answer.Once)}, {kind = .Answer, key = TICKET, index = int(Answer.Always)},
         {kind = .Screen, key = other, index = 1}, {kind = .Full, key = KEY, index = 1}, {kind = .Folder, key = KEY, value = "work", index = 2},
-        {kind = .Network, key = KEY, value = "work"}, {kind = .AddFolder, key = KEY, value = "docs"}, {kind = .Browse, key = KEY},
+        {kind = .Network, key = KEY, value = "work"}, {kind = .AddFolder, key = KEY, value = "docs"}, {kind = .AskAgents, key = KEY, value = "docs"}, {kind = .Browse, key = KEY},
         {kind = .Accounts, key = KEY, index = 1}, {kind = .Provider, key = KEY}, {kind = .CreateInvite}, {kind = .CopyInvite},
         {kind = .Invitation, value = "lan"}, {kind = .Join}, {kind = .Pair}, {kind = .Save}}
     less := []Intent{
@@ -224,8 +226,8 @@ remote_permissions :: proc(t: ^testing.T) {
 @(test)
 plain_errors :: proc(t: ^testing.T) {
     for part in ([][2]string{
-        {"eco: remote: request declined", "casa said no."}, {"eco: remote: access request replaced by a newer one", ""},
-        {"eco: remote: access request expired", "Nobody answered on casa."}, {"", "casa did not answer."},
+        {"eco: remote: request declined", SAID_NO}, {"eco: remote: access request replaced by a newer one", ""},
+        {"eco: remote: access request expired", NO_ANSWER}, {"", "casa did not answer."},
         {"eco: no authenticated direct path to the server", "Cannot reach casa."}}) {
         testing.expect_value(t, plain_error(part[0], "casa"), part[1])
     }

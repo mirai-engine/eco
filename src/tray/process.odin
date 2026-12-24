@@ -105,7 +105,10 @@ stop_server :: proc(a: ^App) {
 }
 
 // Why nothing can connect here. It stays on the list until the server runs.
-trouble :: proc(a: ^App, text: string) { replace(&a.trouble, text); a.wanted, a.dirty = false, true }
+trouble :: proc(a: ^App, text: string, address := false) {
+    replace(&a.trouble, text)
+    a.trouble_address, a.wanted, a.dirty = address, false, true
+}
 
 start_server :: proc(a: ^App) {
     if a.server != nil || a.control.last != "" { a.wanted = false; replace(&a.trouble, ""); return }
@@ -219,6 +222,17 @@ load_t3 :: proc(home: string) -> []T3_Entry {
     return entries[:]
 }
 
+// Where "eco t3 add" looks for it.
+t3_installed :: proc() -> bool {
+    base := eco.env("T3CODE_HOME")
+    if base == "" {
+        home, err := os.user_home_dir(context.temp_allocator)
+        if err != nil { return false }
+        base = fmt.tprintf("%s/.t3", home)
+    }
+    return os.is_directory(fmt.tprintf("%s/userdata", base))
+}
+
 // T3 Code reads the limits from this process while Eco Control is open.
 // Launch the interpreter directly so the tray owns the listener on Windows too.
 sync_quotas :: proc(a: ^App) {
@@ -255,7 +269,7 @@ watch_children :: proc(a: ^App) {
         stop_server(a)
         switch code {
         case eco.EXIT_SERVER_LOCKED: trouble(a, "Another Eco is running here.")
-        case eco.EXIT_ADDRESS_IN_USE: trouble(a, fmt.tprintf("Another program uses %s. Close it, or change the address in Settings.", a.cfg.address))
+        case eco.EXIT_ADDRESS_IN_USE: trouble(a, fmt.tprintf("Another program uses %s.", a.cfg.address), true)
         case: trouble(a, fmt.tprintf("Eco stopped, so nobody can connect. The reason is in %s/server.log.", a.home))
         }
     }

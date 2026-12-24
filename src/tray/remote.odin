@@ -15,6 +15,9 @@ Allowed :: struct {
 }
 Allowed_Folder :: struct {name: string, rights: u8}
 ASK_AGENTS :: "--agents"
+// The answers that a row says by itself.
+SAID_NO :: "Said no"
+NO_ANSWER :: "No answer"
 
 // Rows of "eco permissions".
 parse_allowed :: proc(text: string) -> (r: Allowed) {
@@ -44,8 +47,8 @@ plain_error :: proc(output, name: string) -> string {
     switch {
     case text == "": return fmt.tprintf("%s did not answer.", name)
     case has(text, "replaced by a newer"): return ""
-    case has(text, "declined"): return fmt.tprintf("%s said no.", name)
-    case has(text, "request expired"): return fmt.tprintf("Nobody answered on %s.", name)
+    case has(text, "declined"): return SAID_NO
+    case has(text, "request expired"): return NO_ANSWER
     case has(text, "not enabled access requests"), has(text, "open Eco Control"): return fmt.tprintf("Eco is not open on %s.", name)
     case has(text, "only paired"): return fmt.tprintf("%s no longer knows this computer. Pair again.", name)
     case has(text, "client unavailable"): return fmt.tprintf("Cannot connect to %s. Pair again.", name)
@@ -114,9 +117,10 @@ ask :: proc(a: ^App, host, name: string, share := "") {
     if a.ask.process == nil { tell(a, host, "Eco cannot start its own program. Install it again.") }
 }
 
-// Under the card of that computer, until something else is asked.
-tell :: proc(a: ^App, host, text: string) {
+// Under the card of that computer, or in the row of what was asked, until something else is asked.
+tell :: proc(a: ^App, host, text: string, name := "") {
     replace(&a.note_device, host)
+    replace(&a.note_name, name)
     replace(&a.note, text)
     a.dirty = true
 }
@@ -136,7 +140,11 @@ poll_ask :: proc(a: ^App) {
     task.process = nil
     a.dirty = true
     if r, ok := &a.remote_cache[task.host]; ok { r.next = 0 }
-    if code != 0 { tell(a, task.host, plain_error(string(task.bytes[:task.used]), task.host)); return }
+    if code != 0 {
+        text := plain_error(string(task.bytes[:task.used]), task.host)
+        tell(a, task.host, text, task.name if text == SAID_NO || text == NO_ANSWER else "")
+        return
+    }
     switch task.name {
     case eco.REQUEST_WATCH: open_desktop(a, task.host, false)
     case eco.REQUEST_CONTROL: open_desktop(a, task.host, true)
@@ -150,15 +158,19 @@ open_desktop :: proc(a: ^App, host: string, control: bool) {
 // A thing that can be done, or asked for, or that waits for its answer and can be taken back.
 offer_button :: proc(a: ^App, right: ^int, y: int, host, name: string, allowed: bool, do_label, ask_label, wait_label: string, do_it: Intent, style := Style.Primary) {
     if allowed { button_left(a, right, y, do_label, do_it, style); return }
-    if !asked(a, host, name) { button_left(a, right, y, ask_label, {kind = .Ask, key = host, value = name}); return }
-    w := text_width(a, wait_label)+15+34
+    if !asked(a, host, name) {
+        button_left(a, right, y, ask_label, {kind = .Ask, key = host, value = name})
+        if a.note_device == host && a.note_name == name { note_left(a, right, y, a.note) }
+        return
+    }
+    w := text_width(a, wait_label)+10+ICON+13
     right^ -= w
-    r := Box{right^, y-17, w, 34}
-    hover := hit_area(a, r, {kind = .CancelAsk})
-    fill(a, r, hover_bg if hover else 0x2c2f28, 9)
-    text(a, {r.x+15, r.y, w-49, 34}, wait_label, warn)
-    icon(a, .Cross, r.x+w-29, y, danger if hover else warn)
-    right^ -= 10
+    r := Box{right^, y-H/2, w, H}
+    hover := hit_area(a, grow(r), {kind = .CancelAsk})
+    fill(a, r, hover_bg if hover else 0x2c2f28, R)
+    text(a, {r.x+10, r.y, w-ICON-23, H}, wait_label, warn)
+    icon(a, .Cross, r.x+w-ICON-7, y, danger if hover else warn)
+    right^ -= 8
 }
 
 remote_card :: proc(a: ^App, y0: int, d: ^Device) -> int {
@@ -166,21 +178,23 @@ remote_card :: proc(a: ^App, y0: int, d: ^Device) -> int {
     added: ^T3_Entry
     for &entry in a.t3 { if entry.host == host { added = &entry } }
     if !cached.ok {
-        fill(a, {24, y, a.width-48, ROW+8}, card, 12)
-        right := a.width-42
-        if cached.known { button_left(a, &right, y+4+ROW/2, "Try again", {kind = .Retry, key = host}) }
-        text(a, {42, y+4, right-42, ROW}, cached.error if cached.known else "Connecting…", muted)
-        return y+ROW+24
+        fill(a, {M, y, a.width-2*M, ROW+2*PAD}, card, CARD_R)
+        right := a.width-X
+        if cached.known { button_left(a, &right, y+PAD+ROW/2, "Try again", {kind = .Retry, key = host}) }
+        text(a, {X, y+PAD, right-X, ROW}, cached.error if cached.known else "Connecting…", muted)
+        return y+ROW+2*PAD+GAP
     }
     r := parse_allowed(cached.text)
     pending_folder := a.ask.process != nil && a.ask.host == host && eco.valid_name(a.ask.name)
-    subs := len(r.folders)+int(pending_folder)+int(a.naming_folder) if !r.full else 0
-    note := a.note if a.note_device == host else ""
+    refused := a.note_name if a.note != "" && a.note_device == host && eco.valid_name(a.note_name) else ""
+    for f in r.folders { if f.name == refused { refused = "" } }
+    subs := len(r.folders)+int(pending_folder)+int(refused != "")+int(a.naming_folder) if !r.full else 0
+    note := a.note if a.note_device == host && a.note_name == "" else ""
     if t3_task(a) && a.task.host == host { note = a.result }
-    height := (3 if r.full else 4)*ROW+subs*SUB+8
-    fill(a, {24, y, a.width-48, height}, card, 12)
-    y += 4
-    right, middle := a.width-42, y+ROW/2
+    height := (3 if r.full else 4)*ROW+subs*SUB+2*PAD
+    fill(a, {M, y, a.width-2*M, height}, card, CARD_R)
+    y += PAD
+    right, middle := a.width-X, y+ROW/2
     offer_button(a, &right, middle, host, eco.REQUEST_CONTROL, r.control, "Control", "Ask to control", "Asking to control",
                  {kind = .View, key = host, index = 1})
     offer_button(a, &right, middle, host, eco.REQUEST_WATCH, r.view, "Watch", "Ask to watch", "Asking to watch",
@@ -188,41 +202,53 @@ remote_card :: proc(a: ^App, y0: int, d: ^Device) -> int {
     row(a, y, ROW, .Pointer if r.control else .Eye, "Screen", r.view, right, true)
     y += ROW
     if !r.full {
-        right = a.width-42
+        right = a.width-X
         if !a.naming_folder { button_left(a, &right, y+ROW/2, "Ask for a folder", {kind = .NameFolder}) }
         row(a, y, ROW, .Folder, "Folders", len(r.folders) > 0, right)
-        y += ROW
+        y += ROW-2
         if a.naming_folder {
-            right = a.width-42
+            right = a.width-X
             enter := Intent{kind = .AskFolder, key = host}
             button_left(a, &right, y+SUB/2, "Ask", enter, .Primary)
             button_left(a, &right, y+SUB/2, "Cancel", {kind = .Cancel}, .Quiet)
-            field(a, {71, y+7, right-71, 35}, &a.folder_name, "Its name there", enter)
+            field(a, {L, y+(SUB-H)/2, right-L, H}, &a.folder_name, "Its name there", enter)
             y += SUB
         }
         if pending_folder {
-            right = a.width-42
+            right = a.width-X
             offer_button(a, &right, y+SUB/2, host, a.ask.name, false, "", "", "Asking", {})
-            text(a, {71, y, right-71, SUB}, a.ask.name, muted)
+            text(a, {L, y, right-L, SUB}, a.ask.name, muted)
+            y += SUB
+        }
+        if refused != "" {
+            right = a.width-X
+            offer_button(a, &right, y+SUB/2, host, refused, false, "", "Ask", "", {})
+            text(a, {L, y, right-L, SUB}, refused, muted)
             y += SUB
         }
         labels := folder_labels
         for f in r.folders {
-            right = a.width-42
+            right = a.width-X
             if f.rights & eco.CAP_RUN != 0 { button_left(a, &right, y+SUB/2, "Terminal", {kind = .Shell, key = host, value = f.name}) }
-            else { note_left(a, &right, y+SUB/2, labels[folder_level(f.rights)], muted) }
-            text(a, {71, y, right-71, SUB}, f.name)
+            command := fmt.tprintf("eco --host %s --share %s list .", host, f.name)
+            copy_left(a, &right, y+SUB/2, "Copy command", command, {kind = .Copy, value = command})
+            note_left(a, &right, y+SUB/2, labels[folder_level(f.rights)], muted)
+            text(a, {L, y, right-L, SUB}, f.name)
             y += SUB
         }
+        y += 2
     }
-    right, middle = a.width-42, y+ROW/2
-    menu_y := middle+20
+    right, middle = a.width-X, y+ROW/2
+    if a.menu == .Agents { a.menu_at = middle }
     busy := t3_task(a) && a.task.process != nil && a.task.host == host
     if busy { note_left(a, &right, middle, "Working…", muted) }
     else {
         same := added != nil && added.providers == r.agents && added.share == r.agents_folder
         if added != nil { button_left(a, &right, middle, "Remove from T3 Code", {kind = .T3Remove, key = host}, .Quiet) }
-        if r.agents != "" && !same {
+        if r.agents != "" && !same && !a.t3_here {
+            command := fmt.tprintf("eco --host %s agents", host)
+            copy_left(a, &right, middle, "Copy command", command, {kind = .Copy, value = command})
+        } else if r.agents != "" && !same {
             button_left(a, &right, middle, "Update T3 Code" if added != nil else "Add to T3 Code", {kind = .T3Add, key = host}, .Primary)
         } else if r.agents == "" {
             offer_button(a, &right, middle, host, ASK_AGENTS, false, "", "Ask", "Asking", {})
@@ -230,29 +256,28 @@ remote_card :: proc(a: ^App, y0: int, d: ^Device) -> int {
     }
     row(a, y, ROW, .Spark, "Its AI accounts", r.agents != "", right)
     y += ROW
-    right, middle = a.width-42, y+ROW/2
+    right, middle = a.width-X, y+ROW/2
     offer_button(a, &right, middle, host, eco.REQUEST_PC, r.full, "Open", "Ask", "Asking", {kind = .Shell, key = host}, .Normal)
-    row(a, y, ROW, .Terminal, "Full access and terminal", r.full, right)
+    row(a, y, ROW, .Terminal, FULL_LABEL, r.full, right)
     y = y0+height
-    if note != "" { y += 10+paragraph(a, 28, y+10, a.width-56, note, warn, .Small) }
-    if a.menu == .Agents { agents_menu(a, menu_y, d) }
-    return y+16
+    if note != "" { y += 8+paragraph(a, X, y+8, a.width-2*X, note, warn, .Small) }
+    return y+GAP
 }
 
 // Its agents work here in a folder that this computer gives it.
-agents_folders :: proc(a: ^App, d: ^Device) -> []string {
-    names := make([dynamic]string, context.temp_allocator)
-    pub, valid := eco.parse_peer(d.key)
-    if valid { for share in a.policy.shares { if eco.share_grant(&a.policy, pub, share.name).mask != 0 { append(&names, share.name) } } }
-    return names[:]
+agents_folder :: proc(a: ^App, key, name: string) -> bool {
+    pub, valid := eco.parse_peer(key)
+    return valid && eco.share_grant(&a.policy, pub, name).mask != 0
 }
 
 agents_menu :: proc(a: ^App, y: int, d: ^Device) {
     items := make([dynamic]Menu_Item, context.temp_allocator)
-    for name in agents_folders(a, d) {
-        append(&items, Menu_Item{label = fmt.tprintf("For %s", name), glyph = .Folder, intent = {kind = .Ask, key = d.host, value = ASK_AGENTS, extra = name}})
+    for share in a.policy.shares {
+        if !agents_folder(a, d.key, share.name) && share.workspace && share_used(a, share.name) { continue }
+        append(&items, Menu_Item{label = share.name, glyph = .Folder, intent = {kind = .AskAgents, key = d.host, value = share.name}})
     }
-    draw_menu(a, y, items[:])
+    choose := Menu_Item{label = CHOOSE, glyph = .Plus, intent = {kind = .Browse, key = d.key, extra = d.host}}
+    draw_menu(a, y, items[:], &choose, "Folder where its agents will work")
 }
 
 t3_task :: proc(a: ^App) -> bool { return a.task.kind == .T3Add || a.task.kind == .T3Remove }

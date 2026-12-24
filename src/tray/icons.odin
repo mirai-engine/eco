@@ -2,7 +2,7 @@ package tray
 
 import "core:math"
 
-Glyph :: enum {None, Back, Down, Eye, Pointer, Folder, Spark, Terminal, Plus, Cross, Gear, Power, Warn, Sliders}
+Glyph :: enum {None, Back, Down, Up, Tick, Pencil, Eye, Pointer, Folder, Spark, Terminal, Plus, Cross, Gear, Power, Warn, Sliders}
 
 // Lines on a grid of 16, as in the reference.
 @(rodata, private = "file")
@@ -10,6 +10,9 @@ glyph_lines := [Glyph][][]Point{
     .None = {},
     .Back = {{{10, 3}, {5, 8}, {10, 13}}},
     .Down = {{{3.5, 6}, {8, 10.5}, {12.5, 6}}},
+    .Up = {{{3.5, 10}, {8, 5.5}, {12.5, 10}}},
+    .Tick = {{{3, 8.5}, {6.5, 12}, {13, 4.5}}},
+    .Pencil = {{{2.5, 13.5}, {3.3, 10.3}, {11, 2.6}, {13.4, 5}, {5.7, 12.7}, {2.5, 13.5}}, {{9.2, 4.4}, {11.6, 6.8}}},
     .Eye = {{{1.5, 8}, {2.7, 6.4}, {4.2, 5}, {6, 3.9}, {8, 3.5}, {10, 3.9}, {11.8, 5}, {13.3, 6.4}, {14.5, 8},
              {13.3, 9.6}, {11.8, 11}, {10, 12.1}, {8, 12.5}, {6, 12.1}, {4.2, 11}, {2.7, 9.6}, {1.5, 8}}},
     .Pointer = {{{3, 2.5}, {13, 7}, {8.8, 8.6}, {7.2, 13}, {3, 2.5}}},
@@ -29,7 +32,7 @@ glyph_lines := [Glyph][][]Point{
 }
 
 // y is the middle of the icon.
-icon :: proc(p: ^Pane, glyph: Glyph, x, y: int, color: u32, size := 17) {
+icon :: proc(p: ^Pane, glyph: Glyph, x, y: int, color: u32, size := ICON) {
     if glyph == .None || y+size < 0 || y-size > p.height { return }
     grid := px(p, size)/16
     origin := Point{px(p, x), px(p, y)-8*grid}

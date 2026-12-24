@@ -8,46 +8,53 @@ pair_page :: proc(a: ^App, y0: int) -> int {
     y, w := y0, a.width
     if a.task.process != nil && !t3_task(a) && a.task.kind != .Discard { return pairing(a, y) }
     if code := a.status.invitation; code != "" {
-        fill(a, {24, y, w-48, 150}, card, 12)
-        text(a, {24, y+16, w-48, 24}, "Enter this code on the other computer", muted, center = true)
-        text(a, {24, y+46, w-48, 44}, code, accent, .Title, true)
-        text(a, {24, y+96, w-48, 24}, fmt.tprintf("%d:%02d", a.status.seconds/60, a.status.seconds%60), muted, .Small, true)
-        right := w-36
-        button_left(a, &right, y+123, "Cancel", {kind = .Invitation, value = "cancel"}, .Quiet)
-        return y+166
+        fill(a, {M, y, w-2*M, CODE_H}, card, CARD_R)
+        text(a, {M, y+12, w-2*M, 20}, "Enter this code on the other computer", muted, center = true)
+        text(a, {M, y+36, w-2*M, 26}, code, accent, .Title, true)
+        text(a, {M, y+CODE_H-30, w-2*M, 18}, fmt.tprintf("%d:%02d", a.status.seconds/60, a.status.seconds%60), muted, .Small, true)
+        right := w-X+6
+        button_left(a, &right, y+CODE_H-21, "Cancel", {kind = .Invitation, value = "cancel"}, .Quiet)
+        return y+CODE_H+GAP
     }
-    x := 24+segment_width(a, {"Show a code", "Enter a code", "By address"})
-    segment_left(a, &x, y+17, {"Show a code", "Enter a code", "By address"}, a.pair_mode, {kind = .PairMode})
-    y += 50
-    right := w-42
+    x := M+segment_width(a, {"Show a code", "Enter a code", "By address"})
+    segment_left(a, &x, y+H/2, {"Show a code", "Enter a code", "By address"}, a.pair_mode, {kind = .PairMode})
+    y += H+GAP
+    right := w-X
     switch a.pair_mode {
     case 0:
-        fill(a, {24, y, w-48, 2*ROW+8}, card, 12)
-        button_left(a, &right, y+4+ROW/2, "Create code", {kind = .Invitation, value = "lan"}, .Primary)
-        text(a, {42, y+4, right-42, ROW}, "On the same network")
-        rule(a, y+4+ROW)
-        right = w-42
-        if a.relay.address != "" || eco.env("ECO_RELAY") != "" {
-            button_left(a, &right, y+4+ROW+ROW/2, "Create code", {kind = .Invitation, value = "internet"}, .Primary)
-        } else { note_left(a, &right, y+4+ROW+ROW/2, "Needs a coordinator, in Settings", muted) }
-        text(a, {42, y+4+ROW, right-42, ROW}, "Over the internet")
-        y += 2*ROW+24
+        fill(a, {M, y, w-2*M, 2*ROW+2*PAD}, card, CARD_R)
+        y += PAD
+        button_left(a, &right, y+ROW/2, "Create code", {kind = .Invitation, value = "lan"}, .Primary)
+        text(a, {X, y, right-X, ROW}, "On the same network")
+        rule(a, y+ROW)
+        right = w-X
+        if has_coordinator(a) {
+            button_left(a, &right, y+ROW+ROW/2, "Create code", {kind = .Invitation, value = "internet"}, .Primary)
+        } else if external(a) { note_left(a, &right, y+ROW+ROW/2, "Needs a coordinator", muted) }
+        else { button_left(a, &right, y+ROW+ROW/2, "Set coordinator", {kind = .Page, index = int(Page.Settings), field = &a.draft_relay}) }
+        text(a, {X, y+ROW, right-X, ROW}, "Over the internet")
+        y += 2*ROW+PAD+GAP
     case 1: y = code_card(a, y)
     case 2:
-        fill(a, {24, y, w-48, 162}, card, 12)
+        fill(a, {M, y, w-2*M, FORM_H}, card, CARD_R)
         enter := Intent{kind = .Pair}
-        labelled(a, y+14, "Name", &a.alias, "What you call it here", enter)
-        labelled(a, y+60, "Address", &a.address, "IP:port", enter)
-        button_left(a, &right, y+130, "Pair", enter, .Primary)
-        y += 178
+        labelled(a, y+12, "Name", &a.alias, "What you call it here", enter)
+        labelled(a, y+12+LINE, "Address", &a.address, "IP:port", enter)
+        button_left(a, &right, y+12+2*LINE+H/2, "Pair", enter, .Primary)
+        y += FORM_H+GAP
     }
-    if a.result != "" { y += 8+paragraph(a, 28, y, w-56, a.result, warn) }
-    return y+8
+    if a.result != "" { y += paragraph(a, X, y, w-2*X, a.result, warn) }
+    return y+GAP
 }
 
+LINE :: H+7    // of a form
+COLUMN :: X+72 // where its fields start
+FORM_H :: 2*LINE+H+24 // two fields and a button
+CODE_H :: 100
+
 labelled :: proc(a: ^App, y: int, label: string, target: ^string, hint: string, enter: Intent, end := 0) {
-    text(a, {42, y, 100, 36}, label, muted)
-    field(a, {142, y, a.width-184-end, 36}, target, hint, enter)
+    text(a, {X, y, COLUMN-X, H}, label, muted)
+    field(a, {COLUMN, y, a.width-X-COLUMN-end, H}, target, hint, enter)
 }
 
 // A code of eight characters or a whole invite, in the same field.
@@ -65,27 +72,27 @@ code_card :: proc(a: ^App, y0: int) -> int {
             }
         }
     }
-    extra := 10+paragraph(a, 0, 0, w-184, note, draw = false, size = .Small) if note != "" else 0
-    fill(a, {24, y, w-48, 162+extra}, card, 12)
+    extra := 6+paragraph(a, 0, 0, w-X-COLUMN, note, draw = false, size = .Small) if note != "" else 0
+    fill(a, {M, y, w-2*M, FORM_H+extra}, card, CARD_R)
     enter := Intent{kind = .Join}
-    paste := button_width(a, "Paste")+10
-    labelled(a, y+14, "Code", &a.invite_input, "Code or invite", enter, paste)
-    right := w-42
-    button_left(a, &right, y+32, "Paste", {kind = .PasteCode})
-    if note != "" { _ = paragraph(a, 142, y+58, w-184, note, color, .Small) }
-    labelled(a, y+60+extra, "Name", &a.alias, "Optional", enter)
-    right = w-42
-    button_left(a, &right, y+130+extra, action, enter, .Primary)
-    return y+178+extra
+    paste := button_width(a, "Paste")+8
+    labelled(a, y+12, "Code", &a.invite_input, "Code or invite", enter, paste)
+    right := w-X
+    button_left(a, &right, y+12+H/2, "Paste", {kind = .PasteCode})
+    if note != "" { _ = paragraph(a, COLUMN, y+12+LINE-1, w-X-COLUMN, note, color, .Small) }
+    labelled(a, y+12+LINE+extra, "Name", &a.alias, "Optional", enter)
+    right = w-X
+    button_left(a, &right, y+12+2*LINE+H/2+extra, action, enter, .Primary)
+    return y+FORM_H+GAP+extra
 }
 
 // While the other computer answers.
 pairing :: proc(a: ^App, y: int) -> int {
-    fill(a, {24, y, a.width-48, 150}, card, 12)
+    fill(a, {M, y, a.width-2*M, CODE_H}, card, CARD_R)
     digits := verification_digits(a.result)
-    text(a, {24, y+16, a.width-48, 24}, "Accept on the other computer if it shows this number" if digits != "" else "Looking for the other computer…", muted, center = true)
-    text(a, {24, y+46, a.width-48, 44}, digits, accent, .Title, true)
-    right := a.width-36
-    button_left(a, &right, y+123, "Cancel", {kind = .CancelTask}, .Quiet)
-    return y+166
+    text(a, {M, y+12, a.width-2*M, 20}, "Accept on the other computer if it shows this number" if digits != "" else "Looking for the other computer…", muted, center = true)
+    text(a, {M, y+36, a.width-2*M, 26}, digits, accent, .Title, true)
+    right := a.width-X+6
+    button_left(a, &right, y+CODE_H-21, "Cancel", {kind = .CancelTask}, .Quiet)
+    return y+CODE_H+GAP
 }

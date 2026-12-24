@@ -118,33 +118,33 @@ static SDL_FPoint mouse(Viewer *v) {
 
 static void button(Viewer *v, SDL_FRect r, const char *label, int primary) {
     int hover = over(&r, mouse(v));
-    box(v, r, 9 * v->scale, primary ? hover ? ACCENT_HOVER : ACCENT : hover ? BUTTON_HOVER : BUTTON, 1);
+    box(v, r, 7 * v->scale, primary ? hover ? ACCENT_HOVER : ACCENT : hover ? BUTTON_HOVER : BUTTON, 1);
     float h = text(v, v->body, label, 0, 0, r.w, -1, NULL);
     text(v, v->body, label, r.x + r.w / 2, r.y + (r.h - h) / 2, r.w, primary ? BACKGROUND : INK, NULL);
 }
 
 static void draw_status(Viewer *v, float w, float h) {
-    float s = v->scale, width = SDL_min(w - 48 * s, 440 * s), center = SDL_floorf(w / 2);
+    float s = v->scale, width = SDL_min(w - 32 * s, 360 * s), center = SDL_floorf(w / 2);
     float heading = text(v, v->title, v->heading, 0, 0, width, -1, NULL);
     float detail = text(v, v->body, v->detail, 0, 0, width, -1, NULL);
-    float total = heading + (detail ? 10 * s + detail : 0) + (v->screen == FAILED ? 28 * s + 36 * s : 24 * s + 8 * s);
+    float total = heading + (detail ? 6 * s + detail : 0) + (v->screen == FAILED ? 16 * s + 26 * s : 16 * s + 6 * s);
     float y = SDL_floorf(SDL_max(16 * s, (h - total) / 2));
     text(v, v->title, v->heading, center, y, width, INK, NULL);
     y += heading;
-    if (detail) text(v, v->body, v->detail, center, y + 10 * s, width, MUTED, NULL), y += 10 * s + detail;
+    if (detail) text(v, v->body, v->detail, center, y + 6 * s, width, MUTED, NULL), y += 6 * s + detail;
     if (v->screen == FAILED) {
-        float bw = SDL_floorf(104 * s), bh = SDL_floorf(36 * s), gap = SDL_floorf(10 * s);
-        y = SDL_floorf(y + 28 * s);
+        float bw = SDL_floorf(72 * s), bh = SDL_floorf(26 * s), gap = SDL_floorf(8 * s);
+        y = SDL_floorf(y + 16 * s);
         v->close = (SDL_FRect){SDL_floorf(center - bw - gap / 2), y, bw, bh};
         v->retry = (SDL_FRect){v->close.x + bw + gap, y, bw, bh};
         button(v, v->close, "Close", 0);
         button(v, v->retry, "Retry", 1);
         return;
     }
-    float d = SDL_roundf(8 * s);
+    float d = SDL_roundf(6 * s);
     for (int i = 0; i < 3; ++i) {
         float wave = SDL_sinf((float)(SDL_GetTicks() % 1200) / 1200 * 2 * SDL_PI_F - i * 0.9f);
-        box(v, (SDL_FRect){SDL_roundf(center - d / 2 + (i - 1) * 2 * d), SDL_roundf(y + 24 * s), d, d}, d / 2, ACCENT,
+        box(v, (SDL_FRect){SDL_roundf(center - d / 2 + (i - 1) * 2 * d), SDL_roundf(y + 16 * s), d, d}, d / 2, ACCENT,
             0.25f + 0.75f * (wave + 1) / 2);
     }
 }
@@ -167,9 +167,9 @@ static int present(Viewer *v) {
     float scale = SDL_GetWindowDisplayScale(v->window);
     if (scale > 0 && scale != v->scale) {
         v->scale = scale;
-        TTF_SetFontSize(v->title, 22 * scale);
-        TTF_SetFontSize(v->body, 15 * scale);
-        TTF_SetFontLineSkip(v->body, (int)(21 * scale));
+        TTF_SetFontSize(v->title, 17 * scale);
+        TTF_SetFontSize(v->body, 13 * scale);
+        TTF_SetFontLineSkip(v->body, (int)(18 * scale));
     }
     SDL_GetRenderOutputSize(v->renderer, &w, &h);
     color(v, BACKGROUND, 1);
@@ -179,11 +179,11 @@ static int present(Viewer *v) {
         SDL_FRect r = picture(v);
         SDL_RenderTexture(v->renderer, v->texture, NULL, &r);
         if (v->notice_until) {
-            float s = v->scale, used, limit = SDL_min(w - 72 * s, 560 * s);
+            float s = v->scale, used, limit = SDL_min(w - 56 * s, 480 * s);
             float height = text(v, v->body, v->notice, 0, 0, limit, -1, &used);
-            SDL_FRect pill = {SDL_floorf((w - used) / 2 - 16 * s), SDL_floorf(h - height - 36 * s), used + 32 * s, height + 16 * s};
-            box(v, pill, 9 * s, BACKGROUND, 0.92f);
-            text(v, v->body, v->notice, w / 2.0f, pill.y + 8 * s, limit, INK, NULL);
+            SDL_FRect pill = {SDL_floorf((w - used) / 2 - 12 * s), SDL_floorf(h - height - 28 * s), used + 24 * s, height + 12 * s};
+            box(v, pill, 7 * s, BACKGROUND, 0.92f);
+            text(v, v->body, v->notice, w / 2.0f, pill.y + 6 * s, limit, INK, NULL);
         }
     }
     return SDL_RenderPresent(v->renderer);
@@ -328,7 +328,7 @@ EXPORT Viewer *eco_view_open(const char *title, const char *font) {
         !SDL_CreateWindowAndRenderer(title, 1152, 648, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY,
                                      &v->window, &v->renderer) ||
         !(v->engine = TTF_CreateRendererTextEngine(v->renderer)) ||
-        !(v->title = TTF_OpenFont(font, 22)) || !(v->body = TTF_OpenFont(font, 15))) {
+        !(v->title = TTF_OpenFont(font, 17)) || !(v->body = TTF_OpenFont(font, 13))) {
         fprintf(stderr, "eco: %s\n", SDL_GetError());
         eco_view_close(v);
         return NULL;

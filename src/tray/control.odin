@@ -103,6 +103,8 @@ chosen_agents :: proc(mask: u8) -> (providers: string) {
     return
 }
 
+LIMITS :: u8(1)<<3 // next to the bits of chosen_agents: also share the usage limits
+
 Answer :: enum {Deny, Once, Always}
 
 // What to tell the server about the request on the screen. Empty when there is nothing to say.
@@ -117,7 +119,8 @@ answer_command :: proc(s: ^Status, ticket: string, answer: Answer, agents: u8) -
     case s.access.agents:
         if answer == .Deny { return fmt.tprintf("reject-agents\t%s", ticket) }
         if chosen_agents(agents) == "" { return "" }
-        return fmt.tprintf("allow-agents\t%s\t%s\t%s\tusage", ticket, lives[answer], chosen_agents(agents))
+        return fmt.tprintf("allow-agents\t%s\t%s\t%s\t%s", ticket, lives[answer], chosen_agents(agents),
+                           "usage" if agents & LIMITS != 0 else "no-usage")
     case answer == .Deny: return fmt.tprintf("reject-share\t%s", ticket)
     case s.access.mask == 0: return ""
     }

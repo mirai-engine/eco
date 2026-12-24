@@ -455,26 +455,27 @@ One server owns `ECO_HOME/server.lock` for its lifetime, across all listen addre
 Use a separate temporary `ECO_HOME` for isolated test servers.
 To manage its peers and jobs use the same trust store, policy and jobs directory.
 
-When Eco cannot read one of its files, it says which one and what starting over means. **Start with a clean one** renames
+When one of its files is damaged, Eco says which one and what starting over means. **Start over** renames
 the old file to `NAME.old-TIME` and goes on. After a clean policy the paired devices stay, without access.
 
 ### What a device may do
 
 The list shows each device with a dot, green while it is connected, and icons for what it may do here: screen, folders,
-AI accounts or full access. Amber means only once. Below are the commands of other devices that still run here, in all
+AI accounts or full access, under **Access to this Mac** (or PC, or computer). Amber means only once. Below are the commands of other devices that still run here, in all
 peer and share namespaces under `ECO_JOBS` (default `ECO_HOME/jobs`). **Stop** requests cancellation using the same marker
 as `eco kill`. Open a device to change what it may do:
 
 | | |
 | --- | --- |
 | Screen | **None**, **Watch** or **Control**. It applies at once, also to a session that is open. |
-| Folders | **Add folder** offers the folders already shared and any other of this computer. Each one is **Read**, **Edit** or **Edit and run**. **Network off** appears with the last one. Click it to let those programs [connect to other computers](#network-of-scoped-commands). |
-| Use my AI accounts | Codex, Claude Code and Antigravity, on any folder of that device, and whether it sees your limits. |
-| Full access and terminal | Everything that your user can do. Screen and folders keep their values and count again when you turn it off. |
+| Folders | **Add folder** offers the folders already shared and any other of this computer. Each one is **Read**, **Edit** or **Edit and run**. **Network** appears with the last one. Turn it on to let those programs [connect to other computers](#network-of-scoped-commands). |
+| Use my AI accounts | Codex, Claude Code and Antigravity, on any folder of that device. It does not see your limits until you turn on **Share my usage limits**. |
+| Full access: screen, files and terminal | Everything that your user can do. The rows of the screen and the folders go away, and come back with their values when you turn it off. |
 
 An amber **Once** marks what ends with the connection. Changing the level of such a folder saves it. The cross next to a
 folder takes it away from this device. In the menu of **Add folder**, the cross stops sharing a folder that no device has.
-For a [folder made by an invite](#sandbox-workspaces) both ask before deleting its files. GPU, tunnels and rights that
+For a [folder made by an invite](#sandbox-workspaces) both ask before deleting its files. **Cancel** takes the place of the
+button that asked, and no answer counts for the first 0.7 seconds, so a double click deletes nothing. GPU, tunnels and rights that
 the three levels do not cover are set with `eco access grant` and stay until you choose another level.
 
 ### Requests
@@ -487,12 +488,21 @@ those on the other screen. Each decision includes the displayed code and handsha
 
 ### Who is using the screen
 
-While somebody watches or controls this screen, a pill at the top shows an eye or a pointer, their name and **None**,
-**Watch** and **Control**, which work as on the page of the device. There is one for each person. It stays on every
-desktop and over full-screen apps, and you can drag it. If Eco cannot show it, nobody without full access gets the screen.
+While somebody watches or controls this screen, a pill at the top shows an eye or a pointer, their name and a pencil. The
+pencil opens the page of that device, where **None**, **Watch** and **Control** act on the session at once. There is one
+pill for each person. A single picture, click or key shows it for three seconds. It stays on every desktop and over
+full-screen apps, and you can drag it. If Eco cannot show it, nobody without full access gets the screen.
 
 On Linux the pill needs X11 or Xwayland to stay on top. Under Wayland Eco cannot tell a remote click from yours, so while a
 device without full access controls the screen, Eco refuses to give anybody more access. **Watch** and **None** still work.
+
+### What you may do on another computer
+
+The same page has a second card, with what the other computer lets you do. What you do not have can be asked for there, and
+the cross takes the question back. **Said no** or **No answer** appears in the row that you asked. **Copy command** copies a
+command for a terminal: `eco --host casa --share Photos list .` for a folder, and `eco --host casa agents` for the AI
+accounts when T3 Code is not on this computer. **Ask** for the AI accounts first asks for the folder of yours where its
+agents will work, and gives it to that computer as **Read**. Choose **Edit** or **Edit and run** in the card above if they need it.
 
 ### Invite a friend
 
@@ -502,21 +512,21 @@ An invite pairs one computer while nobody is at this one. Neither side uses a te
    **One of my folders** or **Full access**, and until when the code can be used. **Create
    and copy** puts one long code, `eco-invite-1:…`, on the clipboard. Send it in a private chat.
 2. **On the other computer**, choose **Pair → Enter a code → Paste → Pair**.
-   After an invite for the accounts, **Add to T3 Code** is the only step left.
+   After an invite for the accounts, **Add to T3 Code** is the only step left. Without T3 Code there, **Copy command** takes its place.
 
 This computer has to be on, with Eco accepting connections. The code brings the address of the
 [coordinator](relay.md), if this computer has one, and the other one saves it. A computer that already uses
 another coordinator is asked before changing. Without one the code works on the same network only. Set
-yours in **Settings → Advanced → Coordinator**.
+yours with **Set coordinator**, which opens **Settings → Advanced**.
 
 | | |
 | --- | --- |
 | Uses | One computer, once. That computer can repeat it for a minute, in case the answer got lost, and gets nothing more. |
 | Withdraw | **Revoke**, on the first page, until it is used. Later, the device, as any other. |
 | Gives | What you chose, from the moment it is used. The other computer can connect here and not the other way around. |
-| My AI accounts | On any folder of the other computer, with the agents you picked. No access to files, screen or commands here. |
-| A new empty folder | Read, write and run in [a folder](#sandbox-workspaces) that Eco makes, without your files. **Use the network** and **Use the GPU** are off until you turn them on. |
-| One of my folders | Read, edit, or also run, on one shared folder. With run, the network and the GPU as above. |
+| My AI accounts | On any folder of the other computer, with the agents you picked, and your limits only with **Share my usage limits**. No access to files, screen or commands here. |
+| A new empty folder | Read, write and run in [a folder](#sandbox-workspaces) that Eco makes, without your files. **Network** is off until you turn it on. |
+| One of my folders | Read, edit, or also run, on one shared folder. With run, the network as above. |
 | Full access | As **Full access** for a device, after a second click. |
 
 Whoever has the code can use it, so treat it as a password. Eco keeps only a BLAKE3 digest of its

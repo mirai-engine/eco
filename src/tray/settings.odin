@@ -7,7 +7,7 @@ import s "vendor:sdl3"
 import eco ".."
 
 draw_logo :: proc(a: ^App) {
-    logo := s.FRect{px(a, 18), px(a, 13), px(a, 112), px(a, 40)}
+    logo := s.FRect{px(a, 13), px(a, 10), px(a, 78), px(a, 28)}
     _ = s.RenderTexture(a.renderer, a.icon.logo, nil, &logo)
 }
 
@@ -16,7 +16,7 @@ draw :: proc(a: ^App) {
     if a.menu == .None { a.cover = {} }
     fill(a, {0, 0, a.width, a.height}, bg)
     d := find_device(a, a.device) if a.page == .Device else nil
-    toast := 44 if a.message != "" else 0
+    toast := 20+paragraph(a, 0, 0, a.width-2*M, a.message, draw = false) if a.message != "" else 0
     top := HEADER
     switch {
     case a.broken != "": header(a); a.scroll = 0
@@ -26,12 +26,12 @@ draw :: proc(a: ^App) {
     case a.page == .Settings: header(a, "Settings")
     case:
         header(a)
-        gear := Box{a.width-56, 16, 34, 34}
-        hover := hit_area(a, gear, {kind = .Page, index = int(Page.Settings)})
-        if hover { fill(a, gear, control_bg, 9) }
-        icon(a, .Gear, gear.x+8, HEADER/2, ink if hover else muted, 18)
+        gear := Box{a.width-M-H+4, HEADER/2-H/2, H, H}
+        hover := hit_area(a, grow(gear), {kind = .Page, index = int(Page.Settings)})
+        if hover { fill(a, gear, control_bg, R) }
+        icon(a, .Gear, gear.x+5, HEADER/2, ink if hover else muted, 16)
         if len(a.devices) > 0 {
-            right := a.width-64
+            right := gear.x-6
             button_left(a, &right, HEADER/2, "Pair", {kind = .Page, index = int(Page.Pair)}, glyph = .Plus)
             button_left(a, &right, HEADER/2, "Invite", {kind = .Page, index = int(Page.Invite)}, .Quiet)
         }
@@ -50,42 +50,47 @@ draw :: proc(a: ^App) {
     if a.scroll > a.bottom { a.scroll, a.dirty = a.bottom, true }
     if a.bottom > 0 {
         room := a.height-top-toast
-        thumb := max(24, room*room/(room+a.bottom))
-        fill(a, {a.width-9, top+(room-thumb)*a.scroll/a.bottom, 4, thumb}, switch_off, 2)
+        thumb := max(20, room*room/(room+a.bottom))
+        fill(a, {a.width-6, top+(room-thumb)*a.scroll/a.bottom, 3, thumb}, switch_off, 1)
     }
     set_clip(a, {0, 0, a.width, a.height})
-    if toast != 0 { text(a, {24, a.height-toast, a.width-48, toast}, a.message, warn, center = true) }
+    if toast != 0 { _ = paragraph(a, max(M, (a.width-text_width(a, a.message))/2), a.height-toast+10, a.width-2*M, a.message, warn) }
     _ = s.RenderPresent(a.renderer)
 }
 
+// A server that runs from a terminal takes no settings from here.
+external :: proc(a: ^App) -> bool { return a.status.mode != "" && a.server == nil }
+
+has_coordinator :: proc(a: ^App) -> bool { return a.relay.address != "" || eco.env("ECO_RELAY") != "" }
+
 settings_page :: proc(a: ^App, y0: int) -> int {
     y, w := y0, a.width
-    external := a.status.mode != "" && a.server == nil
+    external := external(a)
     open := a.advanced && !external
     relay_env := eco.env("ECO_RELAY") != ""
     rows := 3 if relay_env else 4
-    height := (1 if external else 2)*ROW+8+(rows*46+50 if open else 0)
-    fill(a, {24, y, w-48, height}, card, 12)
-    y += 4
+    height := (1 if external else 2)*ROW+2*PAD+(rows*LINE+H+12 if open else 0)
+    fill(a, {M, y, w-2*M, height}, card, CARD_R)
+    y += PAD
     switch_row(a, y, .Power, "Open at login", a.login, {kind = .Login}, first = true)
-    if external { return y0+height+16 }
+    if external { return y0+height+GAP }
     y += ROW
-    hover := hit_area(a, {24, y, w-48, ROW}, {kind = .Advanced})
+    hover := hit_area(a, {M, y, w-2*M, ROW}, {kind = .Advanced})
     row(a, y, ROW, .Sliders, "Advanced", hover || open)
-    icon(a, .Down, w-42-17, y+ROW/2, ink if hover else muted)
-    if !open { return y0+height+16 }
+    icon(a, .Up if open else .Down, w-X-ICON, y+ROW/2, ink if hover else muted)
+    if !open { return y0+height+GAP }
     y += ROW
     labels := [4]string{"Address", "Start folder", "Terminal", "Coordinator"}
     hints := [4]string{"IP:port", "/path", "Command", "IP:port key"}
     targets := [4]^string{&a.draft_address, &a.draft_path, &a.draft_terminal, &a.draft_relay}
     for label, i in labels[:rows] {
-        text(a, {71, y, 130, 36}, label, muted)
-        field(a, {200, y, w-242, 36}, targets[i], hints[i], {kind = .Save})
-        y += 46
+        text(a, {L, y, 84, H}, label, muted)
+        field(a, {L+88, y, w-X-L-88, H}, targets[i], hints[i], {kind = .Save})
+        y += LINE
     }
-    right := w-42
-    button_left(a, &right, y+19, "Save", {kind = .Save}, .Primary)
-    return y0+height+16
+    right := w-X
+    button_left(a, &right, y+H/2, "Save", {kind = .Save}, .Primary)
+    return y0+height+GAP
 }
 
 fill_drafts :: proc(a: ^App) {
@@ -125,21 +130,22 @@ save_settings :: proc(a: ^App) {
     notice(a, "Saved")
 }
 
+BROKEN_H :: 160
 broken_page :: proc(a: ^App, y0: int) -> int {
-    loses := ""
+    what, loses := "", ""
     switch a.broken {
-    case "policy.conf": loses = "Your devices stay paired, with no access until you give it again."
-    case "clients": loses = "Devices that connect here would have to pair again."
-    case "servers", "hosts.conf": loses = "You would have to pair again with the computers you connect to."
-    case "invites.conf": loses = "Invites that nobody used yet stop working."
-    case "tray.conf": loses = "Address, start folder and terminal go back to the usual ones."
+    case "policy.conf": what, loses = "The permissions are damaged", "Your devices stay paired, with no access until you give it again."
+    case "clients": what, loses = "The list of paired devices is damaged", "Devices that connect here would have to pair again."
+    case "servers", "hosts.conf": what, loses = "The list of your computers is damaged", "You would have to pair again with the computers you connect to."
+    case "invites.conf": what, loses = "The invites are damaged", "Invites that nobody used yet stop working."
+    case "tray.conf": what, loses = "The settings are damaged", "Address, start folder and terminal go back to the usual ones."
     }
-    y := y0+max(20, (a.height-HEADER-220)/2)
-    icon(a, .Warn, (a.width-34)/2, y+17, warn, 34)
-    text(a, {24, y+50, a.width-48, 32}, fmt.tprintf("Eco cannot read %s", a.broken), ink, .Title, true)
-    text(a, {24, y+88, a.width-48, 24}, loses, muted, .Body, true)
-    w := button_width(a, "Start with a clean one", .Primary)
-    button(a, {(a.width-w)/2, y+132, w, 34}, "Start with a clean one", {kind = .Clean}, .Primary)
-    text(a, {24, y+176, a.width-48, 22}, fmt.tprintf("The old file stays in %s.", a.home), muted, .Small, true)
-    return y+200
+    y := y0+max(8, (a.height-HEADER-BROKEN_H)/2)
+    icon(a, .Warn, (a.width-26)/2, y+13, warn, 26)
+    text(a, {M, y+34, a.width-2*M, 24}, what, ink, .Title, true)
+    text(a, {M, y+62, a.width-2*M, 20}, loses, muted, .Body, true)
+    w := button_width(a, "Start over", .Primary)
+    button(a, {(a.width-w)/2, y+94, w, H}, "Start over", {kind = .Clean}, .Primary)
+    text(a, {M, y+130, a.width-2*M, 18}, fmt.tprintf("The old file stays in %s.", a.home), muted, .Small, true)
+    return y+BROKEN_H
 }

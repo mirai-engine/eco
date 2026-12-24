@@ -123,13 +123,13 @@ hacia su propia IP pública.
 
 Este paso no hace falta si el dueño de la otra PC ya usó `agents allow` sin `--share`.
 
-1. **En la Mac**, abrí **casa** y elegí **Add folder → Choose from this Mac** para compartir la raíz del proyecto.
-   Eco le pone el nombre de la carpeta (`mirai`). Elegí **Read** para probar, o **Edit and run** para editar y correr tests.
-2. **En la Mac**, en la misma página, elegí **Ask** en **Its AI accounts**. Si compartís varias carpetas con esa PC, elegí
-   cuál. También podés ejecutar `eco --host casa --share mirai agents request`. La cruz cancela la espera.
+1. **En la Mac**, abrí **casa**, tocá **Ask** en **Its AI accounts** y elegí la carpeta donde van a trabajar sus agentes, o
+   **Choose from this Mac** para otra. Eco le pone el nombre de la carpeta (`mirai`), se la comparte a casa y manda la solicitud.
+2. **En la Mac**, la carpeta queda arriba en **Read**, que alcanza para probar. Elegí **Edit and run** para que editen y
+   corran tests. También podés ejecutar `eco --host casa --share mirai agents request`. La cruz cancela la espera.
 3. **En la otra PC** aparece sola una ventana. Elegí **Codex**, **Claude Code** o **Antigravity** en cualquier
-   combinación y después **Allow once**, **Always allow** o **Deny**. Incluye las cuotas, que se pueden ocultar con
-   **Show my limits** en la página del equipo. Si nadie responde en cinco minutos, la solicitud vence y tenés que
+   combinación y después **Allow once**, **Always allow** o **Deny**. Las cuotas no se comparten, salvo que
+   actives **Share my usage limits** ahí o en la página del equipo. Si nadie responde en cinco minutos, la solicitud vence y tenés que
    enviarla otra vez.
 4. **En la Mac**, `eco --host casa agents` muestra las sesiones y los modelos disponibles. T3 solo hace falta en esta
    máquina.
@@ -140,7 +140,7 @@ hasta que revoques el permiso. La carpeta tiene su propio permiso. Si se lo sac�
 pierden el acceso al proyecto aunque sigan visibles.
 
 **Si va a quedar sola la otra PC**, podés habilitar el acceso de antemano en
-**mac → Use my AI accounts**, y elegir abajo qué cuentas y si se ven las cuotas.
+**mac → Use my AI accounts**, y elegir abajo qué cuentas y si compartís las cuotas.
 Para limitarlo a una carpeta usá
 `eco --host mac --share mirai agents allow --no-usage codex claude`. La
 activación manual reemplaza el permiso anterior. Desde Eco, o si omitís

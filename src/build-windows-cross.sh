@@ -88,7 +88,7 @@ if [ "$mode" = desktop ]; then
 elif [ "$mode" = tray ]; then
     "$compiler" -municode -Wl,--subsystem,windows -o bin/eco-tray.exe "$target/eco-tray.obj" \
         "$target/cross_crt.obj" "$target/eco_platform.lib" -L"$SDL3_ROOT/lib" -lSDL3_ttf -lSDL3 \
-        -luser32 -lgdi32 -lshell32 $libraries
+        -luser32 -ldwmapi -lshell32 $libraries
     "$toolchain/x86_64-w64-mingw32-windres" -I src src/windows_launcher.rc "$target/launcher.res.o"
     "$compiler" -O2 -Wall -Wextra -Werror -municode -Wl,--subsystem,windows -o bin/eco-launcher.exe \
         src/windows_launcher.c "$target/launcher.res.o" -luser32

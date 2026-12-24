@@ -7,16 +7,16 @@ import s "vendor:sdl3"
 import eco ".."
 
 Action :: enum {
-    None, Page, Device, Edit, Cancel, Menu, Confirm, Start, Clean,
+    None, Page, Device, Manage, Edit, Cancel, Menu, Confirm, Start, Clean,
     // On a device
-    Screen, Full, Folder, Network, AddFolder, Browse, Revoke, EndOnce, DropShare, Accounts, Provider, Forget, Kill,
+    Screen, Full, Folder, Network, AddFolder, Browse, Revoke, EndOnce, DropShare, Accounts, Provider, Forget, Kill, Copy,
     // On the other computer
-    View, Shell, Ask, CancelAsk, NameFolder, AskFolder, T3Add, T3Remove, Retry,
+    View, Shell, Ask, AskAgents, CancelAsk, NameFolder, AskFolder, T3Add, T3Remove, Retry,
     // A request
     Answer, AskedProvider, MacAllow, MacLater,
     // Pairing and invites
     PairMode, Invitation, Pair, Join, PasteCode, CancelTask,
-    OfferKind, OfferAgent, OfferShare, OfferRights, OfferExtra, OfferLife, CreateInvite, CopyInvite, RevokeInvite,
+    OfferKind, OfferAgent, OfferShare, OfferRights, OfferNetwork, OfferLife, CreateInvite, CopyInvite, RevokeInvite,
     // Settings
     Login, Advanced, Save,
 }
@@ -85,6 +85,9 @@ widens :: proc(a: ^App, i: Intent) -> bool {
         return true
     case .Network:
         for f in r.folders { if f.name == i.value { return f.mask & eco.CAP_NET == 0 } }
+    case .AskAgents:
+        d := find_device(a, i.key)
+        return d != nil && !agents_folder(a, d.key, i.value)
     case .AddFolder, .Browse, .Invitation, .CreateInvite, .CopyInvite, .Join, .Pair, .Save, .T3Add: return true
     }
     return false
@@ -113,6 +116,7 @@ folder_chosen :: proc(a: ^App, path: string) {
     a.refresh = 0
     if a.page == .Invite { replace(&a.offer.share, name) }
     if a.browse_name == "" && a.browse_for != "" { change(a, {"access", "grant", a.browse_for, name, "r"}) }
+    if a.browse_ask != "" { ask(a, a.browse_ask, ASK_AGENTS, name) }
 }
 
 // A new name for a folder, from its own.
@@ -143,9 +147,10 @@ BLIND :: "This could be a remote click. Choose Watch or None first."
 
 dispatch :: proc(a: ^App, i: Intent) {
     a.dirty = true
-    if a.menu != .None && i.kind != .Menu && i.kind != .Confirm { a.menu = .None }
-    confirmed := a.confirm
-    if i.kind != .Edit { a.confirm = .None }
+    confirmed, menu := a.confirm, a.menu
+    // Cancel takes back the question and not the menu that it is in.
+    if i.kind != .Menu && i.kind != .Confirm && !(i.kind == .Cancel && confirmed != .None) { a.menu = .None }
+    if i.kind != .Edit { a.confirm, a.confirm_since = .None, 0 }
     if widens(a, i) && blind_control(a) { notice(a, BLIND); return }
     switch i.kind {
     case .None:
@@ -154,19 +159,24 @@ dispatch :: proc(a: ^App, i: Intent) {
         a.page, a.scroll, a.refresh = Page(i.index), 0, 0
         a.advanced, a.naming_folder, a.focus = false, false, nil
         for text in ([]^string{&a.invite_code, &a.invite_input, &a.device, &a.result, &a.alias, &a.address, &a.note}) { replace(text, "") }
-        a.offer = {agents = 15, life = 1}
+        a.offer = {agents = 7, life = 1}
         if a.page == .Pair { a.pair_mode = 0 }
+        if i.field != nil { a.advanced, a.focus = true, i.field; fill_drafts(a) }
     case .Device:
         dispatch(a, {kind = .Page, index = int(Page.Device)})
         replace(&a.device, i.key)
+    case .Manage:
+        dispatch(a, {kind = .Device, key = i.key})
+        show(a, true)
     case .Edit: a.focus = i.field
     case .Cancel: a.naming_folder = false
     case .Menu:
         a.menu = .None if a.menu == Menu(i.index) else Menu(i.index)
         a.menu_first = 0
     case .Confirm:
-        a.confirm = Confirm(i.index)
+        confirm(a, Confirm(i.index))
         replace(&a.confirm_name, i.value)
+    case .Copy: put_clipboard(a, i.value)
     case .Start: a.wanted, a.refresh = true, 0
     case .Clean: clean(a)
 
@@ -186,6 +196,7 @@ dispatch :: proc(a: ^App, i: Intent) {
     case .Browse:
         replace(&a.browse_for, i.key)
         replace(&a.browse_name, i.value)
+        replace(&a.browse_ask, i.extra)
         if !a.visible { show(a, true) }
         s.ShowOpenFolderDialog(folder_callback, nil, a.window, nil, false)
     case .Revoke: change(a, {"access", "revoke", i.key, i.value})
@@ -198,7 +209,7 @@ dispatch :: proc(a: ^App, i: Intent) {
     case .Accounts:
         if i.index == 1 {
             d := find_device(a, i.key)
-            if d == nil || eco.agent_admin(d.host if d.host != "" else d.key, {"allow"}, d.key) != 0 { failed(a) }
+            if d == nil || eco.agent_admin(d.host if d.host != "" else d.key, {"allow", "--no-usage"}, d.key) != 0 { failed(a) }
         } else {
             if pub, valid := eco.parse_peer(i.key); !valid || !eco.save_agent_grant(pub, {}) { failed(a) }
             if device_access(a, i.key).agents_once { send(a, fmt.tprintf("end-agents\t%s", i.key)) }
@@ -225,17 +236,14 @@ dispatch :: proc(a: ^App, i: Intent) {
     case .View: open_desktop(a, i.key, i.index == 1)
     case .Shell: terminal(a, i.key, i.value)
     case .Ask:
-        if i.value == ASK_AGENTS && i.extra == "" {
-            d := find_device(a, i.key)
-            folders := agents_folders(a, d) if d != nil else nil
-            switch len(folders) {
-            case 0: tell(a, i.key, fmt.tprintf("Its agents need a folder here. Give %s one first.", i.key))
-            case 1: ask(a, i.key, ASK_AGENTS, folders[0])
-            case: a.menu, a.menu_first = .Agents, 0
-            }
-            return
-        }
-        ask(a, i.key, i.value, i.extra)
+        if i.value != ASK_AGENTS { ask(a, i.key, i.value); return }
+        if d := find_device(a, i.key); d == nil || d.key == "" { tell(a, i.key, plain_error("pair both ways", i.key)) }
+        else if menu != .Agents { a.menu, a.menu_first = .Agents, 0 }
+    case .AskAgents:
+        d := find_device(a, i.key)
+        if d == nil { return }
+        if !agents_folder(a, d.key, i.value) { change(a, {"access", "grant", d.key, i.value, "r"}) }
+        ask(a, i.key, ASK_AGENTS, i.value)
     case .CancelAsk: stop(&a.ask.process)
     case .NameFolder:
         a.naming_folder, a.focus = true, &a.folder_name
@@ -259,7 +267,7 @@ dispatch :: proc(a: ^App, i: Intent) {
         replace(&a.answered, i.key)
         send(a, command)
     case .AskedProvider:
-        if mask := a.agent_mask ~ (1<<uint(i.index)); mask != 0 { a.agent_mask = mask }
+        if mask := a.agent_mask ~ (1<<uint(i.index)); mask & 7 != 0 { a.agent_mask = mask }
     case .MacAllow:
         when ODIN_OS == .Darwin {
             // The first request adds Eco to the list and shows the macOS dialog. It appears once.
@@ -287,12 +295,12 @@ dispatch :: proc(a: ^App, i: Intent) {
     case .OfferAgent: a.offer.agents ~= u8(1)<<uint(i.index)
     case .OfferShare: replace(&a.offer.share, i.value)
     case .OfferRights: a.offer.rights = i.index
-    case .OfferExtra: a.offer.extras ~= u8(i.index)
+    case .OfferNetwork: a.offer.network = !a.offer.network
     case .OfferLife: a.offer.life = i.index
     case .CreateInvite:
-        if a.offer.kind == .Full && confirmed != .Invite { a.confirm = .Invite; return }
+        if a.offer.kind == .Full && confirmed != .Invite { confirm(a, .Invite); return }
         create_invite(a)
-    case .CopyInvite: copy_invite(a)
+    case .CopyInvite: put_clipboard(a, a.invite_code)
     case .RevokeInvite: if !eco.revoke_unattended(i.key) { failed(a) }; a.refresh = 0
 
     case .Login:
@@ -313,6 +321,14 @@ dispatch :: proc(a: ^App, i: Intent) {
     case .Advanced: a.advanced = !a.advanced; fill_drafts(a)
     case .Save: save_settings(a)
     }
+}
+
+confirm :: proc(a: ^App, what: Confirm) { a.confirm, a.confirm_since = what, max(1, s.GetTicks()) }
+
+put_clipboard :: proc(a: ^App, text: string) {
+    if !s.SetClipboardText(z(text)) { notice(a, "Eco cannot use the clipboard here."); return }
+    replace(&a.copied, text)
+    a.copied_until = s.GetTicks()+1500
 }
 
 // Puts a file that Eco cannot read aside and goes on without it.

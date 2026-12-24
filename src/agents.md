@@ -109,16 +109,16 @@ eco --host mac --share mirai list .
 
 ### Request access from the project computer
 
-Open **casa** in Eco and choose **Ask** next to **Its AI accounts**. With more than one folder shared with casa, select
-which one. The equivalent CLI is `eco --host casa --share mirai agents request`.
+Open **casa** in Eco, choose **Ask** next to **Its AI accounts** and select the folder where its agents will work. A folder
+that casa does not have yet is shared with it as **Read**. Raise it to **Edit** or **Edit and run** above if they need it. The equivalent CLI is `eco --host casa --share mirai agents request`.
 The request travels on the device connection. Only the folder name is sent. Keep the
 command running until the other computer responds or cancel it. The listener holds the
 request for up to five minutes. A newer request of the device, for agents, a folder or the
 screen, replaces it.
 
 On the **agent computer** a window asks by itself. Select Codex, Claude Code or Antigravity in any combination and
-choose **Allow once**, **Always allow** or **Deny**. Subscription statistics are included. **Show my limits**, on the page of
-the device, or `no-usage` below withholds them. Sending prompts can spend quota either way.
+choose **Allow once**, **Always allow** or **Deny**. Subscription statistics are not included unless you turn on
+**Share my usage limits** there or on the page of the device. With the CLI choose `usage` or `no-usage`. Sending prompts can spend quota either way.
 An approval covers the selected agents for that device and folder. It adds no file,
 desktop or shell permissions on either computer.
 

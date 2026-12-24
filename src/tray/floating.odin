@@ -13,12 +13,14 @@ Marker :: struct {
     key: string,
     row: Screen_Row, // of this frame
     placed, dragging: bool,
+    control_until: u64,
     grab: Point,
 }
 
-POPUP_W :: 400
+POPUP_W :: 312
+EDGE :: 12 // inside the popup
 POPUP_BG :: 0x143630
-MARKER_H :: 40
+MARKER_H :: 28
 FLOAT_GAP :: 12
 // A click meant for what was there before does not answer.
 CLICK_GUARD :: 700 // ms
@@ -40,6 +42,13 @@ open_float :: proc(p: ^Pane, title: cstring) -> bool {
     p.window = s.CreateWindowWithProperties(props)
     _ = s.SetHint(s.HINT_X11_FORCE_OVERRIDE_REDIRECT, "0")
     if p.window == nil { return false }
+    when ODIN_OS == .Windows {
+        // Windows 11 rounds it, with smooth edges and a shadow. Before that it is a plain rectangle.
+        hwnd := win.HWND(s.GetPointerProperty(s.GetWindowProperties(p.window), s.PROP_WINDOW_WIN32_HWND_POINTER, nil))
+        round, none := i32(2), u32(0xfffffffe) // DWMWCP_ROUND, DWMWA_COLOR_NONE
+        _ = win.DwmSetWindowAttribute(hwnd, u32(win.DWMWINDOWATTRIBUTE.DWMWA_WINDOW_CORNER_PREFERENCE), &round, size_of(round))
+        _ = win.DwmSetWindowAttribute(hwnd, u32(win.DWMWINDOWATTRIBUTE.DWMWA_BORDER_COLOR), &none, size_of(none))
+    }
     p.renderer = s.CreateRenderer(p.window, nil)
     return p.renderer != nil && open_pane(p) && measure(p)
 }
@@ -61,32 +70,31 @@ resize :: proc(p: ^Pane, w, h: int) {
     ww, wh := i32(math.ceil(f32(w)*p.window_scale)), i32(math.ceil(f32(h)*p.window_scale))
     _ = s.SetWindowSize(p.window, ww, wh)
     _ = s.SyncWindow(p.window)
-    when ODIN_OS == .Windows {
-        hwnd := win.HWND(s.GetPointerProperty(s.GetWindowProperties(p.window), s.PROP_WINDOW_WIN32_HWND_POINTER, nil))
-        round := i32(f32(min(h, 40))*p.window_scale)
-        if hwnd != nil { win.SetWindowRgn(hwnd, CreateRoundRectRgn(0, 0, ww+1, wh+1, round, round), true) }
-    }
 }
 
-when ODIN_OS == .Windows {
-    foreign import gdi "system:gdi32.lib"
-    @(default_calling_convention = "system")
-    foreign gdi { CreateRoundRectRgn :: proc(x1, y1, x2, y2, w, h: i32) -> win.HRGN --- }
-}
-
-// Clears the window and draws its background, with a thin edge to tell it from what is behind.
+// Nothing at all around the shape: what is transparent still adds its color to what is behind. The shadow
+// of the system tells the window apart.
 begin_float :: proc(p: ^Pane, color: u32, radius: int) -> bool {
     if !measure(p) { return false }
     p.base = color
-    _ = s.SetRenderDrawColor(p.renderer, u8(line>>16 & 255), u8(line>>8 & 255), u8(line & 255), 255 when ODIN_OS == .Windows else 0)
+    _ = s.SetRenderDrawColor(p.renderer, 0, 0, 0, 0)
     _ = s.RenderClear(p.renderer)
-    fill(p, {0, 0, p.width, p.height}, 0x2f4a4b, radius)
-    fill(p, {1, 1, p.width-2, p.height-2}, color, radius-1)
+    fill(p, {0, 0, p.width, p.height}, color, 0 when ODIN_OS == .Windows else radius)
     return true
+}
+
+shadow :: proc(p: ^Pane) {
+    when ODIN_OS == .Darwin {
+        size := [2]int{p.width, p.height}
+        if p.shadow == size { return }
+        p.shadow = size
+        if panel := s.GetPointerProperty(s.GetWindowProperties(p.window), s.PROP_WINDOW_COCOA_WINDOW_POINTER, nil); panel != nil { eco_mac_shadow(panel) }
+    }
 }
 
 end_float :: proc(p: ^Pane) {
     _ = s.RenderPresent(p.renderer)
+    defer shadow(p)
     if p.shown { return }
     p.shown = true
     _ = s.SetHint(s.HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0")
@@ -101,12 +109,13 @@ end_float :: proc(p: ^Pane) {
 hide_float :: proc(p: ^Pane) {
     if !p.shown { return }
     _ = s.HideWindow(p.window)
-    p.shown, p.mx, p.my = false, -1, -1
+    p.shown, p.shadow, p.mx, p.my = false, {}, -1, -1
 }
 
 // Keeps what floats in its place and on top. True when something has to be drawn.
 poll_floating :: proc(a: ^App, now: u64) -> (dirty: bool) {
     if a.popup_since != 0 && now >= a.popup_since+CLICK_GUARD { a.popup_since = 0; dirty = true }
+    for &m in a.markers { if m.control_until != 0 && now >= m.control_until { m.control_until = 0; dirty = true } }
     when ODIN_OS == .Darwin {
         // macOS tells only the window with the keyboard that the mouse is over it.
         hover :: proc(p: ^Pane) -> bool {
@@ -138,12 +147,15 @@ poll_floating :: proc(a: ^App, now: u64) -> (dirty: bool) {
 }
 
 draw_floating :: proc(a: ^App, now: u64) {
-    draw_markers(a)
+    draw_markers(a, now)
     draw_popup(a, now)
 }
 
+// Pictures and clicks sent one by one take turns. Control stays for as long as the server shows one of them.
+CONTROL_LINGER :: 3000 // ms
+
 // One for each person. The marker of someone stays where the owner left it until they go.
-draw_markers :: proc(a: ^App) {
+draw_markers :: proc(a: ^App, now: u64) {
     for &m in a.markers { m.row = {} }
     next: for r in a.status.screens {
         for &m in a.markers { if m.key == r.key { m.row = {r.key, r.label, r.control || m.row.control, r.once}; continue next } }
@@ -160,11 +172,13 @@ draw_markers :: proc(a: ^App) {
     }
     for &m, i in a.markers {
         if m.key == "" { continue }
-        if m.row.key == "" { hide_float(&m); m.dragging = false; replace(&m.key, ""); continue }
+        if m.row.key == "" { hide_float(&m); m.dragging, m.control_until = false, 0; replace(&m.key, ""); continue }
+        if m.row.control { m.control_until = now+CONTROL_LINGER }
+        // The owner may have taken it away since.
+        if r := device_access(a, m.key); now < m.control_until && (r.full || r.screen == .Control) { m.row.control = true }
         name := device_name(a, m.key, m.row.label)
-        labels := screen_labels
         name_w := min(text_width(&m, name), 180)
-        resize(&m, 13+17+9+name_w+14+segment_width(&m, labels[:])+4, MARKER_H)
+        resize(&m, 31+name_w+4+22+3, MARKER_H)
         if !m.placed {
             m.placed = true
             area, scale := float_area(s.GetPrimaryDisplay()), m.window_scale
@@ -172,10 +186,13 @@ draw_markers :: proc(a: ^App) {
                                     area.y+i32(f32(FLOAT_GAP+i*(MARKER_H+8))*scale))
         }
         if !begin_float(&m, bg, MARKER_H/2) { a.marker_ok = false; continue }
-        icon(&m, .Pointer if m.row.control else .Eye, 13, MARKER_H/2, warn if m.row.control else accent)
-        text(&m, {39, 0, name_w, MARKER_H}, name)
-        right := m.width-4
-        segment_left(&m, &right, MARKER_H/2, labels[:], 2 if m.row.control else 1, {kind = .Screen, key = m.key}, true, 16)
+        icon(&m, .Pointer if m.row.control else .Eye, 10, MARKER_H/2, warn if m.row.control else accent, 14)
+        text(&m, {31, 0, name_w, MARKER_H}, name)
+        // What they may do is changed on their page.
+        pencil := Box{m.width-25, 3, 22, 22}
+        hover := hit_area(&m, {pencil.x-3, 0, 28, MARKER_H}, {kind = .Manage, key = m.key})
+        if hover { fill(&m, pencil, hover_bg, 11) }
+        icon(&m, .Pencil, pencil.x+5, MARKER_H/2, ink if hover else muted, 12)
         end_float(&m)
     }
 }
@@ -206,7 +223,7 @@ request_text :: proc(a: ^App) -> string {
     name := device_name(a, q.key, q.label)
     switch {
     case q.agents: return fmt.tprintf("%s wants to use your AI accounts", name)
-    case q.name == eco.REQUEST_PC: return fmt.tprintf("%s wants full access to this computer", name)
+    case q.name == eco.REQUEST_PC: return fmt.tprintf("%s wants full access: your screen, all files and a terminal", name)
     case q.name == eco.REQUEST_CONTROL: return fmt.tprintf("%s wants to control your screen", name)
     case q.name == eco.REQUEST_WATCH: return fmt.tprintf("%s wants to watch your screen", name)
     case q.mask == 0: return fmt.tprintf("%s asks for a folder called %s", name, q.name)
@@ -231,27 +248,31 @@ draw_popup :: proc(a: ^App, now: u64) {
     pair, agents := a.status.pending.ticket != "", a.status.access.agents
     unknown := !pair && !agents && a.status.access.mask == 0
     title := request_text(a)
-    height := 18+paragraph(p, 20, 0, POPUP_W-40, title, draw = false, size = .Large)
-    body := height+14
-    if pair { height += 80 }
-    if agents { height += 48 }
+    height := EDGE+paragraph(p, 0, 0, POPUP_W-2*EDGE, title, draw = false)
+    body := height+8
+    if pair { height += 56 }
+    if agents { height += 60 }
     note := a.message if !a.visible else ""
-    if note != "" { height += 10+paragraph(p, 20, 0, POPUP_W-40, note, draw = false, size = .Small) }
-    height += 16+34+18
+    if note != "" { height += 8+paragraph(p, 0, 0, POPUP_W-2*EDGE, note, draw = false, size = .Small) }
+    height += GAP+H+EDGE
     popup_place(p, height)
-    if !begin_float(p, POPUP_BG, 14) { return }
-    y := 18+paragraph(p, 20, 18, POPUP_W-40, title, ink, .Large)
+    if !begin_float(p, POPUP_BG, CARD_R) { return }
+    y := EDGE+paragraph(p, EDGE, EDGE, POPUP_W-2*EDGE, title, ink)
     if pair {
-        text(p, {20, body, 200, 34}, a.status.pending.code, accent, .Title)
-        text(p, {20, body+38, POPUP_W-40, 20}, "Pair only if the other screen shows this number.", 0xc3d6d3, .Small)
-        y += 80
+        text(p, {EDGE, body, 200, 26}, a.status.pending.code, accent, .Title)
+        text(p, {EDGE, body+29, POPUP_W-2*EDGE, 18}, "Pair only if the other screen shows this number.", 0xc3d6d3, .Small)
+        y += 56
     }
-    if agents { provider_chips(p, 20, body+15, a.agent_mask, {kind = .AskedProvider}); y += 48 }
-    if note != "" { y += 10+paragraph(p, 20, y+10, POPUP_W-40, note, warn, .Small) }
+    if agents {
+        provider_chips(p, EDGE, body+12, a.agent_mask, {kind = .AskedProvider})
+        _ = chip(p, EDGE, body+40, LIMITS_LABEL, a.agent_mask & LIMITS != 0, {kind = .AskedProvider, index = 3})
+        y += 60
+    }
+    if note != "" { y += 8+paragraph(p, EDGE, y+8, POPUP_W-2*EDGE, note, warn, .Small) }
     p.dim = a.popup_since != 0
-    y += 16+17
-    button(p, {14, y-17, button_width(p, "Deny", .Danger), 34}, "Deny", {kind = .Answer, key = ticket, index = int(Answer.Deny)}, .Danger)
-    right := p.width-20
+    y += GAP+H/2
+    button(p, {EDGE-6, y-H/2, button_width(p, "Deny", .Danger), H}, "Deny", {kind = .Answer, key = ticket, index = int(Answer.Deny)}, .Danger)
+    right := p.width-EDGE
     switch {
     case pair: button_left(p, &right, y, "Pair", {kind = .Answer, key = ticket, index = int(Answer.Always)}, .Primary)
     case unknown: button_left(p, &right, y, "Choose folder", {kind = .Browse, value = a.status.access.name}, .Primary)
@@ -277,11 +298,11 @@ popup_place :: proc(p: ^Pane, height: int) {
 // The owner allowed the screen, and macOS has a switch of its own for it.
 draw_mac_popup :: proc(a: ^App) {
     p := &a.popup
-    popup_place(p, 62+48*mac_rows(a))
-    if !begin_float(p, POPUP_BG, 14) { return }
-    text(p, {20, 16, POPUP_W-80, 28}, "macOS has to allow it too", ink, .Large)
-    right := POPUP_W-14
-    cross_left(p, &right, 30, {kind = .MacLater})
-    mac_switches(a, p, 20, 52, POPUP_W-20)
+    popup_place(p, 8+H+MAC_ROW*mac_rows(a)+8)
+    if !begin_float(p, POPUP_BG, CARD_R) { return }
+    text(p, {EDGE, 8, POPUP_W-2*EDGE-ICON-4, H}, MAC_TITLE, warn)
+    right := POPUP_W-EDGE
+    cross_left(p, &right, 8+H/2, {kind = .MacLater})
+    mac_switches(a, p, EDGE, 8+H, POPUP_W-EDGE, .Small)
     end_float(p)
 }

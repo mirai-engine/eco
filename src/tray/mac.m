@@ -79,6 +79,14 @@ void eco_mac_front(void *window) {
         panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary |
                                    NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
         [panel orderFrontRegardless];
+    }
+}
+
+// The shadow follows what is drawn. SDL leaves transparent windows without one.
+void eco_mac_shadow(void *window) {
+    @autoreleasepool {
+        NSWindow *panel = (__bridge NSWindow *)window;
+        panel.hasShadow = YES;
         [panel invalidateShadow];
     }
 }

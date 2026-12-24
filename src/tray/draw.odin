@@ -28,8 +28,22 @@ warn_bg    :: 0x2c281f
 danger     :: 0xff9c9c
 switch_off :: 0x506667
 
-Size :: enum {Small, Body, Large, Title}
-font_sizes :: [Size]f32{.Small = 13, .Body = 15, .Large = 17, .Title = 23}
+Size :: enum {Small, Body, Title}
+font_sizes :: [Size]f32{.Small = 12, .Body = 13, .Title = 17}
+
+// The measures of every page, in points.
+HEADER :: 48
+ROW :: 40
+SUB :: 34    // a row that belongs to the one before
+H :: 26      // what is pressed
+R :: 7       // its corners
+CARD_R :: 10
+M :: 16      // around the cards
+PAD :: 3     // over the first row of a card and under the last
+GAP :: 12    // between cards, and before a word that is not in a button
+ICON :: 15
+X :: M+12    // where what is in a card starts
+L :: X+ICON+9 // and the words after an icon
 
 // A window and what draws in it. Measures are points of the design, not pixels.
 Pane :: struct {
@@ -38,6 +52,7 @@ Pane :: struct {
     engine: ^t.TextEngine,
     fonts: [Size]^t.Font,
     width, height, mx, my: int,
+    shadow: [2]int,           // the size of what has one
     clip, cover: Box,         // where the page shows, and what an open menu hides of it
     scale, window_scale: f32, // pixels and window units in a point
     base: u32,                // what is under the dimmed parts
@@ -205,6 +220,15 @@ paragraph :: proc(p: ^Pane, x, y, w: int, label: string, color: u32 = muted, siz
     return int(math.ceil(f32(th)/max(p.scale, 0.1)))
 }
 
+// The same, in the middle of a row that is as high as it needs.
+wrapped :: proc(p: ^Pane, x, y, w: int, label: string, color: u32) -> int {
+    if text_width(p, label) <= w { text(p, {x, y, w, H}, label, color); return H }
+    lines := paragraph(p, x, y, w, label, draw = false)
+    row := max(H, lines)
+    _ = paragraph(p, x, y+(row-lines)/2, w, label, color)
+    return row
+}
+
 // Takes clicks on the part of the box that shows. True while the mouse is on it.
 hit_area :: proc(p: ^Pane, r: Box, intent: Intent) -> bool {
     if p.dim || intent.kind == .None { return false }
@@ -223,110 +247,135 @@ hit_at :: proc(p: ^Pane, x, y: int) -> (Hit, bool) {
 
 Style :: enum {Normal, Primary, Danger, Quiet}
 
+// What is small to see is easier to hit.
+grow :: proc(r: Box) -> Box { return {r.x, r.y-3, r.w, r.h+6} }
+
 button :: proc(p: ^Pane, r: Box, label: string, intent: Intent, style := Style.Normal, glyph := Glyph.None) {
-    hover := hit_area(p, r, intent)
+    hover := hit_area(p, grow(r), intent)
     fg: u32 = ink
     switch style {
-    case .Normal: fill(p, r, hover_bg if hover else control_bg, 9)
-    case .Primary: fill(p, r, 0x90ffdf if hover else accent, 9); fg = bg
+    case .Normal: fill(p, r, hover_bg if hover else control_bg, R)
+    case .Primary: fill(p, r, 0x90ffdf if hover else accent, R); fg = bg
     case .Danger: fg = 0xffc4c4 if hover else danger
     case .Quiet: fg = ink if hover else muted
     }
-    x := r.x+(r.w-text_width(p, label)-(24 if glyph != .None else 0))/2
-    if glyph != .None { icon(p, glyph, x, r.y+r.h/2, fg); x += 24 }
+    x := r.x+(r.w-text_width(p, label)-(ICON+5 if glyph != .None else 0))/2
+    if glyph != .None { icon(p, glyph, x, r.y+r.h/2, fg); x += ICON+5 }
     text(p, {x, r.y, r.x+r.w-x, r.h}, label, fg)
 }
 
 button_width :: proc(p: ^Pane, label: string, style := Style.Normal, glyph := Glyph.None) -> int {
-    return text_width(p, label)+(24 if glyph != .None else 0)+(30 if style < .Danger else 12)
+    return text_width(p, label)+(ICON+5 if glyph != .None else 0)+(20 if style < .Danger else 12)
 }
 
 // Buttons of a row go from its right edge to the left. y is the middle of the row.
 button_left :: proc(p: ^Pane, right: ^int, y: int, label: string, intent: Intent, style := Style.Normal, glyph := Glyph.None) {
     w := button_width(p, label, style, glyph)
     right^ -= w
-    button(p, {right^, y-17, w, 34}, label, intent, style, glyph)
-    right^ -= 10
+    button(p, {right^, y-H/2, w, H}, label, intent, style, glyph)
+    right^ -= 8
 }
 
 note_left :: proc(p: ^Pane, right: ^int, y: int, label: string, color: u32 = warn) {
     if label == "" { return }
     w := text_width(p, label, .Small)
-    text(p, {right^-w-2, y-12, w+2, 24}, label, color, .Small)
-    right^ -= w+14
+    text(p, {right^-w-2, y-10, w+2, 20}, label, color, .Small)
+    right^ -= w+GAP
+}
+
+// A question in the place of the button that opened it. Cancel is where that click was, at least as wide.
+// The answer that destroys goes to its left, and neither takes clicks at once.
+ask_left :: proc(a: ^App, right: ^int, y, first: int, yes: string, intent: Intent, other := "", other_intent := Intent{}) {
+    a.dim = a.confirm_since != 0
+    w := max(first, button_width(a, "Cancel"))
+    right^ -= w
+    button(a, {right^, y-H/2, w, H}, "Cancel", {kind = .Cancel})
+    right^ -= 8
+    if other != "" { button_left(a, right, y, other, other_intent) }
+    button_left(a, right, y, yes, intent, .Danger)
+    a.dim = false
+}
+
+// Puts something on the clipboard. For a moment a tick says so in place of the words.
+copy_left :: proc(a: ^App, right: ^int, y: int, label, value: string, intent: Intent) {
+    if a.copied != value { button_left(a, right, y, label, intent); return }
+    w := button_width(a, label)
+    right^ -= w
+    r := Box{right^, y-H/2, w, H}
+    _ = hit_area(a, grow(r), intent)
+    fill(a, r, control_bg, R)
+    icon(a, .Tick, right^+(w-ICON)/2, y, accent)
+    right^ -= 8
 }
 
 cross_left :: proc(p: ^Pane, right: ^int, y: int, intent: Intent) {
-    r := Box{right^-29, y-15, 30, 30}
-    hover := hit_area(p, r, intent)
-    icon(p, .Cross, r.x+7, y, danger if hover else muted)
-    right^ -= 41
+    // The icon ends where everything else does.
+    hover := hit_area(p, {right^-ICON-6, y-15, ICON+12, 30}, intent)
+    icon(p, .Cross, right^-ICON+3, y, danger if hover else muted)
+    right^ -= ICON+GAP
 }
 
-SEG_PAD :: 11
+SEG_PAD :: 9
 segment_width :: proc(p: ^Pane, labels: []string) -> (w: int) {
     for label in labels { w += text_width(p, label, .Small)+2*SEG_PAD }
     return w+6
 }
 
 // `zero` is the first choice when it means nothing at all.
-segment_left :: proc(p: ^Pane, right: ^int, y: int, labels: []string, selected: int, intent: Intent, zero := false, radius := 9) {
+segment_left :: proc(p: ^Pane, right: ^int, y: int, labels: []string, selected: int, intent: Intent, zero := false) {
     right^ -= segment_width(p, labels)
-    fill(p, {right^, y-16, segment_width(p, labels), 33}, control_bg, radius)
+    fill(p, {right^, y-H/2, segment_width(p, labels), H}, control_bg, R)
     x := right^+3
     for label, i in labels {
-        part, intent := Box{x, y-13, text_width(p, label, .Small)+2*SEG_PAD, 27}, intent
+        part, intent := Box{x, y-H/2+3, text_width(p, label, .Small)+2*SEG_PAD, H-6}, intent
         intent.index = i
-        hover := hit_area(p, part, intent)
+        hover := hit_area(p, {part.x, y-H/2-2, part.w, H+4}, intent)
         neutral := zero && i == 0
-        if i == selected { fill(p, part, hover_bg if neutral else chosen_bg, radius-2) }
+        if i == selected { fill(p, part, hover_bg if neutral else chosen_bg, R-2) }
         fg: u32 = 0xa1b7b6
         if i == selected { fg = ink if neutral else chosen } else if hover { fg = ink }
         text(p, part, label, fg, .Small, true)
         x += part.w
     }
-    right^ -= 12
+    right^ -= GAP
 }
 
 toggle_left :: proc(p: ^Pane, right: ^int, y: int, on: bool) {
-    fill(p, {right^-38, y-11, 38, 22}, accent if on else switch_off, 11)
-    fill(p, {right^-(19 if on else 35), y-8, 16, 16}, bg if on else ink, 8)
-    right^ -= 50
+    fill(p, {right^-30, y-9, 30, 18}, accent if on else switch_off, 9)
+    fill(p, {right^-(15 if on else 27), y-6, 12, 12}, bg if on else ink, 6)
+    right^ -= 30+GAP
 }
 
 field :: proc(a: ^App, r: Box, target: ^string, hint: string, enter := Intent{}) {
-    _ = hit_area(a, r, {kind = .Edit, field = target})
+    _ = hit_area(a, grow(r), {kind = .Edit, field = target})
     focused := a.focus == target
     if focused { a.enter = enter }
-    fill(a, r, accent if focused else hover_bg, 9)
-    fill(a, {r.x+1, r.y+1, r.w-2, r.h-2}, 0x24423f if focused && a.selected else bg, 8)
+    fill(a, r, accent if focused else hover_bg, R)
+    fill(a, {r.x+1, r.y+1, r.w-2, r.h-2}, 0x24423f if focused && a.selected else bg, R-1)
     value := target^
-    inner := Box{r.x+12, r.y, r.w-24, r.h}
+    inner := Box{r.x+9, r.y, r.w-18, r.h}
     if focused && !a.selected {
         // The end is what is being written.
         for text_width(a, value) > inner.w-4 { value = value[1:]; for value != "" && value[0]&0xc0 == 0x80 { value = value[1:] } }
-        fill(a, {inner.x+text_width(a, value)+1, r.y+9, 1, r.h-18}, accent)
+        fill(a, {inner.x+text_width(a, value)+1, r.y+6, 1, r.h-12}, accent)
     }
     if value == "" { inner.x += 3 }
     text(a, inner, value if value != "" else hint, ink if value != "" else 0x6d8382)
 }
 
-rule :: proc(p: ^Pane, y: int) { fill(p, {42, y, p.width-84, 1}, line) }
+rule :: proc(p: ^Pane, y: int) { fill(p, {X, y, p.width-2*X, 1}, line) }
 
 // A row of a card. The caller adds what goes on the right.
 row :: proc(p: ^Pane, y, h: int, glyph: Glyph, label: string, on := true, right := 0, first := false) {
     if !first { rule(p, y) }
-    icon(p, glyph, 42, y+h/2, accent if on else muted)
-    text(p, {71, y, (right if right != 0 else p.width-42)-71, h}, label, ink if on else muted)
+    icon(p, glyph, X, y+h/2, accent if on else muted)
+    text(p, {L, y, (right if right != 0 else p.width-X)-L, h}, label, ink if on else muted)
 }
 
 switch_row :: proc(p: ^Pane, y: int, glyph: Glyph, label: string, on: bool, intent: Intent, note := "", first := false) {
-    _ = hit_area(p, {24, y, p.width-48, ROW}, intent)
-    right := p.width-42
+    _ = hit_area(p, {M, y, p.width-2*M, ROW}, intent)
+    right := p.width-X
     toggle_left(p, &right, y+ROW/2, on)
     note_left(p, &right, y+ROW/2, note)
     row(p, y, ROW, glyph, label, on, right, first)
 }
-
-ROW :: 56
-SUB :: 49
