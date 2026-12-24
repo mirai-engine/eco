@@ -138,8 +138,9 @@ invite_page :: proc(a: ^App, y0: int) -> int {
         y += SUB
     case .Workspace:
         label(a, y, "They can")
-        text(a, {COLUMN, y, 200, SUB}, level_name(eco.WORKSPACE_RIGHTS))
-        _ = chip(a, COLUMN+text_width(a, level_name(eco.WORKSPACE_RIGHTS))+GAP, y+SUB/2, "Network", o.network, {kind = .OfferNetwork})
+        rights :: "Edit it and run programs in it"
+        text(a, {COLUMN, y, 300, SUB}, rights)
+        _ = chip(a, COLUMN+text_width(a, rights)+GAP, y+SUB/2, "Network", o.network, {kind = .OfferNetwork})
         y += SUB
     case .Share:
         label(a, y, "Folder")
