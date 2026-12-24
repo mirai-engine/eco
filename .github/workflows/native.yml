@@ -110,3 +110,87 @@ jobs:
           name: windows-amd64
           path: bin/*
           if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:latest
+      options: --privileged
+    timeout-minutes: 30
+    steps:
+      - name: Install Odin and media libraries
+        run: |
+          pacman -Syu --noconfirm --needed base-devel clang git python python-gobject libarchive \
+              sdl3 sdl3_ttf ffmpeg libei pipewire libportal libxkbcommon glib2 libdbusmenu-glib liburing \
+              libx11 libxext libxfixes libxrandr libxtst libxi xorg-server-xvfb dbus iproute2
+          curl -fsSL --retry 3 -o /tmp/odin.tar.gz https://github.com/odin-lang/Odin/releases/download/dev-2026-12/odin-linux-amd64-dev-2026-12.tar.gz
+          echo 'ba6a84b22abf05827792352b859a573ddca5c25c7fd1743ca9194609b11fec01  /tmp/odin.tar.gz' | sha256sum -c -
+          mkdir /opt/odin && tar -xzf /tmp/odin.tar.gz -C /opt/odin
+          dirname "$(find /opt/odin -type f -name odin -print -quit)" >> "$GITHUB_PATH"
+          useradd -m builder
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build and check x64 binaries
+        run: |
+          chown -R builder .
+          cat > /tmp/check.sh <<'CHECK'
+          set -eux
+          odin version
+          ./src/build.sh
+          ./src/build.sh desktop
+          ./src/build.sh viewer
+          ./src/build.sh tray
+          ./bin/eco help
+          ./src/build.sh test
+          for test in desktop_pointer tools relay desktop_viewer shares unattended pty_job agents workspace \
+                      desktop_x11 desktop_stream tray lan; do
+              python3 -B "src/${test}_test.py"
+          done
+          ldd bin/eco bin/eco-tray bin/eco-desktop bin/eco-viewer.so
+          tar -czf linux-amd64.tar.gz -C bin eco eco-agents eco-tray eco-desktop eco-viewer.so
+          CHECK
+          runuser -u builder -- env PATH="$PATH" HOME=/home/builder dbus-run-session -- sh /tmp/check.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: linux-amd64
+          path: linux-amd64.tar.gz
+          if-no-files-found: error
+
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Odin and Zig
+        run: |
+          fetch() {
+              curl -fsSL --retry 3 -o "$RUNNER_TEMP/sdk" "$1"
+              echo "$2  $RUNNER_TEMP/sdk" | sha256sum -c -
+              mkdir "$RUNNER_TEMP/$3" && tar -xf "$RUNNER_TEMP/sdk" -C "$RUNNER_TEMP/$3"
+              dirname "$(find "$RUNNER_TEMP/$3" -type f -name "$3" -perm -u+x -print -quit)" >> "$GITHUB_PATH"
+          }
+          fetch https://github.com/odin-lang/Odin/releases/download/dev-2026-12/odin-linux-arm64-dev-2026-12.tar.gz \
+              5355be842234b095c9ba3389f41f269aa8f207046b0027de263fec18f106d935 odin
+          fetch https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz \
+              a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795 zig
+      - name: Build and check the static CLI
+        run: |
+          ./src/build.sh deps
+          mkdir -p obj bin/eco-agents
+          cp src/agents/*.py bin/eco-agents/
+          odin build src -collection:deps="$PWD/.eco-deps" -o:speed -build-mode:obj -out:obj/eco.o
+          zig cc -target aarch64-linux-musl -std=c11 -O2 -static -s -Wno-deprecated-declarations \
+              src/platform.c src/platform_linux.c obj/*.o -lm -o bin/eco
+          file bin/eco
+          ! ldd bin/eco
+          ./bin/eco help
+          for test in smoke relay shares; do python3 -B "src/${test}_test.py"; done
+          tar -czf linux-arm64-cli.tar.gz -C bin eco eco-agents
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: linux-arm64-cli
+          path: linux-arm64-cli.tar.gz
+          if-no-files-found: error

@@ -140,7 +140,7 @@ access_of_a_device :: proc(t: ^testing.T) {
     a.status, _ = parse_status("running\tRun\nonce\t"+KEY+"\t--pc\n")
     r = device_access(&a, KEY)
     testing.expect(t, r.full && r.full_once && r.screen == .Watch)
-    testing.expect(t, uses_here(&a, &Device{key = KEY}) == {items = {0 = {.Terminal, "Full access", true}}, count = 1, known = true})
+    testing.expect(t, uses_here(&a, &Device{key = KEY}) == {items = {0 = {.Terminal, "Full access", true}}, count = 1})
     // Running does not say that it can be edited, and choosing Run or Edit then gives more.
     a.policy.rules[0].mask = eco.CAP_READ|eco.CAP_RUN
     a.status, _ = parse_status("running\tRun\n")
@@ -238,8 +238,8 @@ what_the_list_says :: proc(t: ^testing.T) {
     set_remote(&a, "casa", "", "Cannot reach casa.", false, 0)
     testing.expect(t, uses_there(&a, &d) == {} && uses_here(&a, &d) == {})
     set_remote(&a, "casa", "", "", true, 0)
-    testing.expect(t, uses_there(&a, &d) == {known = true})
-    all := Uses{{{.Pointer, "Control screen", false}, {.Folder, "2 folders", false}, {.Spark, "AI accounts", false}}, 3, true}
+    testing.expect(t, uses_there(&a, &d) == {})
+    all := Uses{{{.Pointer, "Control screen", false}, {.Folder, "2 folders", false}, {.Spark, "AI accounts", false}}, 3}
     set_remote(&a, "casa", "--control\tvc\ndocs\tr\nwork\trwx\n--agents\tcodex\tdocs\n", "", true, 0)
     testing.expect_value(t, uses_there(&a, &d), all)
     set_remote(&a, "casa", "", "Cannot reach casa.", false, 0)

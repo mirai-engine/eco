@@ -462,7 +462,7 @@ the old file to `NAME.old-TIME` and goes on. After a clean policy the paired dev
 
 The list shows each computer, green while it is connected, with two columns. **They can use here** is what it may do on this
 computer: screen, folders, AI accounts or full access. **You can use there** is what it lets you do. Amber means only once.
-While the other computer is away its last answer stays, and the cell is empty if it never answered.
+While the other computer is away its last answer stays. An empty cell means nothing, or no answer yet.
 
 Below are the commands of other devices that still run here, in all peer and share namespaces under `ECO_JOBS` (default `ECO_HOME/jobs`). **Stop** requests cancellation using the same marker
 as `eco kill`. Open a device to change what it may do:

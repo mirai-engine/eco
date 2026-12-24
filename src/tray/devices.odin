@@ -107,11 +107,10 @@ LIST_HEAD :: 24
 
 // What a computer may do on another one. A row is as high as its lines need.
 Use :: struct {glyph: Glyph, label: string, once: bool}
-Uses :: struct {items: [3]Use, count: int, known: bool}
+Uses :: struct {items: [3]Use, count: int}
 
 uses :: proc(full, full_once: bool, screen: eco.Screen, screen_once: bool, folders: []Folder, agents, agents_once: bool) -> (r: Uses) {
     add :: proc(r: ^Uses, use: Use) { r.items[r.count] = use; r.count += 1 }
-    r.known = true
     if full { add(&r, {.Terminal, "Full access", full_once}) }
     else {
         if screen != .None { add(&r, {.Pointer if screen == .Control else .Eye, "Control screen" if screen == .Control else "Watch screen", screen_once}) }
@@ -187,7 +186,6 @@ device_row :: proc(a: ^App, y, h: int, d: ^Device, row: [2]Uses, first: bool) {
     for i in 0..<2 {
         cell := row[i]
         x := there if i == 1 else here
-        if cell.known && cell.count == 0 { text(a, {x, middle-LIST_LINE/2, w, LIST_LINE}, "Nothing", 0x7d9392, .Small) }
         for use, j in cell.items[:cell.count] {
             line := middle-cell.count*LIST_LINE/2+j*LIST_LINE
             icon(a, use.glyph, x, line+LIST_LINE/2, warn if use.once else accent, 13)

@@ -26,7 +26,8 @@ Open Eco.exe. Keep the app folder next to it.
 - The command line is app\\eco.exe.
 
 Upgrading: quit the old Eco, extract this ZIP into a new folder and turn Start on login on again. Programs
-that call eco.exe need its new path. Your keys, devices, folders and permissions are kept.
+that call eco.exe need its new path. Update both computers. Your keys and devices are kept; coming from 0.13
+or older, Eco asks to start the permissions over, so choose again what each device may do.
 """
 
 
