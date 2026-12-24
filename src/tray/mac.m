@@ -30,6 +30,57 @@ void eco_mac_started(void) {
     handler = [EcoReopen new];
     [NSAppleEventManager.sharedAppleEventManager setEventHandler:handler andSelector:@selector(reopen:reply:)
                                                    forEventClass:kCoreEventClass andEventID:kAEReopenApplication];
+    // App Nap would delay the word that keeps a screen session alive.
+    static id<NSObject> activity;
+    activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                                                            reason:@"Shows who uses the screen"];
+    (void)activity;
+}
+
+// A window over everything, full-screen apps too, that never takes the keyboard from the app in use.
+@interface EcoPanel : NSPanel
+@end
+@implementation EcoPanel
+- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeMainWindow { return NO; }
+@end
+
+// The first click counts, as this window never has the keyboard to get another.
+@interface EcoPanelView : NSView
+@end
+@implementation EcoPanelView
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+@end
+
+void *eco_mac_panel(void) {
+    @autoreleasepool {
+        EcoPanel *panel = [[EcoPanel alloc] initWithContentRect:NSMakeRect(0, 0, 400, 40)
+                                                      styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                                                        backing:NSBackingStoreBuffered defer:NO];
+        panel.contentView = [EcoPanelView new];
+        panel.hidesOnDeactivate = NO;
+        panel.canHide = NO;
+        panel.releasedWhenClosed = NO;
+        panel.opaque = NO;
+        panel.backgroundColor = NSColor.clearColor;
+        panel.hasShadow = YES;
+        panel.level = NSStatusWindowLevel;
+        panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                   NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
+        return (void *)CFBridgingRetain(panel);
+    }
+}
+
+// SDL sets a few of these again when it adopts the window.
+void eco_mac_front(void *window) {
+    @autoreleasepool {
+        NSWindow *panel = (__bridge NSWindow *)window;
+        panel.level = NSStatusWindowLevel;
+        panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                   NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
+        [panel orderFrontRegardless];
+        [panel invalidateShadow];
+    }
 }
 
 int eco_mac_at_login(void) { return login; }

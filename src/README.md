@@ -361,7 +361,7 @@ For LLVM-MinGW, put both import libraries in `$SDL3_ROOT/lib` and run
 On macOS, use the [local app installer](#local-macos-installation) to keep the CLI, tray and
 desktop components together. The login agent associates its network requests with Eco.
 
-**Start on login** manages only the current user's registration. It uses
+**Open at login**, in **Settings**, manages only the current user's registration. It uses
 `$XDG_CONFIG_HOME/autostart/eco-tray.desktop` (default `~/.config/autostart` on Linux),
 `~/Library/LaunchAgents/com.eco.tray.plist` on macOS and the `EcoTray` value under
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows. Status checks the saved
@@ -371,7 +371,7 @@ the environment, so set any custom `ECO_HOME` there as well.
 On Plasma 6, the tray exports `org.kde.StatusNotifierItem` on the session bus and registers
 with `org.kde.StatusNotifierWatcher` whenever it appears. Primary activation toggles the
 window. The desktop reads the context menu from `/Menu`. Windows and macOS use SDL's native
-tray menus with Show/Hide as the first action. Gray means stopped, green means running and
+tray menus. **Open the screen of** lists the computers that you can reach. Gray means stopped, green means running and
 amber means a device is waiting for approval. Esc leaves the current field or detail view,
 then hides the window. Closing the window also hides it. Use Ctrl+Q or the tray menu to quit.
 Launching the tray again for the same Eco home brings it back. Quit stops the managed
@@ -382,15 +382,15 @@ persistent remote jobs running.
 
 Move `Eco.app` to **Applications** and open it. It has a Dock icon while its window is open and
 a menu bar icon until you choose **Quit**. Quit stops everything Eco started and nothing opens
-it again. **Open Eco at login** is off by default. It uses a normal login item called Eco, which
+it again. **Open at login** is off by default. It uses a normal login item called Eco, which
 you can also turn off in **System Settings → General → Login Items**. Opening the app replaces
 the agent file that earlier versions used and keeps your choice.
 
 | macOS asks for | When | Needed for |
 | --- | --- | --- |
 | Local Network | You allow connections or connect to a computer on your network | Reaching your other computers |
-| Screen Recording | You press **Allow…** after letting a device watch or control this screen | That device seeing this screen |
-| Accessibility | You press **Allow…** after letting a device control this screen | That device using the mouse and keyboard |
+| Screen Recording | You press **Allow** after letting a device watch or control this screen | That device seeing this screen |
+| Accessibility | You press **Allow** after letting a device control this screen | That device using the mouse and keyboard |
 | Desktop, Documents and similar folders | A device or agent first opens a file there | Only folders you share or full access |
 
 Controlling another computer and using its agents need neither Screen Recording nor
@@ -439,11 +439,9 @@ atomically replaced. Restart the tray after editing this file directly.
 | --- | --- |
 | `listen_addr` | `0.0.0.0:8443` on all IPv4 interfaces. Use `127.0.0.1:8443` for local tests. |
 | `root_path` | Absolute home directory. Choose a narrower root before enabling access. |
-| `agent_command` | One executable name only. GPT uses `codex`, Gemini uses `gemini`, Claude uses `claude` (default). |
 | `terminal_command` | An installed Linux terminal such as `konsole -e`, `Terminal.app` on macOS or `wt.exe` on Windows. Quote an executable path containing spaces with double quotes. Extra flags are space-separated. |
 
-**Devices** manages every paired device and what it is allowed to do here. Eco accepts
-connections whenever it runs. **Settings** (gear icon) holds startup and the collapsible **Advanced** settings.
+**Settings** (gear icon) holds these under **Advanced**, with the coordinator. Eco accepts connections whenever it runs.
 What a device can do depends only on its own permissions: Eco Control always serves in `run` mode, and the
 mode stays as an argument of `eco serve`. The tray starts
 the desktop helper only while a device may watch or control the screen. On Linux the helper opens its capture backend on first use.
@@ -457,47 +455,68 @@ One server owns `ECO_HOME/server.lock` for its lifetime, across all listen addre
 Use a separate temporary `ECO_HOME` for isolated test servers.
 To manage its peers and jobs use the same trust store, policy and jobs directory.
 
-Compare the eight digits on both screens before approving. Each decision includes the displayed
-code and handshake ticket. A device with full access has the listener's permissions. Guests need explicit
-grants. In **Folders**, choose **Add folder**, enter a name and browse for a folder. The workspaces of your
-guests are there too, with **Delete workspace** for their files.
-Open a folder row to set permissions for future approvals. Choose **Read only**,
-**Read & write** or **Custom** for individual permissions. To run a program with GPU access,
-enable **Run** and **GPU** under **Custom**. **Network** lets those programs
-[connect to other computers](#network-of-scoped-commands).
-When the amber indicator signals a request, check the device key, name, path and permissions.
-Choose **Allow once**, **Always allow** or **Deny**. Full access includes commands as your account and
-control of the screen. To give access in advance, open the device under **Devices** and choose **Full
-access**, **Watch screen**, folders or agents. Full access and watching ask for confirmation. Turning full
-access on or off keeps the folders of the device and its screen permission. Agents are a separate permission and stay as they are.
-Revoke a grant or the peer itself to withdraw access. The local job list spans active workers
-in all peer and share namespaces under `ECO_JOBS` (default `ECO_HOME/jobs`). Select a row to
-inspect its owner and directory. **Stop job** requests cancellation using the same marker as
-`eco kill`.
+When Eco cannot read one of its files, it says which one and what starting over means. **Start with a clean one** renames
+the old file to `NAME.old-TIME` and goes on. After a clean policy the paired devices stay, without access.
+
+### What a device may do
+
+The list shows each device with a dot, green while it is connected, and icons for what it may do here: screen, folders,
+AI accounts or full access. Amber means only once. Below are the commands of other devices that still run here, in all
+peer and share namespaces under `ECO_JOBS` (default `ECO_HOME/jobs`). **Stop** requests cancellation using the same marker
+as `eco kill`. Open a device to change what it may do:
+
+| | |
+| --- | --- |
+| Screen | **None**, **Watch** or **Control**. It applies at once, also to a session that is open. |
+| Folders | **Add folder** offers the folders already shared and any other of this computer. Each one is **Read**, **Edit** or **Edit and run**. **Network off** appears with the last one. Click it to let those programs [connect to other computers](#network-of-scoped-commands). |
+| Use my AI accounts | Codex, Claude Code and Antigravity, on any folder of that device, and whether it sees your limits. |
+| Full access and terminal | Everything that your user can do. Screen and folders keep their values and count again when you turn it off. |
+
+An amber **Once** marks what ends with the connection. Changing the level of such a folder saves it. The cross next to a
+folder takes it away from this device. In the menu of **Add folder**, the cross stops sharing a folder that no device has.
+For a [folder made by an invite](#sandbox-workspaces) both ask before deleting its files. GPU, tunnels and rights that
+the three levels do not cover are set with `eco access grant` and stay until you choose another level.
+
+### Requests
+
+A request opens a small window over the others, at the top right of the screen where the mouse is. It never takes the
+keyboard, and its buttons ignore clicks for the first 0.7 seconds, so neither what you were typing nor a click meant for
+something else answers it. The name is the one that you gave the device. Choose **Allow once**, **Always allow** or **Deny**.
+When a device asks for a folder that you do not share, **Choose folder** picks one. To pair, compare the eight digits with
+those on the other screen. Each decision includes the displayed code and handshake ticket.
+
+### Who is using the screen
+
+While somebody watches or controls this screen, a pill at the top shows an eye or a pointer, their name and **None**,
+**Watch** and **Control**, which work as on the page of the device. There is one for each person. It stays on every
+desktop and over full-screen apps, and you can drag it. If Eco cannot show it, nobody without full access gets the screen.
+
+On Linux the pill needs X11 or Xwayland to stay on top. Under Wayland Eco cannot tell a remote click from yours, so while a
+device without full access controls the screen, Eco refuses to give anybody more access. **Watch** and **None** still work.
 
 ### Invite a friend
 
 An invite pairs one computer while nobody is at this one. Neither side uses a terminal.
 
-1. **Here**, choose **Devices → Invite friend**. Pick **Use my AI agents**, **Sandbox workspace**,
-   **Share a folder** or **Full PC access**, and until when the code can be used. **Create &
-   copy** puts one long code, `eco-invite-1:…`, on the clipboard. Send it in a private chat.
-2. **On the other computer**, choose **Devices → Pair computer → Enter code → Paste → Connect**.
-   After an invite for the agents, **Add to T3 Code** is the only step left.
+1. **Here**, choose **Invite**. Pick **My AI accounts**, **A new empty folder**,
+   **One of my folders** or **Full access**, and until when the code can be used. **Create
+   and copy** puts one long code, `eco-invite-1:…`, on the clipboard. Send it in a private chat.
+2. **On the other computer**, choose **Pair → Enter a code → Paste → Pair**.
+   After an invite for the accounts, **Add to T3 Code** is the only step left.
 
 This computer has to be on, with Eco accepting connections. The code brings the address of the
 [coordinator](relay.md), if this computer has one, and the other one saves it. A computer that already uses
 another coordinator is asked before changing. Without one the code works on the same network only. Set
-yours in **This PC → Advanced → Coordinator**.
+yours in **Settings → Advanced → Coordinator**.
 
 | | |
 | --- | --- |
 | Uses | One computer, once. That computer can repeat it for a minute, in case the answer got lost, and gets nothing more. |
-| Withdraw | **Devices → Open invites → Revoke**, until it is used. Later, the device under **Devices**, as any other. |
+| Withdraw | **Revoke**, on the first page, until it is used. Later, the device, as any other. |
 | Gives | What you chose, from the moment it is used. The other computer can connect here and not the other way around. |
-| Agents | On any folder of the other computer, with the agents you picked. No access to files, screen or commands here. |
-| Sandbox workspace | Read, write and run in [a new empty folder](#sandbox-workspaces) that Eco makes, without your files. **Network** and **GPU** are off until you turn them on. |
-| Folder | Read, write, or also run, on one shared folder. With run, **Network** and **GPU** as above. |
+| My AI accounts | On any folder of the other computer, with the agents you picked. No access to files, screen or commands here. |
+| A new empty folder | Read, write and run in [a folder](#sandbox-workspaces) that Eco makes, without your files. **Use the network** and **Use the GPU** are off until you turn them on. |
+| One of my folders | Read, edit, or also run, on one shared folder. With run, the network and the GPU as above. |
 | Full access | As **Full access** for a device, after a second click. |
 
 Whoever has the code can use it, so treat it as a password. Eco keeps only a BLAKE3 digest of its
@@ -520,12 +539,12 @@ The secret in an argument of `eco invite join CODE` is visible to the other prog
 
 ### Devices
 
-With both managed servers running, choose **Devices → Pair computer → Create code**.
-**Same network** uses local IPv4 broadcast on the listener port without a coordinator.
-**Another network** requires [a configured coordinator](relay.md) running this build and
-both server identities admitted. On the second computer choose **Enter code**, type the
-eight characters and select **Connect**. The name is optional. Compare the separate
-verification digits on both screens and select **Pair both ways** on the first computer
+With both managed servers running, choose **Pair → Show a code**.
+**On the same network** uses local IPv4 broadcast on the listener port without a coordinator.
+**Over the internet** requires [a configured coordinator](relay.md) running this build and
+both server identities admitted. On the second computer choose **Enter a code**, type the
+eight characters and select **Pair**. The name is optional. Compare the separate
+verification digits on both screens and select **Pair** on the first computer
 only if they match. A code is single use and expires in five minutes including approval.
 
 The CLI equivalents use the running managed listeners and their server identities.
@@ -534,18 +553,16 @@ the other computer and enter the code at the prompt. `eco join NAME LAN_PORT` ov
 the default name and destination port. Approve the matching request in Eco Control.
 Use `eco invite cancel` to withdraw the invitation. `ECO_LAN=0` disables LAN discovery.
 
-For manual pairing select **IP address** and enter an alias and a reachable numeric
-IP:port. Compare the digits and choose **Pair both ways**. Each PC uses its server identity
+For manual pairing select **By address** and enter an alias and a reachable numeric
+IP:port. Compare the digits and choose **Pair**. Each PC uses its server identity
 in both directions and saves the new peer as a guest. The return address uses the observed
 IP and advertised listening port. Both addresses must be reachable for direct access.
 
-A two-way row matches paired public keys. **Connect to NAME** shows what its owner allows this PC and offers to ask for the rest.
-**What you allow NAME on this computer** controls the other direction.
-Older one-way pairings stay separate. Pair both ways to add the missing direction.
-With the local server stopped, pairing only connects out using `ECO_KEY` or a local client key.
+A computer that is paired both ways is one device. Its page has two parts: what it may do here, and what you may do there.
+**Remove device** takes both away.
 
-**Ask to control** and **Ask to watch** request the screen, and **Ask for a folder…** one folder. The
-owner decides. Folder permissions never grant screen access.
+**Ask to watch** and **Ask to control** request the screen, and **Ask for a folder** one folder by its name there. The
+owner decides. A new request replaces the one that waits, and its cross takes it back. When the owner accepts, the screen opens. Folder permissions never grant screen access.
 
 - **Watch screen** permits monitor information, screenshots and live video. The viewer ignores
   keyboard and mouse input, even when you already have full access.
@@ -570,17 +587,10 @@ eco access screen "$GUEST_KEY" control
 eco access screen "$GUEST_KEY" none
 ```
 
-Open a computer row to see its connection options. **Set default** uses
-`eco use --default`. **Ask for a folder…** lists authorized names and rights. `eco --host NAME --pc permissions` prints everything the owner allows. Type a
-known folder name and select **Ask for folder**. Once approved, **Use folder** saves that scope
-for the alias (`eco host scope NAME SHARE`). **Stop using folder** removes the saved scope
-(`eco host scope NAME`). This affects future calls using that alias. For per-shell selection
-use `eco use NAME/SHARE`. **Open terminal** opens an interactive shell.
-The agent terminal uses a foreground TTY for one connection and a persistent job otherwise.
-**Open agent** opens the terminal with
-`attach ID`. The tray receives the job ID and never records the conversation. Eco's PTY
-history stays on the remote machine. Your terminal can retain scrollback or logs independently.
-Use Ctrl+] to detach and `eco --host NAME attach ID` to resume.
+**Watch** and **Control** open the screen, **Terminal** a shell in a folder with **Edit and run**, and **Open** one with
+full access. `eco --host NAME --pc permissions` prints everything the owner allows. `eco use --default`,
+`eco host scope NAME SHARE` and `eco use NAME/SHARE` choose where commands go. Use Ctrl+] to detach from a terminal
+and `eco --host NAME attach ID` to resume.
 
 Run `./src/build.sh test` for the Odin tests. On Linux, `python3 -B src/tray_test.py` needs
 Xvfb, XTest, dbus-daemon, Python GObject bindings and the built CLI, tray and helper. It uses
@@ -601,7 +611,7 @@ eco control pending
 eco control approve 0346-9283 guest
 eco control deny 8123-4567
 eco control allow-share TICKET once
-eco control end-once CLIENT_PUB
+eco control end-once CLIENT_PUB [SHARE]
 eco control allow-share TICKET always
 eco control reject-share TICKET
 eco control screen CLIENT_PUB watch
@@ -628,7 +638,8 @@ request times out after two seconds.
 A share request row contains `request`, ticket, peer key, device label, share name, rights,
 and local directory. The name is `--watch`, `--control` or `--pc` for the screen and full access. Use the
 displayed ticket with `allow-share TICKET once|always` or `reject-share TICKET`.
-These decisions are separate from device pairing.
+These decisions are separate from device pairing. `end-once` ends what a device has only once. With a share name it ends that
+one, and an empty name ends the screen or full access.
 
 `screen CLIENT_PUB none|watch|control` changes the permission of a device and the sessions it has now,
 without closing its connection. A session allowed once changes only for that connection. `none` and `watch`
@@ -906,7 +917,7 @@ the remote one drags a window.
 
 Clicks, scrolling and keys never reach the windows of the `eco-tray` beside the helper, so nobody can
 approve their own request. Wayland does not say what is under the pointer or has the focus, so there
-that protection does not exist. A tray menu that the Linux desktop draws for Eco is not covered either.
+that protection does not exist, and [Eco gives no more access](#who-is-using-the-screen) while a guest controls the screen. A tray menu that the Linux desktop draws for Eco is not covered either.
 
 ### Commands
 
@@ -1224,7 +1235,7 @@ UDP payload counts include acknowledgments and exclude IP and UDP headers.
 The unattended test uses invites over a real coordinator that knows only the computer that made them:
 agents, a folder and full access, without any way but the relay, used twice, expired, withdrawn and forged.
 `./src/build.sh test` also presses the buttons of Eco Control on both computers, on windows that are never shown.
-Set `ECO_TRAY_SHOTS` to a folder to keep a picture of each page.
+Set `ECO_TRAY_SHOTS` to a folder to keep pictures of some pages.
 
 The shares test covers pairing, control framing, concurrent selections, what the screen permissions refuse, the marker and Linux DRM access.
 The loopback tests cover binary files, verified atomic replacement, concurrent streams, terminal

@@ -146,13 +146,14 @@ control_action :: proc(s: ^Server, request: string) -> string {
     }
     if len(args) == 2 && args[0] == "invite" { return invite_control(s, args[1]) }
     if args[0] == "allow-agents" || args[0] == "reject-agents" { return agent_decision(s, args) }
-    if len(args) == 2 && (args[0] == "end-once" || args[0] == "end-agents") {
+    // A name after end-once keeps the rest of what the device has only once.
+    if len(args) == 2 && args[0] == "end-agents" || (len(args) == 2 || len(args) == 3) && args[0] == "end-once" {
         key, valid := parse_peer(args[1])
         if !valid { return "error\tinvalid peer\n" }
         for link in s.links {
             if link == nil || link.client_key != key { continue }
             if args[0] == "end-agents" { link.binding.agent_once = {}; continue }
-            if link.binding.once != 0 { link.closing = true }
+            if link.binding.once != 0 && (len(args) == 2 || binding_name(&link.binding) == args[2]) { link.closing = true }
         }
         return "ok\n"
     }

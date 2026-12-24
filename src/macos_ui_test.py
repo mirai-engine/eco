@@ -43,7 +43,7 @@ def main(home):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as port:
         port.bind(("127.0.0.1", 0))
         address = f"127.0.0.1:{port.getsockname()[1]}"
-    (state / "tray.conf").write_text(f"listen_addr={address}\nroot_path={home}\naccess_mode=run\n"
+    (state / "tray.conf").write_text(f"listen_addr={address}\nroot_path={home}\n"
                                      "terminal_command=Terminal.app\n")
     env = {k: v for k, v in os.environ.items() if not k.startswith("ECO_")}
     # Another HOME keeps the account's login items out of this test.
@@ -66,11 +66,11 @@ def main(home):
         # The socket belongs to the helper. A short permission check runs the same program.
         helper = state / "desktop.sock"
         assert not helper.exists()
-        output(eco, "access", "set", KEY, "trusted", env=env)
+        output(eco, "access", "set", KEY, "full", env=env)
         wait(helper.exists)
         output(eco, "access", "set", KEY, "guest", env=env)
         wait(lambda: not helper.exists())
-        output(eco, "access", "view", KEY, "allow", env=env)
+        output(eco, "access", "screen", KEY, "watch", env=env)
         wait(helper.exists)
     finally:
         app.terminate()

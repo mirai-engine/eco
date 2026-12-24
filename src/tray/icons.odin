@@ -1,249 +1,58 @@
 package tray
 
 import "core:math"
-import s "vendor:sdl3"
 
-Glyph :: enum {
-    None,
-    Chevron_Right,
-    Chevron_Down,
-    Arrow_Left,
-    Arrow_Right,
-    Monitor,
-    Eye,
-    Folder,
-    Folder_Open,
-    Devices,
-    Spark,
-    Sliders,
-    Gear,
-    Power,
-    Terminal,
-    Plus,
-    Warn,
-    Clock,
+Glyph :: enum {None, Back, Down, Eye, Pointer, Folder, Spark, Terminal, Plus, Cross, Gear, Power, Warn, Sliders}
+
+// Lines on a grid of 16, as in the reference.
+@(rodata, private = "file")
+glyph_lines := [Glyph][][]Point{
+    .None = {},
+    .Back = {{{10, 3}, {5, 8}, {10, 13}}},
+    .Down = {{{3.5, 6}, {8, 10.5}, {12.5, 6}}},
+    .Eye = {{{1.5, 8}, {2.7, 6.4}, {4.2, 5}, {6, 3.9}, {8, 3.5}, {10, 3.9}, {11.8, 5}, {13.3, 6.4}, {14.5, 8},
+             {13.3, 9.6}, {11.8, 11}, {10, 12.1}, {8, 12.5}, {6, 12.1}, {4.2, 11}, {2.7, 9.6}, {1.5, 8}}},
+    .Pointer = {{{3, 2.5}, {13, 7}, {8.8, 8.6}, {7.2, 13}, {3, 2.5}}},
+    .Folder = {{{1.8, 12.5}, {1.8, 3.5}, {6.2, 3.5}, {7.7, 5.5}, {14.2, 5.5}, {14.2, 12.5}, {1.8, 12.5}}},
+    .Spark = {{{8, 1.8}, {9.6, 6.4}, {14.2, 8}, {9.6, 9.6}, {8, 14.2}, {6.4, 9.6}, {1.8, 8}, {6.4, 6.4}, {8, 1.8}}},
+    .Terminal = {{{2.5, 4}, {6.5, 8}, {2.5, 12}}, {{8.5, 12.5}, {13.5, 12.5}}},
+    .Plus = {{{8, 3}, {8, 13}}, {{3, 8}, {13, 8}}},
+    .Cross = {{{4, 4}, {12, 12}}, {{12, 4}, {4, 12}}},
+    .Gear = {{{6.9, 1.6}, {9.1, 1.6}, {9.5, 3.4}, {10.8, 4}, {12.4, 3.1}, {13.9, 4.6}, {12.8, 6.2}, {13.2, 7.2}, {14.6, 7.5}, {14.6, 9.1},
+              {12.9, 9.6}, {12.4, 10.8}, {13.3, 12.4}, {11.8, 13.7}, {10.3, 12.8}, {9.2, 13.2}, {8.8, 14.6}, {7.1, 14.6}, {6.7, 13.1},
+              {5.5, 12.6}, {4, 13.5}, {2.6, 12}, {3.5, 10.6}, {3, 9.4}, {1.4, 9}, {1.4, 7.2}, {3, 6.8}, {3.5, 5.6}, {2.6, 4.2},
+              {4, 2.9}, {5.5, 3.8}, {6.5, 3.4}, {6.9, 1.6}}},
+    .Power = {{{8, 1.8}, {8, 7.4}}, {{4.6, 4}, {3.1, 5.9}, {2.6, 8.2}, {3.2, 10.6}, {4.7, 12.5}, {6.8, 13.6}, {9.2, 13.6},
+              {11.3, 12.5}, {12.8, 10.6}, {13.4, 8.2}, {12.9, 5.9}, {11.4, 4}}},
+    .Warn = {{{8, 2}, {14.4, 13.4}, {1.6, 13.4}, {8, 2}}, {{8, 6.4}, {8, 9.4}}, {{8, 11.3}, {8, 11.4}}},
+    .Sliders = {{{2, 5.2}, {14, 5.2}}, {{2, 10.8}, {14, 10.8}}, {{5.5, 3.6}, {5.5, 6.8}}, {{10.5, 9.2}, {10.5, 12.4}}},
 }
 
-@(private = "file")
-rgba :: proc(color: u32, alpha: f32 = 1.0) -> s.FColor {
-    return {
-        f32((color >> 16) & 0xff) / 255.0,
-        f32((color >> 8) & 0xff) / 255.0,
-        f32(color & 0xff) / 255.0,
-        alpha,
+// y is the middle of the icon.
+icon :: proc(p: ^Pane, glyph: Glyph, x, y: int, color: u32, size := 17) {
+    if glyph == .None || y+size < 0 || y-size > p.height { return }
+    grid := px(p, size)/16
+    origin := Point{px(p, x), px(p, y)-8*grid}
+    for points in glyph_lines[glyph] {
+        for a, i in points[:len(points)-1] { stroke(p, origin+a*grid, origin+points[i+1]*grid, 0.75*grid, color) }
+    }
+    if glyph == .Eye || glyph == .Gear {
+        r: f32 = 2 if glyph == .Eye else 2.2
+        STEPS :: 20
+        at :: proc(i: int, r: f32) -> Point { angle := f32(i)*2*math.PI/STEPS; return {8+r*math.cos(angle), 8+r*math.sin(angle)} }
+        for i in 0..<STEPS { stroke(p, origin+at(i, r)*grid, origin+at(i+1, r)*grid, 0.75*grid, color) }
     }
 }
 
+// A line with round ends.
 @(private = "file")
-draw_quad :: proc(a: ^App, p0, p1, p2, p3: s.FPoint, color: u32) {
-    col := rgba(color)
-    verts := [4]s.Vertex{
-        {position = p0, color = col},
-        {position = p1, color = col},
-        {position = p2, color = col},
-        {position = p3, color = col},
+stroke :: proc(p: ^Pane, a, b: Point, half: f32, color: u32) {
+    CAP :: 6
+    points: [2*(CAP+1)]Point
+    angle := math.atan2(b.y-a.y, b.x-a.x)-math.PI/2
+    for i in 0..<len(points) {
+        turn := angle+math.PI*f32(i if i <= CAP else i-1)/CAP
+        points[i] = (b if i <= CAP else a)+half*Point{math.cos(turn), math.sin(turn)}
     }
-    idx := [6]i32{0, 1, 2, 0, 2, 3}
-    _ = s.RenderGeometry(a.renderer, nil, raw_data(verts[:]), 4, raw_data(idx[:]), 6)
-}
-
-@(private = "file")
-draw_tri :: proc(a: ^App, p0, p1, p2: s.FPoint, color: u32) {
-    col := rgba(color)
-    verts := [3]s.Vertex{
-        {position = p0, color = col},
-        {position = p1, color = col},
-        {position = p2, color = col},
-    }
-    idx := [3]i32{0, 1, 2}
-    _ = s.RenderGeometry(a.renderer, nil, raw_data(verts[:]), 3, raw_data(idx[:]), 3)
-}
-
-@(private = "file")
-stroke_seg :: proc(a: ^App, ox, oy, sc, x1, y1, x2, y2, w: f32, color: u32) {
-    ax, ay := ox + x1*sc, oy + y1*sc
-    bx, by := ox + x2*sc, oy + y2*sc
-    dx, dy := bx - ax, by - ay
-    length := math.sqrt(dx*dx + dy*dy)
-    if length < 0.001 { return }
-    half := max(1.0, w*sc*0.5)
-    nx, ny := -dy/length*half, dx/length*half
-    ex, ey := dx/length*(half*0.35), dy/length*(half*0.35)
-    draw_quad(a,
-        {ax - ex + nx, ay - ey + ny},
-        {bx + ex + nx, by + ey + ny},
-        {bx + ex - nx, by + ey - ny},
-        {ax - ex - nx, ay - ey - ny},
-        color)
-}
-
-@(private = "file")
-fill_box_f :: proc(a: ^App, ox, oy, sc, x, y, w, h: f32, color: u32) {
-    _ = s.SetRenderDrawColor(a.renderer, u8(color>>16), u8(color>>8), u8(color), 255)
-    rect := s.FRect{ox + x*sc, oy + y*sc, w*sc, h*sc}
-    _ = s.RenderFillRect(a.renderer, &rect)
-}
-
-@(private = "file")
-fill_circle_f :: proc(a: ^App, ox, oy, sc, cx, cy, r: f32, color: u32) {
-    col := rgba(color)
-    SEG :: 16
-    verts: [SEG+1]s.Vertex
-    idx: [SEG*3]i32
-    center := s.FPoint{ox + cx*sc, oy + cy*sc}
-    verts[0] = {position = center, color = col}
-    rad := r * sc
-    for i in 0..<SEG {
-        ang := f32(i) * (2.0 * math.PI / f32(SEG))
-        verts[i+1] = {position = {center.x + math.cos(ang)*rad, center.y + math.sin(ang)*rad}, color = col}
-        idx[i*3+0] = 0
-        idx[i*3+1] = i32(i + 1)
-        idx[i*3+2] = i32((i+1)%SEG + 1)
-    }
-    _ = s.RenderGeometry(a.renderer, nil, raw_data(verts[:]), SEG+1, raw_data(idx[:]), SEG*3)
-}
-
-// Crisp geometric icon drawn in a logical size x size square (16x16 design grid).
-draw_glyph :: proc(a: ^App, kind: Glyph, x, y, size: int, color: u32) {
-    if kind == .None || y+size < 0 || y > a.height { return }
-    ox, oy := px(a, x), px(a, y)
-    sc := px(a, size) / 16.0
-    switch kind {
-    case .None:
-    case .Chevron_Right:
-        stroke_seg(a, ox, oy, sc, 6.0, 3.2, 10.8, 8.0, 1.75, color)
-        stroke_seg(a, ox, oy, sc, 10.8, 8.0, 6.0, 12.8, 1.75, color)
-    case .Chevron_Down:
-        stroke_seg(a, ox, oy, sc, 3.2, 5.8, 8.0, 10.6, 1.75, color)
-        stroke_seg(a, ox, oy, sc, 8.0, 10.6, 12.8, 5.8, 1.75, color)
-    case .Arrow_Left:
-        stroke_seg(a, ox, oy, sc, 13.2, 8.0, 3.2, 8.0, 1.55, color)
-        stroke_seg(a, ox, oy, sc, 7.2, 3.8, 3.0, 8.0, 1.55, color)
-        stroke_seg(a, ox, oy, sc, 3.0, 8.0, 7.2, 12.2, 1.55, color)
-    case .Arrow_Right:
-        stroke_seg(a, ox, oy, sc, 2.8, 8.0, 12.8, 8.0, 1.55, color)
-        stroke_seg(a, ox, oy, sc, 8.8, 3.8, 13.0, 8.0, 1.55, color)
-        stroke_seg(a, ox, oy, sc, 13.0, 8.0, 8.8, 12.2, 1.55, color)
-    case .Monitor:
-        stroke_seg(a, ox, oy, sc, 2.0, 2.5, 14.0, 2.5, 1.5, color)
-        stroke_seg(a, ox, oy, sc, 14.0, 2.5, 14.0, 10.5, 1.5, color)
-        stroke_seg(a, ox, oy, sc, 14.0, 10.5, 2.0, 10.5, 1.5, color)
-        stroke_seg(a, ox, oy, sc, 2.0, 10.5, 2.0, 2.5, 1.5, color)
-        stroke_seg(a, ox, oy, sc, 8.0, 10.5, 8.0, 13.5, 1.5, color)
-        stroke_seg(a, ox, oy, sc, 5.0, 13.5, 11.0, 13.5, 1.5, color)
-    case .Eye:
-        pts_top := [5][2]f32{{1.4, 8.0}, {4.4, 4.4}, {8.0, 3.6}, {11.6, 4.4}, {14.6, 8.0}}
-        pts_bot := [5][2]f32{{1.4, 8.0}, {4.4, 11.6}, {8.0, 12.4}, {11.6, 11.6}, {14.6, 8.0}}
-        for i in 0..<4 {
-            stroke_seg(a, ox, oy, sc, pts_top[i][0], pts_top[i][1], pts_top[i+1][0], pts_top[i+1][1], 1.45, color)
-            stroke_seg(a, ox, oy, sc, pts_bot[i][0], pts_bot[i][1], pts_bot[i+1][0], pts_bot[i+1][1], 1.45, color)
-        }
-        fill_circle_f(a, ox, oy, sc, 8.0, 8.0, 2.3, color)
-    case .Folder:
-        stroke_seg(a, ox, oy, sc, 1.6, 3.2, 6.2, 3.2, 1.45, color)
-        stroke_seg(a, ox, oy, sc, 6.2, 3.2, 7.6, 5.0, 1.45, color)
-        stroke_seg(a, ox, oy, sc, 7.6, 5.0, 14.4, 5.0, 1.45, color)
-        stroke_seg(a, ox, oy, sc, 14.4, 5.0, 14.4, 13.0, 1.45, color)
-        stroke_seg(a, ox, oy, sc, 14.4, 13.0, 1.6, 13.0, 1.45, color)
-        stroke_seg(a, ox, oy, sc, 1.6, 13.0, 1.6, 3.2, 1.45, color)
-    case .Folder_Open:
-        // Solid tab + body for assigned/active folder distinction.
-        fill_box_f(a, ox, oy, sc, 1.5, 3.0, 5.0, 2.2, color)
-        draw_tri(a, {ox + 6.5*sc, oy + 3.0*sc}, {ox + 8.0*sc, oy + 5.2*sc}, {ox + 6.5*sc, oy + 5.2*sc}, color)
-        fill_box_f(a, ox, oy, sc, 1.5, 5.0, 13.0, 8.2, color)
-    case .Devices:
-        stroke_seg(a, ox, oy, sc, 1.6, 3.2, 10.6, 3.2, 1.4, color)
-        stroke_seg(a, ox, oy, sc, 10.6, 3.2, 10.6, 10.2, 1.4, color)
-        stroke_seg(a, ox, oy, sc, 10.6, 10.2, 1.6, 10.2, 1.4, color)
-        stroke_seg(a, ox, oy, sc, 1.6, 10.2, 1.6, 3.2, 1.4, color)
-        stroke_seg(a, ox, oy, sc, 0.8, 12.2, 9.6, 12.2, 1.4, color)
-        // Secondary device card on right.
-        stroke_seg(a, ox, oy, sc, 11.4, 6.4, 14.8, 6.4, 1.35, color)
-        stroke_seg(a, ox, oy, sc, 14.8, 6.4, 14.8, 13.2, 1.35, color)
-        stroke_seg(a, ox, oy, sc, 14.8, 13.2, 11.4, 13.2, 1.35, color)
-        stroke_seg(a, ox, oy, sc, 11.4, 13.2, 11.4, 6.4, 1.35, color)
-    case .Spark:
-        // Crisp 4-point star for AI agents.
-        c := s.FPoint{ox + 8.0*sc, oy + 8.0*sc}
-        t := s.FPoint{ox + 8.0*sc, oy + 1.5*sc}
-        r := s.FPoint{ox + 14.5*sc, oy + 8.0*sc}
-        b := s.FPoint{ox + 8.0*sc, oy + 14.5*sc}
-        l := s.FPoint{ox + 1.5*sc, oy + 8.0*sc}
-        tr := s.FPoint{ox + 9.9*sc, oy + 6.1*sc}
-        br := s.FPoint{ox + 9.9*sc, oy + 9.9*sc}
-        bl := s.FPoint{ox + 6.1*sc, oy + 9.9*sc}
-        tl := s.FPoint{ox + 6.1*sc, oy + 6.1*sc}
-        draw_quad(a, t, tr, c, tl, color)
-        draw_quad(a, r, br, c, tr, color)
-        draw_quad(a, b, bl, c, br, color)
-        draw_quad(a, l, tl, c, bl, color)
-    case .Sliders:
-        stroke_seg(a, ox, oy, sc, 2.0, 5.2, 14.0, 5.2, 1.45, color)
-        stroke_seg(a, ox, oy, sc, 2.0, 10.8, 14.0, 10.8, 1.45, color)
-        fill_circle_f(a, ox, oy, sc, 5.5, 5.2, 2.2, color)
-        fill_circle_f(a, ox, oy, sc, 10.5, 10.8, 2.2, color)
-    case .Gear:
-        RING :: 16
-        for i in 0..<RING {
-            a0 := f32(i) * (2.0*math.PI / f32(RING))
-            a1 := f32(i+1) * (2.0*math.PI / f32(RING))
-            stroke_seg(a, ox, oy, sc,
-                8.0 + math.cos(a0)*4.2, 8.0 + math.sin(a0)*4.2,
-                8.0 + math.cos(a1)*4.2, 8.0 + math.sin(a1)*4.2,
-                1.75, color)
-        }
-        for i in 0..<8 {
-            ang := f32(i) * (math.PI / 4.0)
-            ca, sa := math.cos(ang), math.sin(ang)
-            stroke_seg(a, ox, oy, sc,
-                8.0 + ca*4.5, 8.0 + sa*4.5,
-                8.0 + ca*6.6, 8.0 + sa*6.6,
-                2.05, color)
-        }
-    case .Power:
-        stroke_seg(a, ox, oy, sc, 8.0, 1.8, 8.0, 7.6, 1.65, color)
-        STEPS :: 12
-        start_a :: -0.82
-        end_a   :: math.PI + 0.82
-        // Arc from top-right around the bottom to top-left.
-        for i in 0..<STEPS {
-            a0 := -math.PI/2.0 + 0.68 + f32(i) * ((2.0*math.PI - 1.36) / f32(STEPS))
-            a1 := -math.PI/2.0 + 0.68 + f32(i+1) * ((2.0*math.PI - 1.36) / f32(STEPS))
-            _ = start_a; _ = end_a
-            stroke_seg(a, ox, oy, sc,
-                8.0 + math.cos(a0)*5.2, 8.6 + math.sin(a0)*5.2,
-                8.0 + math.cos(a1)*5.2, 8.6 + math.sin(a1)*5.2,
-                1.55, color)
-        }
-    case .Terminal:
-        stroke_seg(a, ox, oy, sc, 2.4, 4.2, 6.8, 8.0, 1.65, color)
-        stroke_seg(a, ox, oy, sc, 6.8, 8.0, 2.4, 11.8, 1.65, color)
-        stroke_seg(a, ox, oy, sc, 8.2, 11.8, 13.8, 11.8, 1.65, color)
-    case .Plus:
-        stroke_seg(a, ox, oy, sc, 8.0, 3.0, 8.0, 13.0, 1.75, color)
-        stroke_seg(a, ox, oy, sc, 3.0, 8.0, 13.0, 8.0, 1.75, color)
-    case .Warn:
-        stroke_seg(a, ox, oy, sc, 8.0, 2.0, 14.4, 13.4, 1.45, color)
-        stroke_seg(a, ox, oy, sc, 14.4, 13.4, 1.6, 13.4, 1.45, color)
-        stroke_seg(a, ox, oy, sc, 1.6, 13.4, 8.0, 2.0, 1.45, color)
-        stroke_seg(a, ox, oy, sc, 8.0, 5.8, 8.0, 9.4, 1.5, color)
-        fill_circle_f(a, ox, oy, sc, 8.0, 11.4, 0.95, color)
-    case .Clock:
-        STEPS :: 14
-        for i in 0..<STEPS {
-            a0 := f32(i) * (2.0*math.PI / f32(STEPS))
-            a1 := f32(i+1) * (2.0*math.PI / f32(STEPS))
-            stroke_seg(a, ox, oy, sc,
-                8.0 + math.cos(a0)*5.8, 8.0 + math.sin(a0)*5.8,
-                8.0 + math.cos(a1)*5.8, 8.0 + math.sin(a1)*5.8,
-                1.4, color)
-        }
-        stroke_seg(a, ox, oy, sc, 8.0, 4.6, 8.0, 8.0, 1.45, color)
-        stroke_seg(a, ox, oy, sc, 8.0, 8.0, 10.8, 9.6, 1.45, color)
-    }
-}
-
-draw_dot :: proc(a: ^App, cx, cy, r: int, color: u32) {
-    if cy+r < 0 || cy-r > a.height { return }
-    fill_circle_f(a, px(a, cx), px(a, cy), a.scale, 0, 0, f32(r), color)
+    shape(p, points[:], color)
 }

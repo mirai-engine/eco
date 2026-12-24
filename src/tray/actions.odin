@@ -7,25 +7,27 @@ import s "vendor:sdl3"
 import eco ".."
 
 Action :: enum {
-    Page, Edit, Hide, Quit, Login, Save,
-    Answer, Browse, Add, Remove, Select, Forget, Right, Grant, QuickGrant, Revoke,
-    Inspect, Kill, Pair, Default, Control, View, Agent, Shell, Shares, Cancel, Attach,
-    Provider, Preset, Request, Scope, New, Settings, Host, Access, PC,
-    DiscoverAgents, ConfirmAgents, AllowAgents, RevokeAgents,
-    Full, GiveFull, Watch, GiveWatch, NewShare, T3Add, T3Remove, MacAllow,
-    RequestAgents, AgentChoice, AgentPeriod,
-    PairMode, Join, PasteCode,
-    Invite, OfferKind, OfferAgent, OfferShare, OfferRights, OfferExtra, OfferLife, CreateInvite, CopyInvite, RevokeInvite,
-    ManualFolder, SaveRelay,
+    None, Page, Device, Edit, Cancel, Menu, Confirm, Start, Clean,
+    // On a device
+    Screen, Full, Folder, Network, AddFolder, Browse, Revoke, EndOnce, DropShare, Accounts, Provider, Forget, Kill,
+    // On the other computer
+    View, Shell, Ask, CancelAsk, NameFolder, AskFolder, T3Add, T3Remove, Retry,
+    // A request
+    Answer, AskedProvider, MacAllow, MacLater,
+    // Pairing and invites
+    PairMode, Invitation, Pair, Join, PasteCode, CancelTask,
+    OfferKind, OfferAgent, OfferShare, OfferRights, OfferExtra, OfferLife, CreateInvite, CopyInvite, RevokeInvite,
+    // Settings
+    Login, Advanced, Save,
 }
 Intent :: struct {
     kind: Action,
-    key, value: string,
+    key, value, extra: string,
     field: ^string,
     index: int,
 }
 
-Job :: struct {path, id, owner: string, tty: bool}
+Job :: struct {path, owner: string, tty: bool}
 
 // eco jobs is scoped to one remote principal. The local owner can see workers across scopes.
 list_jobs :: proc(home: string) -> []Job {
@@ -45,7 +47,7 @@ list_jobs :: proc(home: string) -> []Job {
             if eco.job_exists(path, "status") || !eco.job_exists(path, "claimed") { continue }
             lock := eco.worker_lock(path)
             if lock >= 0 { eco.close_fd(&lock); continue }
-            append(&jobs, Job{path, item.name, dir.name[:64], eco.job_is_terminal(path)})
+            append(&jobs, Job{path, dir.name[:64], eco.job_is_terminal(path)})
         }
     }
     return jobs[:]
@@ -68,106 +70,233 @@ forget :: proc(a: ^App, key: string) -> bool {
     return true
 }
 
-save :: proc(a: ^App, restart: bool) -> bool {
-    if !save_config(a.config_path, a.cfg) {
-        notice(a, "Check IP:port, absolute root and non-empty commands")
-        return false
+// Whether this gives somebody more than they have.
+widens :: proc(a: ^App, i: Intent) -> bool {
+    r := device_access(a, i.key) if len(i.key) == 64 else {}
+    #partial switch i.kind {
+    case .Answer: return i.index != int(Answer.Deny)
+    case .Screen:
+        for row in a.status.screens { if row.key == i.key && !r.full { r.screen = max(r.screen, eco.Screen.Control if row.control else .Watch) } }
+        return i.index > int(r.screen) && !r.full
+    case .Full, .Accounts: return i.index == 1
+    case .Provider: return i.index == 3 && r.agents.no_usage || i.index < 3 && provider_mask(r.agents) & (1<<uint(i.index)) == 0
+    case .Folder:
+        for f in r.folders { if f.name == i.value { return i.index > folder_level(f.mask) || f.once } }
+        return true
+    case .Network:
+        for f in r.folders { if f.name == i.value { return f.mask & eco.CAP_NET == 0 } }
+    case .AddFolder, .Browse, .Invitation, .CreateInvite, .CopyInvite, .Join, .Pair, .Save, .T3Add: return true
     }
-    notice(a, "Settings saved")
-    if restart && a.server != nil { stop_server(a); start_server(a) }
-    return true
+    return false
 }
 
-grant_args :: proc(key, name: string, mask: u8) -> []string {
-    if mask == 0 { return nil }
-    args := make([]string, 5, context.temp_allocator)
-    args[0], args[1], args[2], args[3], args[4] = "access", "grant", key, name, eco.rights_text(mask)
-    return args
+// Somebody controls this computer in a way that hides whose clicks are whose.
+blind_control :: proc(a: ^App) -> bool {
+    if !a.blind { return false }
+    for row in a.status.screens { if row.control && !device_access(a, row.key).full { return true } }
+    return false
 }
+
+// A folder that the owner chose, for a device or for the request that named it.
+folder_chosen :: proc(a: ^App, path: string) {
+    if blind_control(a) { notice(a, BLIND); return }
+    policy, _ := eco.load_policy(eco.policy_path())
+    name := strings.clone(a.browse_name, context.temp_allocator)
+    if name == "" {
+        for share in policy.shares { if share.path == path { name = share.name } }
+    }
+    if name == "" { name = share_name(&policy, path) }
+    if eco.find_share(&policy, name) == nil && eco.policy_cli({"share", "add", name, path}) != 0 {
+        notice(a, "Eco cannot open that folder.")
+        return
+    }
+    a.refresh = 0
+    if a.page == .Invite { replace(&a.offer.share, name) }
+    if a.browse_name == "" && a.browse_for != "" { change(a, {"access", "grant", a.browse_for, name, "r"}) }
+}
+
+// A new name for a folder, from its own.
+share_name :: proc(p: ^eco.Sharing, path: string) -> string {
+    base := os.base(path)
+    out := make([dynamic]byte, context.temp_allocator)
+    for b in transmute([]byte)base {
+        ok := b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '.' || b == '_'
+        if ok { append(&out, b) } else if len(out) > 0 && out[len(out)-1] != '-' { append(&out, '-') }
+        if len(out) == 48 { break }
+    }
+    name := strings.trim_right(string(out[:]), "-")
+    if !eco.valid_name(name) { name = "folder" }
+    for i := 2; eco.find_share(p, name) != nil; i += 1 {
+        name = fmt.tprintf("%s-%d", strings.trim_right(string(out[:]), "-") if eco.valid_name(string(out[:])) else "folder", i)
+    }
+    return name
+}
+
+change :: proc(a: ^App, args: []string) {
+    if eco.policy_cli(args) != 0 { failed(a) }
+    a.refresh = 0
+}
+
+failed :: proc(a: ^App) { notice(a, "That could not be saved. Try again.") }
+
+BLIND :: "This could be a remote click. Choose Watch or None first."
 
 dispatch :: proc(a: ^App, i: Intent) {
     a.dirty = true
-    ok := true
-    confirmed := a.confirm if a.peer == i.key else .None
-    if i.kind != .ManualFolder && !(i.kind == .Edit && i.field == &a.manual_share) {
-        a.confirm = .None
-    }
+    if a.menu != .None && i.kind != .Menu && i.kind != .Confirm { a.menu = .None }
+    confirmed := a.confirm
+    if i.kind != .Edit { a.confirm = .None }
+    if widens(a, i) && blind_control(a) { notice(a, BLIND); return }
     switch i.kind {
+    case .None:
     case .Page:
-        a.choosing_agent_folder = false
+        if a.page == .Pair { stop(&a.task.process) }
         a.page, a.scroll, a.refresh = Page(i.index), 0, 0
-        a.adding, a.settings, a.inviting, a.focus = false, false, false, nil
-        replace(&a.invite_code, "")
-        replace(&a.invite_input, "")
-        replace(&a.host, "")
-        replace(&a.peer, "")
-        replace(&a.grant, "")
-        return
-    case .NewShare:
-        dispatch(a, {kind=.Page, index=int(Page.Shares)})
-        dispatch(a, {kind=.New})
-        return
-    case .New:
-        a.adding, a.scroll = true, 0
-        a.focus = &a.share if a.page == .Shares else &a.alias
-        if a.page == .Devices && a.server != nil && a.status.mode != "" {
-            a.pair_mode, a.focus = 0, nil
+        a.advanced, a.naming_folder, a.focus = false, false, nil
+        for text in ([]^string{&a.invite_code, &a.invite_input, &a.device, &a.result, &a.alias, &a.address, &a.note}) { replace(text, "") }
+        a.offer = {agents = 15, life = 1}
+        if a.page == .Pair { a.pair_mode = 0 }
+    case .Device:
+        dispatch(a, {kind = .Page, index = int(Page.Device)})
+        replace(&a.device, i.key)
+    case .Edit: a.focus = i.field
+    case .Cancel: a.naming_folder = false
+    case .Menu:
+        a.menu = .None if a.menu == Menu(i.index) else Menu(i.index)
+        a.menu_first = 0
+    case .Confirm:
+        a.confirm = Confirm(i.index)
+        replace(&a.confirm_name, i.value)
+    case .Start: a.wanted, a.refresh = true, 0
+    case .Clean: clean(a)
+
+    case .Screen:
+        names := eco.screen_names
+        send(a, fmt.tprintf("screen\t%s\t%s", i.key, names[eco.Screen(i.index)]))
+    case .Full:
+        if i.index == 0 && device_access(a, i.key).full_once { send(a, fmt.tprintf("end-once\t%s\t", i.key)); return }
+        change(a, {"access", "set", i.key, "full" if i.index == 1 else "guest"})
+    case .Folder, .Network:
+        for f in device_access(a, i.key).folders {
+            if f.name != i.value { continue }
+            mask := f.mask ~ eco.CAP_NET if i.kind == .Network else level_mask(i.index, f.mask)
+            change(a, {"access", "grant", i.key, i.value, eco.rights_text(mask)})
         }
-        return
+    case .AddFolder: change(a, {"access", "grant", i.key, i.value, "r"})
+    case .Browse:
+        replace(&a.browse_for, i.key)
+        replace(&a.browse_name, i.value)
+        if !a.visible { show(a, true) }
+        s.ShowOpenFolderDialog(folder_callback, nil, a.window, nil, false)
+    case .Revoke: change(a, {"access", "revoke", i.key, i.value})
+    case .EndOnce: send(a, fmt.tprintf("end-once\t%s\t%s", i.key, i.value))
+    case .DropShare:
+        share := eco.find_share(&a.policy, i.value)
+        if share == nil { return }
+        if !share.workspace { change(a, {"share", "remove", i.value}) }
+        else if confirmed == .Workspace { query(a, .Discard, i.value) }
+    case .Accounts:
+        if i.index == 1 {
+            d := find_device(a, i.key)
+            if d == nil || eco.agent_admin(d.host if d.host != "" else d.key, {"allow"}, d.key) != 0 { failed(a) }
+        } else {
+            if pub, valid := eco.parse_peer(i.key); !valid || !eco.save_agent_grant(pub, {}) { failed(a) }
+            if device_access(a, i.key).agents_once { send(a, fmt.tprintf("end-agents\t%s", i.key)) }
+        }
+        a.refresh = 0
+    case .Provider:
+        pub, valid := eco.parse_peer(i.key)
+        grant := device_access(a, i.key).agents
+        if i.index == 3 { grant.no_usage = !grant.no_usage }
+        else {
+            grant.providers = chosen_agents(provider_mask(grant) ~ (1<<uint(i.index)))
+            if grant.providers == "" { grant = {} }
+        }
+        if !valid || !eco.save_agent_grant(pub, grant) { failed(a) }
+        a.refresh = 0
+    case .Forget:
+        d := find_device(a, i.key)
+        if confirmed != .Forget || d == nil { return }
+        if d.key != "" && !forget(a, d.key) || d.host != "" && eco.host_cli({"remove", d.host}) != 0 { failed(a) }
+        dispatch(a, {kind = .Page})
+    case .Kill:
+        if os.write_entire_file(fmt.tprintf("%s/cancel", i.key), "", {.Read_User, .Write_User}) != nil { failed(a) }
+
+    case .View: open_desktop(a, i.key, i.index == 1)
+    case .Shell: terminal(a, i.key, i.value)
+    case .Ask:
+        if i.value == ASK_AGENTS && i.extra == "" {
+            d := find_device(a, i.key)
+            folders := agents_folders(a, d) if d != nil else nil
+            switch len(folders) {
+            case 0: tell(a, i.key, fmt.tprintf("Its agents need a folder here. Give %s one first.", i.key))
+            case 1: ask(a, i.key, ASK_AGENTS, folders[0])
+            case: a.menu, a.menu_first = .Agents, 0
+            }
+            return
+        }
+        ask(a, i.key, i.value, i.extra)
+    case .CancelAsk: stop(&a.ask.process)
+    case .NameFolder:
+        a.naming_folder, a.focus = true, &a.folder_name
+        replace(&a.folder_name, "")
+    case .AskFolder:
+        name := strings.trim_space(a.folder_name)
+        if !eco.valid_name(name) { tell(a, i.key, "Names have letters, numbers, dots and dashes, without spaces."); return }
+        a.naming_folder = false
+        ask(a, i.key, name)
+    case .T3Add, .T3Remove: query(a, .T3Add if i.kind == .T3Add else .T3Remove, i.key)
+    case .Retry: if r, ok := &a.remote_cache[i.key]; ok { r.known, r.next = false, 0 }
+
+    case .Answer:
+        command := answer_command(&a.status, i.key, Answer(i.index), a.agent_mask)
+        if command == "" { return }
+        if q := a.status.access; i.key == q.ticket && i.index != int(Answer.Deny) && !q.agents && !eco.valid_name(q.name) {
+            // Ready before the other computer connects.
+            a.helper_until, a.helper_retry = s.GetTicks()+15000, 0
+            a.mac_due, a.mac_known, a.mac_next = true, false, 0
+        }
+        replace(&a.answered, i.key)
+        send(a, command)
+    case .AskedProvider:
+        if mask := a.agent_mask ~ (1<<uint(i.index)); mask != 0 { a.agent_mask = mask }
+    case .MacAllow:
+        when ODIN_OS == .Darwin {
+            // The first request adds Eco to the list and shows the macOS dialog. It appears once.
+            if !a.mac_asked[i.index] { detach(a, {eco.sibling("eco-desktop"), "--request-permissions", i.key}) }
+            else { eco_mac_settings(i32(i.index)+1) }
+            a.mac_asked[i.index], a.mac_next = true, 0
+        }
+    case .MacLater: a.mac_due = false
+
     case .PairMode:
-        if a.task.process != nil { return }
-        a.pair_mode, a.scroll = i.index, 0
+        stop(&a.task.process)
+        a.pair_mode = i.index
         a.focus = &a.invite_input if i.index == 1 else (&a.alias if i.index == 2 else nil)
         replace(&a.result, "")
-        return
-    case .Join: query(a, .Redeem if eco.is_unattended(a.invite_input) else .Join, a.alias); return
+    case .Invitation: send(a, fmt.tprintf("invite\t%s", i.value))
+    case .Join: query(a, .Redeem if eco.is_unattended(a.invite_input) else .Join, a.alias)
+    case .Pair: query(a, .Pair, a.alias)
     case .PasteCode:
         if clip := s.GetClipboardText(); clip != nil {
             replace(&a.invite_input, one_line(string(cstring(clip))))
             s.free(clip)
         }
-        return
-    case .Invite:
-        a.inviting, a.offer, a.scroll = true, OFFER_DEFAULT, 0
-        replace(&a.invite_code, "")
-        return
-    case .OfferKind: a.offer.kind = eco.Invite_Kind(i.index); return
-    case .OfferAgent: a.offer.agents ~= u8(1)<<uint(i.index); return
-    case .OfferShare: replace(&a.offer.share, i.value); return
-    case .OfferRights: a.offer.rights = i.index; return
-    case .OfferExtra: a.offer.extras ~= u8(1)<<uint(i.index); return
-    case .OfferLife: a.offer.life = i.index; return
+    case .CancelTask: stop(&a.task.process); replace(&a.result, "")
+    case .OfferKind: a.offer.kind = eco.Invite_Kind(i.index)
+    case .OfferAgent: a.offer.agents ~= u8(1)<<uint(i.index)
+    case .OfferShare: replace(&a.offer.share, i.value)
+    case .OfferRights: a.offer.rights = i.index
+    case .OfferExtra: a.offer.extras ~= u8(i.index)
+    case .OfferLife: a.offer.life = i.index
     case .CreateInvite:
         if a.offer.kind == .Full && confirmed != .Invite { a.confirm = .Invite; return }
         create_invite(a)
-        return
-    case .CopyInvite: copy_invite(a); return
-    case .RevokeInvite: ok = eco.revoke_unattended(i.key)
-    case .SaveRelay: ok = save_relay(a)
-    case .T3Add, .T3Remove:
-        query(a, .T3Add if i.kind == .T3Add else .T3Remove, i.key)
-        return
-    case .Host:
-        a.choosing_agent_folder = false
-        replace(&a.peer, "")
-        replace(&a.grant, "")
-        replace(&a.host, i.key)
-        a.scroll, a.ask_next = 0, 0
-        return
-    case .Settings:
-        a.settings = !a.settings
-        if !a.settings || a.page != .Server { a.scroll = 0 }
-        if a.settings {
-            replace(&a.draft_address, a.cfg.address)
-            replace(&a.draft_path, a.cfg.root if a.page == .Server else a.cfg.terminal)
-            replace(&a.draft_relay, relay_text(a.relay))
-        }
-        return
-    case .Edit: a.focus = i.field; return
-    case .Hide: show(a, false); return
-    case .Quit: a.quit = true; return
+    case .CopyInvite: copy_invite(a)
+    case .RevokeInvite: if !eco.revoke_unattended(i.key) { failed(a) }; a.refresh = 0
+
     case .Login:
-        enabling := !a.login
+        enabling, ok := !a.login, false
         a.login, ok = eco.autostart("enable" if enabling else "disable")
         when ODIN_OS == .Darwin {
             if enabling && !ok && eco.app_translocated(eco.sibling("eco")) {
@@ -180,163 +309,26 @@ dispatch :: proc(a: ^App, i: Intent) {
                 return
             }
         }
-    case .Full, .Watch:
-        // Turning access off never needs a second click.
-        if i.index == 0 { a.confirm = .Full if i.kind == .Full else .Watch; return }
-        if i.kind == .Full { ok = eco.policy_cli({"access", "set", i.key, "guest"}) == 0 }
-        else { ok = eco.policy_cli({"access", "screen", i.key, "none"}) == 0 }
-    case .GiveFull:
-        ok = confirmed == .Full && eco.policy_cli({"access", "set", i.key, "full"}) == 0
-    case .GiveWatch:
-        ok = confirmed == .Watch && eco.policy_cli({"access", "screen", i.key, "watch"}) == 0
-    case .Save:
-        old := a.cfg
-        if a.page == .Server { a.cfg.address, a.cfg.root = a.draft_address, a.draft_path }
-        else { a.cfg.terminal = a.draft_path }
-        if !save(a, a.page == .Server) { a.cfg = old; return }
-        if a.page == .Server { a.draft_address, a.draft_path = old.address, old.root }
-        else { a.draft_path = old.terminal }
-        a.settings, a.scroll = false, 0
-        return
-    case .MacAllow:
-        when ODIN_OS == .Darwin {
-            // The first request adds Eco to the list and shows the macOS dialog. It appears once.
-            if !a.mac_asked[i.index] { detach(a, {eco.sibling("eco-desktop"), "--request-permissions", i.key}) }
-            else { eco_mac_settings(i32(i.index)+1) }
-            a.mac_asked[i.index], a.mac_next = true, 0
-        }
-        return
-    case .Answer:
-        if strings.has_prefix(i.key, "allow-share\t") && !eco.valid_name(a.status.access.name) {
-            // Ready before the other computer connects.
-            a.helper_until, a.helper_retry = s.GetTicks()+15000, 0
-            sync_helper(a, s.GetTicks())
-        }
-        if !request(&a.control, i.key, s.GetTicks()) { notice(a, "Control request unavailable") }
-        return
-    case .Browse: s.ShowOpenFolderDialog(folder_callback, nil, a.window, nil, false); return
-    case .Add:
-        ok = eco.policy_cli({"share", "add", a.share, a.folder}) == 0
-        if ok {
-            replace(&a.grant, a.share)
-            a.adding, a.custom, a.scroll = false, false, 0
-            a.rights = eco.CAP_READ
-            replace(&a.share, "")
-            replace(&a.folder, "")
-        }
-    case .Remove:
-        if share := eco.find_share(&a.policy, i.value); share != nil && share.workspace {
-            // Its files go too, and they can be many.
-            if confirmed != .Workspace { a.confirm = .Workspace; return }
-            query(a, .Discard, i.value)
-            return
-        }
-        ok = eco.policy_cli({"share", "remove", i.value}) == 0
-    case .Select:
-        if i.key != "" { a.page, a.adding, a.settings = .Devices, false, false }
-        replace(&a.peer, i.key)
-        replace(&a.grant, i.value)
-        a.rights, a.scroll = 1, 0
-        if a.peer == "" {
-            if share := eco.find_share(&a.policy, a.grant); share != nil { a.rights = share.mask }
-        } else if key, valid := eco.parse_peer(a.peer); valid {
-            if j := eco.rule_index(&a.policy, key, a.grant); j >= 0 { a.rights = a.policy.rules[j].mask }
-        }
-        a.custom = a.rights != eco.CAP_READ && a.rights != eco.CAP_READ|eco.CAP_WRITE
-        return
-    case .Access:
-        a.custom = i.index == 2
-        if !a.custom { a.rights = eco.CAP_READ if i.index == 0 else eco.CAP_READ|eco.CAP_WRITE }
-        return
-    case .Forget: ok = forget(a, i.key)
-    case .Right: a.rights ~= u8(1)<<uint(i.index); return
-    case .Preset:
-        ok = a.rights != 0 && eco.policy_cli({"share", "preset", i.value,
-             eco.rights_text(a.rights)}) == 0
-    case .Grant:
-        args := grant_args(i.key, i.value, a.rights)
-        ok = len(args) > 0 && eco.policy_cli(args) == 0
-    case .QuickGrant:
-        mask: u8 = eco.CAP_READ
-        if share := eco.find_share(&a.policy, i.value); share != nil && share.mask != 0 { mask = share.mask }
-        ok = eco.policy_cli(grant_args(i.key, i.value, mask)) == 0
-    case .Revoke: ok = eco.policy_cli({"access", "revoke", i.key, i.value}) == 0
-    case .Inspect: replace(&a.inspected, "" if a.inspected == i.key else i.key); return
-    case .Kill:
-        ok = eco.job_exists(i.key, "claimed") && !eco.job_exists(i.key, "status") &&
-             os.write_entire_file(fmt.tprintf("%s/cancel", i.key), "", {.Read_User,.Write_User}) == nil
-    case .Pair: query(a, .Pair, a.alias); return
-    case .Default: ok = eco.use_cli({"--default", i.key}) == 0
-    case .Control: query(a,.Control,i.key); return
-    case .View: query(a,.View,i.key); return
-    case .Agent: query(a, .Agent, i.key); return
-    case .RequestAgents:
-        if a.task.process != nil { notice(a, "Finish or cancel the current request first"); return }
-        if i.value == "" {
-            a.choosing_agent_folder = !a.choosing_agent_folder
-            replace(&a.result, "")
-            return
-        }
-        a.choosing_agent_folder = false
-        query(a, .RequestAgents, i.key, i.value)
-        return
-    case .AgentChoice: a.agent_mask ~= u8(1)<<uint(i.index); return
-    case .AgentPeriod: a.agent_period = i.index; return
-    case .DiscoverAgents: query(a, .DiscoverAgents, i.key); return
-    case .ConfirmAgents:
-        a.confirm = .Agents if a.peer == i.key else .None
-        replace(&a.manual_share, "")
-        a.manual_one = false
-        return
-    case .ManualFolder:
-        a.manual_one = i.index == 1
-        if !a.manual_one { replace(&a.manual_share, "") }
-        a.focus = &a.manual_share if a.manual_one else nil
-        return
-    case .AllowAgents:
-        ok = confirmed == .Agents && eco.agent_admin(i.value, {"allow"}, i.key, a.manual_share) == 0
-    case .RevokeAgents:
-        pub, valid := eco.parse_peer(i.key)
-        ok = valid && a.peer == i.key && eco.save_agent_grant(pub, {})
-    case .Provider:
-        previous := a.cfg.agent
-        a.cfg.agent = Agent(i.index)
-        if !save(a, false) { a.cfg.agent = previous }
-        return
-    case .Shell: terminal(a, i.key, ""); return
-    case .Shares:
-        if a.task.process != nil { notice(a, "Finish or cancel the current request first"); return }
-        if a.request_host == i.key {
-            replace(&a.request_host, "")
-            replace(&a.result, "")
-            return
-        }
-        replace(&a.request_host, i.key)
-        replace(&a.request_name, "")
-        query(a, .Shares, i.key)
-        return
-    case .Request: query(a, .Request, i.key); return
-    case .PC: query(a,.PC,i.key); return
-    case .Scope:
-        if a.task.process != nil { notice(a, "Finish or cancel the current request first"); return }
-        if i.value == "clear" { ok = eco.host_cli({"scope", i.key}) == 0 }
-        else { ok = eco.valid_name(a.request_name) && eco.host_cli({"scope", i.key, a.request_name}) == 0 }
-        if ok {
-            replace(&a.request_host, "")
-            replace(&a.result, "")
-        }
-    case .Attach: terminal(a, i.key, i.value); return
-    case .Cancel: stop(&a.task.process); replace(&a.result, "Request canceled"); return
+        if !ok { failed(a) }
+    case .Advanced: a.advanced = !a.advanced; fill_drafts(a)
+    case .Save: save_settings(a)
     }
-    if ok {
-        #partial switch i.kind {
-        case .Preset, .Grant, .Remove, .Revoke, .Forget:
-            was_editor := a.grant != ""
-            replace(&a.grant, "")
-            if i.kind == .Forget { replace(&a.peer, "") }
-            if was_editor || i.kind != .Revoke { a.scroll = 0 }
-        }
+}
+
+// Puts a file that Eco cannot read aside and goes on without it.
+clean :: proc(a: ^App) {
+    name := strings.clone(a.broken, context.temp_allocator)
+    if name == "" { return }
+    path := eco.policy_path() if name == "policy.conf" else fmt.tprintf("%s/%s", a.home, name)
+    if os.rename(path, fmt.tprintf("%s.old-%d", path, eco.unix_now())) != nil { failed(a); return }
+    stop_server(a)
+    replace(&a.broken, "")
+    a.wanted, a.refresh = true, 0
+    switch name {
+    case "tray.conf": if !save_config(a.config_path, a.cfg) { failed(a) }
+    case "policy.conf":
+        // The devices are still paired and can ask again.
+        if !eco.create_seed(path, transmute([]byte)string(eco.POLICY_HEADER)) { failed(a); return }
+        for &peer in a.peers { if eco.trust_active(&peer, eco.unix_now()) { _ = eco.policy_cli({"access", "set", eco.hex_key(peer.key), "guest"}) } }
     }
-    a.refresh = 0
-    notice(a, "Saved" if ok else "Action failed. Check the selection and permissions.")
 }

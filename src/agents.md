@@ -12,9 +12,9 @@ T3 thread has open. There is no project mount or sync step.
 
 Esteban lends the agents of his computer to Tomas, without a terminal and also while he is away.
 
-1. **Esteban** chooses **Devices → Invite friend → Use my AI agents** in Eco, then **Create & copy**,
+1. **Esteban** chooses **Invite → My AI accounts** in Eco, then **Create and copy**,
    and sends the code to Tomas.
-2. **Tomas** chooses **Devices → Pair computer → Enter code**, pastes it, and presses **Connect** and
+2. **Tomas** chooses **Pair → Enter a code**, pastes it, and presses **Pair** and
    then **Add to T3 Code**.
 
 See [Invite a friend](README.md#invite-a-friend) for what the code allows and how to withdraw it. For
@@ -67,10 +67,10 @@ in [One shared folder](#one-shared-folder).
 
 ## Permissions
 
-Start both managed servers. On the project computer select **Devices → Pair computer →
-Create code** and choose **Same network** or **Another network**. On the agent computer
-select **Enter code**, type the eight characters and choose **Connect**. Compare the
-verification digits on both screens before selecting **Pair both ways** on the project
+Start both managed servers. On the project computer select **Pair → Show a
+code** and choose **On the same network** or **Over the internet**. On the agent computer
+select **Enter a code**, type the eight characters and choose **Pair**. Compare the
+verification digits on both screens before selecting **Pair** on the project
 computer. You can also pair by IP address. For these examples, `casa` is the agent computer's alias on the project
 computer. `mac` is the project computer's alias on the agent computer. Substitute the actual
 aliases. With `--share`, both directions must use the saved server keys and pins. Check the two
@@ -91,7 +91,7 @@ eco share add mirai /absolute/path/to/project
 eco access list
 ```
 
-Use the tray's **Devices → casa → What you allow casa → mirai** or grant the guest
+Use **casa → Add folder** in the tray or grant the guest
 the minimum rights needed. Set `CASA_PUB` to the `peer` field above. For example, to allow
 read, write and scoped command execution, use
 `eco access grant "$CASA_PUB" mirai rwx`. Use the listener's Run mode for commands.
@@ -109,17 +109,16 @@ eco --host mac --share mirai list .
 
 ### Request access from the project computer
 
-In **Devices → casa → Use the agents of casa in T3 Code**, choose **Ask to use agents** and select the
-local folder. The equivalent CLI is `eco --host casa --share mirai agents request`.
+Open **casa** in Eco and choose **Ask** next to **Its AI accounts**. With more than one folder shared with casa, select
+which one. The equivalent CLI is `eco --host casa --share mirai agents request`.
 The request travels on the device connection. Only the folder name is sent. Keep the
 command running until the other computer responds or cancel it. The listener holds the
 request for up to five minutes. A newer request of the device, for agents, a folder or the
 screen, replaces it.
 
-On the **agent computer**, open Eco Control when its icon turns amber. Check the
-requesting device and folder. Select Codex, Claude Code or Antigravity in any combination.
-**Share limits** controls access to subscription statistics. Sending prompts can spend
-quota even when this switch is off. Choose **Once** or **Always** and approve or deny the request.
+On the **agent computer** a window asks by itself. Select Codex, Claude Code or Antigravity in any combination and
+choose **Allow once**, **Always allow** or **Deny**. Subscription statistics are included. **Show my limits**, on the page of
+the device, or `no-usage` below withholds them. Sending prompts can spend quota either way.
 An approval covers the selected agents for that device and folder. It adds no file,
 desktop or shell permissions on either computer.
 
@@ -146,17 +145,16 @@ grant, run `eco control end-agents "$MAC_PUB"` with the requesting device's publ
 
 ### Preauthorize an unattended agent computer
 
-On the agent computer, **Devices → mac → What you allow mac → Let it use them…** lets
-you allow all three CLIs and usage reporting. Under **Its folder**
-choose **Any folder**, or **Only one folder** and enter `mirai`.
-For specific providers use `eco --host mac --share mirai agents allow --no-usage codex claude`.
+On the agent computer, **mac → Use my AI accounts** allows
+all three CLIs and usage reporting on any of its folders, and the choices under it change that.
+For one folder use `eco --host mac --share mirai agents allow --no-usage codex claude`.
 Omitting `--no-usage` enables limits. Each manual grant replaces the
 previous policy for this guest. An empty folder or omitted `--share` lets it use the agents on
 **any** of its folders. An interactive request always specifies a folder.
 `eco access list` shows saved
 `agents` records. No agent access exists by default.
 
-On the project computer, use **Devices → casa → Check availability** or run the following commands.
+On the project computer, run the following commands.
 
 ```sh
 eco --host casa agents
@@ -166,7 +164,7 @@ eco --host casa usage
 
 ## T3 Code
 
-After approval choose **Devices → casa → Add to T3 Code**, or run `eco --host casa t3 add`.
+After approval choose **casa → Add to T3 Code**, or run `eco --host casa t3 add`.
 When the approval names a folder, the entries are limited to it. Otherwise they work in any
 folder, and `--share mirai` limits them to one.
 Eco adds one provider per installed agent, for example **Codex · casa**, to
@@ -176,7 +174,7 @@ With a named folder, open that one as the project in T3 Code.
 - Eco changes only the entries it added. Your names, colors and on/off choices survive **Update
   T3 Code**. The previous file is kept as `ECO_HOME/t3-settings.backup.json`.
 - A settings file with comments or errors is left unchanged. Use the manual steps below.
-- With **Share limits** approved, Eco also adds the usage source. Eco Control serves it while open.
+- With the limits approved, Eco also adds the usage source. Eco Control serves it while open.
 - Choose **Update T3 Code** after moving Eco or approving other agents or another folder.
 - **Remove from T3 Code** or `eco --host casa t3 remove` works while casa is off. It does not end
   casa's folder grant or your approval there.

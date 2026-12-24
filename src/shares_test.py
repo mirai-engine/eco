@@ -581,7 +581,9 @@ def shares():
             if duration == "once":
                 assert output(guest,"shares") == ""
                 assert f"once\t{guest_key}\talpha" in output(owner,"control","status")
-                output(owner,"control","end-once",guest_key)
+                output(owner,"control","end-once",guest_key,"beta")
+                assert output(guest,*a,"read","which") == "alpha"
+                output(owner,"control","end-once",guest_key,"alpha")
                 settled("alpha")
                 rejected(guest,*a,"read","which")
             else:

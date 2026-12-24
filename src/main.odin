@@ -38,7 +38,7 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
                                      request a folder, to watch or control the screen, or full access
   control screen CLIENT_PUB none|watch|control
                                      as access screen, at once on the sessions it has now
-  control allow-share TICKET once|always | reject-share TICKET | end-once CLIENT_PUB
+  control allow-share TICKET once|always | reject-share TICKET | end-once CLIENT_PUB [SHARE]
   control allow-agents TICKET once|always PROVIDERS usage|no-usage
   control reject-agents TICKET | end-agents CLIENT_PUB
   keygen KEY                         create a 0600 X25519 key and print its public key

@@ -33,9 +33,9 @@ When no direct path works, the coordinator passes on what the two send each othe
 
 4. Restart the existing Eco listener on each computer when active work can be interrupted.
    Use its existing identity, permissions and folders. No extra listener is needed on the PC.
-   For new devices, choose **Devices → Pair computer → Create code → Another network**
-   on one computer. On the other, use **Enter code → Connect**. Compare the eight digits
-   on both screens and approve **Pair both ways** on the first computer only if they match.
+   For new devices, choose **Pair → Show a code → Over the internet**
+   on one computer. On the other, use **Enter a code → Pair**. Compare the eight digits
+   on both screens and approve with **Pair** on the first computer only if they match.
    Check the actual route from the client using the saved alias.
 
    ```sh

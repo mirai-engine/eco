@@ -6,17 +6,7 @@ import "core:os"
 import "core:strings"
 import eco ".."
 
-Config :: struct {
-    address, root, terminal: string,
-    agent: Agent,
-}
-
-Agent :: enum {GPT, Gemini, Claude}
-agent_cli :: [Agent]string{.GPT="codex", .Gemini="gemini", .Claude="claude"}
-agent_command :: proc(agent: Agent) -> string {
-    commands := agent_cli
-    return commands[agent]
-}
+Config :: struct {address, root, terminal: string}
 
 default_terminal :: proc() -> string {
     when ODIN_OS == .Darwin { return "Terminal.app" }
@@ -29,45 +19,27 @@ default_terminal :: proc() -> string {
     }
 }
 
-parse_config :: proc(text, home: string, migrated: ^bool = nil) -> (cfg: Config, ok: bool) {
-    cfg = Config{"0.0.0.0:8443", home, default_terminal(), .Claude}
+// What it does not know is left out.
+parse_config :: proc(text, home: string) -> (cfg: Config, ok: bool) {
+    cfg = Config{"0.0.0.0:8443", home, default_terminal()}
     rest := text
-    seen := make(map[string]bool, context.temp_allocator)
-    for line in strings.split_iterator(&rest, "\n") {
-        line := strings.trim_suffix(line, "\r")
-        if line == "" || line[0] == '#' { continue }
+    for line in strings.split_lines_iterator(&rest) {
         i := strings.index_byte(line, '=')
-        if i <= 0 { return {}, false }
-        name, value := line[:i], line[i+1:]
-        if seen[name] || !eco.valid_field(value) || strings.trim_space(value) == "" { return {}, false }
-        seen[name] = true
-        switch name {
+        if i <= 0 || line[0] == '#' { continue }
+        value := line[i+1:]
+        switch line[:i] {
         case "listen_addr": cfg.address = value
         case "root_path": cfg.root = value
-        case "agent_command":
-            for command, agent in agent_cli { if value == command { cfg.agent = agent } }
-            if value != agent_command(cfg.agent) { return {}, false }
         case "terminal_command": cfg.terminal = value
-        case "auto_start_desktop":
-            if migrated == nil || (value != "true" && value != "false") { return {}, false }
-            migrated^ = true
-        case "auto_start_server":
-            // Written by earlier versions. Connections are now always allowed on open.
-            if value != "true" && value != "false" { return {}, false }
-            if migrated != nil { migrated^ = true }
-        case: return {}, false
         }
     }
     ep, valid := net.parse_endpoint(cfg.address)
-    return cfg, valid && ep.port > 0 && ep.port <= 65535 && os.is_absolute_path(cfg.root)
+    return cfg, valid && ep.port > 0 && ep.port <= 65535 && os.is_absolute_path(cfg.root) &&
+                strings.trim_space(cfg.terminal) != "" && eco.valid_field(cfg.root) && eco.valid_field(cfg.terminal)
 }
 
 save_config :: proc(path: string, cfg: Config) -> bool {
-    text := fmt.tprintf(`listen_addr=%s
-root_path=%s
-agent_command=%s
-terminal_command=%s
-`, cfg.address, cfg.root, agent_command(cfg.agent), cfg.terminal)
+    text := fmt.tprintf("listen_addr=%s\nroot_path=%s\nterminal_command=%s\n", cfg.address, cfg.root, cfg.terminal)
     parsed, ok := parse_config(text, "")
     return ok && parsed == cfg && eco.save_private(path, transmute([]byte)text)
 }
