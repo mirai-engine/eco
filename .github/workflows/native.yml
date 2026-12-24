@@ -34,7 +34,7 @@ jobs:
           ./src/build.sh desktop
           ./src/build.sh viewer
           ./src/build.sh tray
-          ./bin/eco help
+          ./bin/eco help >/dev/null
           swiftc -DECO_VIDEO_TEST src/desktop_macos{,_test}.swift -o bin/desktop_macos_test
           ./bin/desktop_macos_test
           python3 -B src/desktop_pointer_test.py
@@ -131,19 +131,20 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: archlinux:latest
-      options: --privileged
+      options: --privileged --init
     timeout-minutes: 30
     steps:
       - name: Install Odin and media libraries
         run: |
           pacman -Syu --noconfirm --needed base-devel clang git python python-gobject libarchive \
               sdl3 sdl3_ttf ffmpeg libei pipewire libportal libxkbcommon glib2 libdbusmenu-glib liburing \
-              libx11 libxext libxfixes libxrandr libxtst libxi xorg-server-xvfb dbus iproute2
+              libx11 libxext libxfixes libxrandr libxtst libxi xorg-server-xvfb dbus iproute2 ttf-dejavu
           curl -fsSL --retry 3 -o /tmp/odin.tar.gz https://github.com/odin-lang/Odin/releases/download/dev-2026-12/odin-linux-amd64-dev-2026-12.tar.gz
           echo 'ba6a84b22abf05827792352b859a573ddca5c25c7fd1743ca9194609b11fec01  /tmp/odin.tar.gz' | sha256sum -c -
           mkdir /opt/odin && tar -xzf /tmp/odin.tar.gz -C /opt/odin
           dirname "$(find /opt/odin -type f -name odin -print -quit)" >> "$GITHUB_PATH"
           useradd -m builder
+          sysctl -w kernel.apparmor_restrict_unprivileged_userns=0  # lan_test.py makes a network of its own
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -156,7 +157,7 @@ jobs:
           ./src/build.sh
           failed=
           for part in desktop viewer tray; do ./src/build.sh $part || failed="$failed $part"; done
-          ./bin/eco help
+          ./bin/eco help >/dev/null
           ./src/build.sh test || failed="$failed odin"
           for test in desktop_pointer tools relay desktop_viewer shares unattended pty_job agents workspace \
                       desktop_x11 desktop_stream tray lan; do
@@ -202,8 +203,8 @@ jobs:
               src/platform.c src/platform_linux.c obj/*.o -lm -o bin/eco
           file bin/eco
           ! ldd bin/eco
-          ./bin/eco help
-          for test in smoke relay shares; do python3 -B "src/${test}_test.py"; done
+          ./bin/eco help >/dev/null
+          for test in smoke relay_test shares_test pty_job_test; do python3 -B "src/$test.py"; done
           tar -czf linux-arm64-cli.tar.gz -C bin eco eco-agents
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
