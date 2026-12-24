@@ -106,10 +106,10 @@ class Display:
         return value
 
     def find(self, color, x0, y0, x1, y1):
-        """Where a button or a window of that color is."""
+        """Where a button or a window of that color is, and not only a letter."""
         for y in range(y0, y1, 6):
             for x in range(x0, x1, 6):
-                if self.pixel(x, y) & 0xffffff == color:
+                if all(self.pixel(x+dx, y+dy) & 0xffffff == color for dx, dy in ((0, 0), (4, 0), (0, 4))):
                     return x, y
         return None
 
