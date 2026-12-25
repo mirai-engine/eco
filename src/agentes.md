@@ -81,10 +81,10 @@ no entiende el registro nuevo en la política de acceso.
 Si la otra PC ya aparece en Eco con **You on casa**, pasá al punto 3. Para vincularlas por primera vez,
 abrí Eco e iniciá los dos servidores. Usá la misma versión en los dos equipos.
 
-1. **En tu Mac**, abrí **Pair**. Aparece un código, que sirve en la misma red y entre casas distintas.
+1. **En tu Mac**, abrí **Pair** y tocá **Create code**. El código sirve en la misma red y entre casas distintas.
 2. **En la PC de las cuentas**, abrí **Pair** también.
    Escribí los ocho caracteres que ves en la Mac y pulsá **Pair**. Podés omitir el
-   guion y usar minúsculas. El nombre es opcional. El código se usa una sola vez y
+   guion y usar minúsculas. El código se usa una sola vez y
    vence a los cinco minutos de crearlo, incluso si te queda pendiente la aprobación.
 3. **Compará los ocho dígitos de verificación** que ahora aparecen en las dos pantallas.
    Solo tenés que mirarlos. Si coinciden y reconocés la PC, aceptá en la Mac con

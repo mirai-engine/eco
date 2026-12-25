@@ -41,8 +41,8 @@ To lend a computer without any of its files, `eco invite create --workspace` giv
 
 ## Connect across networks
 
-Open **Pair** on both computers, enter one computer’s code on the other and confirm that
-the numbers match. Choose access on each computer after pairing. Eco uses the
+Open **Pair** on both computers. Select **Create code** on one, enter that code on the
+other and confirm that the numbers match. Choose access on each computer after pairing. Eco uses the
 [coordinator](src/relay.md) at `mirai.net.ar` automatically. It sees public keys, addresses
 and the temporary pairing code. You can choose your own coordinator or turn it off in
 **Settings → Advanced**.

@@ -209,14 +209,28 @@ a_friend_joins_with_one_paste :: proc(t_: ^testing.T) {
     press(&owner, .Page, int(Page.Devices))
     testing.expect(t_, owner.app.invite_code == "")
 
-    // The friend pastes. This computer never ran Eco.
+    // Opening Pair and polling status do not create a code. Only the button does.
+    press(&owner, .Page, int(Page.Pair))
+    owner.app.control.next = 0
+    if !settle(&owner, idle) { return }
+    testing.expect(t_, owner.app.status.invitation == "" && !owner.app.creating_code && shown(owner.app, .Invitation))
+    if !press(&owner, .Invitation) { return }
+    if !settle(&owner, proc(a: ^App) -> bool { return a.status.invitation != "" }) { return }
+    short := strings.clone(owner.app.status.invitation, context.temp_allocator)
+    testing.expect(t_, !shown(owner.app, .Invitation) && shown(owner.app, .Copy))
+    shoot(&owner, "pair-code")
+    press(&owner, .Page)
+    press(&owner, .Page, int(Page.Pair))
+    testing.expect_value(t_, owner.app.status.invitation, short)
+    press(&owner, .Page)
+
+    // The friend pastes without ever creating a code on this computer.
     if !testing.expect(t_, open_bench(&friend, t_, base, "mac")) { return }
     _ = os.set_env("HOSTNAME", "mac")
     start_server(friend.app)
     if !settle(&friend, serving) { return }
     press(&friend, .Page, int(Page.Pair))
-    if !settle(&friend, proc(a: ^App) -> bool { return a.status.invitation != "" }) { return }
-    testing.expect(t_, friend.app.focus == &friend.app.invite_input && !shown(friend.app, .Invitation), "the page brings its code")
+    testing.expect(t_, friend.app.focus == &friend.app.invite_input && shown(friend.app, .Invitation))
     shoot(&friend, "pair")
     replace(&friend.app.invite_input, code[:80])
     press(&friend, .Join)
@@ -231,6 +245,7 @@ a_friend_joins_with_one_paste :: proc(t_: ^testing.T) {
     testing.expect(t_, friend.app.invite_input == "" && friend.app.task.kind == .Redeem)
     if !settle(&friend, proc(a: ^App) -> bool { return a.task.process == nil }) { return }
     testing.expectf(t_, friend.app.page == .Device && page_host(friend.app) == "casa", "%q %q", friend.app.message, friend.app.result)
+    testing.expect_value(t_, friend.app.status.invitation, "")
     set_remote(friend.app, "casa", "--agents\tcodex,claude\t\n", "", true, max(u64))
     step(&friend)
     testing.expect(t_, shown(friend.app, .Copy) && !shown(friend.app, .T3Add), "without T3 Code there is the command")

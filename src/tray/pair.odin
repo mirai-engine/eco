@@ -4,13 +4,12 @@ import "core:fmt"
 import "core:strings"
 import eco ".."
 
-// The code of this computer, and the field for that of the other one. The first is there as soon as the page is.
+// Joining another computer never requires creating a code here.
 pair_page :: proc(a: ^App, y0: int) -> int {
     y, w := y0, a.width
     if a.task.process != nil && !t3_task(a) && a.task.kind != .Discard { return pairing(a, y) }
     code := a.status.invitation
-    // Without a code only a row stays, which is not there while the first one comes.
-    height := CODE_H if code != "" || a.code_wanted || a.creating_code else ROW+2*PAD
+    height := CODE_H if code != "" || a.creating_code else ROW+2*PAD
     fill(a, {M, y, w-2*M, height}, card, CARD_R)
     if code != "" {
         text(a, {M, y+12, w-2*M, 20}, "Enter this code on the other computer", muted, center = true)
@@ -21,7 +20,7 @@ pair_page :: proc(a: ^App, y0: int) -> int {
         copy_left(a, &right, y+CODE_H-21, "Copy", code, {kind = .Copy, value = code})
     } else if a.status.mode == "" {
         text(a, {M, y, w-2*M, height}, "Eco is starting…", muted, center = true)
-    } else if height == CODE_H {
+    } else if a.creating_code {
         text(a, {M, y, w-2*M, height}, "Creating code…", muted, center = true)
     } else {
         right := w-X
@@ -29,7 +28,7 @@ pair_page :: proc(a: ^App, y0: int) -> int {
             text(a, {X, y, right-X, height}, "A computer waits for your answer", muted)
             return y+height+GAP
         }
-        button_left(a, &right, y+height/2, "New code", {kind = .Invitation, value = "create"})
+        button_left(a, &right, y+height/2, "Create code", {kind = .Invitation})
         text(a, {X, y, right-X, height}, "Code for the other computer", muted)
     }
     y = code_card(a, y+height+GAP)

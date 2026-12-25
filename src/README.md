@@ -551,10 +551,10 @@ The secret in an argument of `eco invite join CODE` is visible to the other prog
 
 ### Devices
 
-With Eco open on both computers, choose **Pair**, which shows a code. On the second computer choose
-**Pair** too, type the eight characters of the first one and select **Pair**. The same code works on the
+On the first computer, choose **Pair → Create code**. On the second, open **Pair**,
+type the eight characters from the first computer and select **Pair**. The same code works on the
 same network, which is tried first with a local IPv4 broadcast on the listener port, and over the
-internet. The name is optional. Compare the separate
+internet. Compare the separate
 verification digits on both screens and select **Pair** on the first computer
 only if they match. A code is single use and expires in five minutes including approval.
 

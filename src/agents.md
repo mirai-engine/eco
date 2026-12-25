@@ -65,8 +65,8 @@ in [One shared folder](#one-shared-folder).
 
 ## Permissions
 
-Start both managed servers. On the project computer select **Pair**, which
-shows a code. On the agent computer select **Pair** too, type the eight characters and choose **Pair**. Compare the
+Start both managed servers. On the project computer select **Pair → Create code**.
+On the agent computer open **Pair**, type the eight characters and choose **Pair**. Compare the
 verification digits on both screens before selecting **Pair** on the project
 computer. You can also pair by IP address. For these examples, `casa` is the agent computer's alias on the project
 computer. `mac` is the project computer's alias on the agent computer. Substitute the actual

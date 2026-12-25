@@ -211,17 +211,9 @@ poll_control :: proc(a: ^App, now: u64) {
         return
     }
     if string(cn.tx[3:cn.size]) == "marker" { return }
-    status, up := parse_status(string(reply))
-    cn.up = up
+    _, cn.up = parse_status(string(reply))
     if cn.up && a.trouble != "" { replace(&a.trouble, ""); a.dirty = true } // It was started elsewhere.
     next := string(reply) if cn.up else ""
     if next != cn.last { replace(&cn.last, next); a.dirty = true }
     if a.creating_code && cn.up { a.creating_code, a.dirty = false, true }
-    if a.code_wanted && cn.up {
-        a.code_wanted, a.dirty = false, true
-        if a.page == .Pair && status.invitation == "" && status.pending.code == "" && a.task.process == nil {
-            a.status = status
-            dispatch(a, {kind = .Invitation, value = "create"})
-        }
-    }
 }

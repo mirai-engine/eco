@@ -78,7 +78,6 @@ App :: struct {
     folder_name, browse_for, browse_name, browse_ask: string,
     result, alias, invite_input: string,
     accepted: string, // the computer that the owner said yes to on the page to pair
-    code_wanted: bool, // the page to pair was opened, and shows a code
     creating_code: bool, // waiting for the first status after creation
     // An invite being made, the last one made and those that nobody used yet.
     offer: Offer,

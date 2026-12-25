@@ -157,12 +157,12 @@ dispatch :: proc(a: ^App, i: Intent) {
     case .Page:
         if a.page == .Pair { stop(&a.task.process) }
         if a.page == .Settings { replace(&a.message, "") }
-        a.code_wanted, a.selected = false, false
+        a.selected = false
         a.page, a.scroll, a.refresh = Page(i.index), 0, 0
         a.advanced, a.naming_folder, a.focus = false, false, nil
         for text in ([]^string{&a.invite_code, &a.invite_input, &a.device, &a.result, &a.alias, &a.note}) { replace(text, "") }
         a.offer = {agents = 7, life = 1}
-        if a.page == .Pair { a.code_wanted, a.focus, a.control.next = true, &a.invite_input, 0 }
+        if a.page == .Pair { a.focus = &a.invite_input }
     case .Device:
         dispatch(a, {kind = .Page, index = int(Page.Device)})
         replace(&a.device, i.key)
@@ -280,7 +280,7 @@ dispatch :: proc(a: ^App, i: Intent) {
     case .MacLater: a.mac_due = false
 
     case .Invitation:
-        send(a, fmt.tprintf("invite\t%s", i.value))
+        send(a, "invite\tcreate")
         a.creating_code = a.control.action
     case .Join: query(a, .Redeem if eco.is_unattended(a.invite_input) else .Pair if is_address(a.invite_input) else .Join, a.alias if is_address(a.invite_input) else "")
     case .PasteCode:
