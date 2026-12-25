@@ -161,8 +161,8 @@ def main():
         assert usual.startswith("mirai.net.ar\t"), usual
         # An explicit local client is independent of the coordinator used by on-demand clients.
         local = dict(admin, ECO_SOCKET=str(base / "local"))
-        for selection in (local, dict(local, ECO_RELAY="off"), dict(settings, ECO_SOCKET=local["ECO_SOCKET"])):
-            assert f"socket\t{local['ECO_SOCKET']}\n" in output(selection, "status")
+        for local_env in (local, dict(local, ECO_RELAY="off"), dict(settings, ECO_SOCKET=local["ECO_SOCKET"])):
+            assert f"socket\t{local['ECO_SOCKET']}\n" in output(local_env, "status")
         output(admin, "relay", "off")
         assert output(admin, "relay", "status") == "off\n"
         rejected(admin, "relay", "set", relay, "invalid")
