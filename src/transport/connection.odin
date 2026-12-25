@@ -641,6 +641,7 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
         r = {rest = body}
     }
     behind: u64
+    gap := false
     if p.heard && counter <= p.newest {
         behind = p.newest-counter
         if behind == 0 || behind > ACK_WINDOW || arrived(&p.bits, behind) || behind <= 32 && p.late & (1 << (behind-1)) != 0 {
@@ -652,8 +653,7 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
         if p.heard {
             arrivals_advance(&p.bits, shift)
             p.late <<= shift
-            // The other end finds a loss sooner when it hears of the gap at once.
-            p.ack_now ||= shift > 1
+            gap = shift > 1
         }
         p.newest, p.newest_time, p.heard = counter, now, true
         p.last_arrival, p.last_arrival_time = counter, now
@@ -664,6 +664,9 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
     if p.probes >= MOVED_PROBES { flight_lost(p) }
     asks, skipped, aborted := len(r.rest) > 0, false, false
     messages, chunks, introductions := 0, 0, 0
+    // The other end finds a loss sooner when it hears at once of the gap. But an acknowledgement alone is
+    // never answered with another, or two ends on a path that reorders go on without end: RFC 9000, 13.2.1.
+    p.ack_now ||= asks && gap
     if len(r.rest) > 1 { p.quiet = QUIET }
     else if asks {
         // Only a question. One end asks for both, and after a silence it is answered before it asks again.
@@ -773,7 +776,7 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
         } else {
             p.late_next, p.late_next_from = min(p.late_next, counter), p.counter
         }
-        p.ack_now = true
+        p.ack_now ||= asks
     }
     if aborted {
         if p.counter-p.tail < SENT_WINDOW-1 {

@@ -46,6 +46,48 @@ messages_arrive_at_most_once_and_sequenced_ones_never_after_a_newer :: proc(t: ^
     testing.expect(t, sequenced > 100, "sequenced ones arrive")
 }
 
+// Only what asks is acknowledged: two ends whose last datagrams come out of order fall silent, and do
+// not go on acknowledging the acknowledgements of each other. Each arrival is an update of its own here, as
+// one update answers all that came since the last.
+@(test)
+ends_fall_silent_after_a_transfer_that_the_path_reordered :: proc(t: ^testing.T) {
+    SIZE :: 1 << 20
+    for conditions, i in ([]Link_Conditions{
+        {latency = 0.02, jitter = 0.01},
+        {latency = 0.02, jitter = 0.02, loss = 0.02},
+        {latency = 0.02, jitter = 0.01, reorder = 0.5, reorder_delay = 0.02},
+        {latency = 0.05, jitter = 0.05, loss = 0.01, duplicate = 0.05},
+    }) {
+        w: World
+        world_init(&w, 2, seed = u64(i+1))
+        defer world_destroy(&w)
+        a, _, _ := world_connect(t, &w)
+        world_conditions(&w, conditions)
+        s, _ := stream_open(w.endpoints[1], a)
+        buffer: [16 << 10]u8
+        written, got := 0, 0
+        for end := w.sim.now+30; w.sim.now < end && got < SIZE; {
+            for written < SIZE {
+                n, _ := stream_write(w.endpoints[1], s, buffer[:min(len(buffer), SIZE-written)])
+                written += n
+                if n == 0 { break }
+            }
+            world_next(&w, STEP)
+            for event in w.endpoints[0].events {
+                if event.kind != .Stream { continue }
+                for { n, _ := stream_read(w.endpoints[0], event.stream, buffer[:]) or_break; if n == 0 { break }; got += n }
+            }
+        }
+        testing.expect_value(t, got, SIZE)
+        sent :: proc(w: ^World) -> u64 { return w.sim.endpoints[0].line.stats.sent+w.sim.endpoints[1].line.stats.sent }
+        during := sent(&w)
+        for end := w.sim.now+10; w.sim.now < end; { world_next(&w, 1) }
+        // The last acknowledgements, and a few questions while nothing goes.
+        after := sent(&w)-during
+        testing.expectf(t, after < 100, "path %d: %d datagrams of the transfer, and %d in the 10 s after it", i, during, after)
+    }
+}
+
 // While the path is full a newer sequenced message takes the place of the one that waits, and a
 // queue with no room says so.
 @(test)
