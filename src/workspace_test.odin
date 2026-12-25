@@ -3,8 +3,12 @@ package eco
 import "core:c"
 import "core:fmt"
 import "core:os"
+import "core:sync"
 import "core:strings"
 import "core:testing"
+
+// ECO_HOME is of the whole process, and tests run at the same time.
+@(private) home_mu: sync.Mutex
 
 @(test)
 workspaces_are_shares_that_eco_owns :: proc(t: ^testing.T) {
@@ -13,6 +17,7 @@ workspaces_are_shares_that_eco_owns :: proc(t: ^testing.T) {
     if e != nil { return }
     defer _ = os.remove_all(dir)
     // No other test of this package looks for the home of Eco.
+    sync.mutex_guard(&home_mu)
     _ = os.set_env("ECO_HOME", dir)
     defer _ = os.unset_env("ECO_HOME")
 

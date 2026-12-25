@@ -84,8 +84,9 @@ net_open :: proc(n: ^Net, bind: net.Endpoint, desc: tp.Endpoint_Desc) -> bool {
     d := desc
     d.transport = {n, net_send, net_receive}
     d.protocol = PROTOCOL
-    d.max_streams, d.stream_bytes = STREAM_MAX, STREAM_BYTES
-    d.peer_bytes = (4*STREAM_MAX+2)*STREAM_BYTES
+    // A coordinator has no streams: the least that the transport takes.
+    if d.coordinator { d.max_streams, d.stream_bytes, d.peer_bytes = 1, 4 << 10, 2 << 20 }
+    else { d.max_streams, d.stream_bytes, d.peer_bytes = STREAM_MAX, STREAM_BYTES, (4*STREAM_MAX+2)*STREAM_BYTES }
     d.connect_timeout = CONNECT_SECONDS
     if !tp.endpoint_init(&n.endpoint, d) { tp.udp_close(&n.udp); return false }
     return true

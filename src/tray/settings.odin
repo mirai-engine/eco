@@ -66,14 +66,19 @@ draw :: proc(a: ^App) {
 // A server that runs from a terminal takes no settings from here.
 external :: proc(a: ^App) -> bool { return a.status.mode != "" && a.server == nil }
 
-has_coordinator :: proc(a: ^App) -> bool { return a.relay.address != "" || eco.env("ECO_RELAY") != "" }
+has_coordinator :: proc(a: ^App) -> bool { return a.relay.address != "" }
+
+// Who introduces this computer to those of other networks: the coordinator that Eco comes with, the owner's or none.
+Coordinator :: enum { Eco, Own, Off }
+
+coordinator_of :: proc(r: eco.Saved_Relay) -> Coordinator { return .Own if r.own else .Off if r.address == "" else .Eco }
 
 settings_page :: proc(a: ^App, y0: int) -> int {
     y, w := y0, a.width
     external := external(a)
     open := a.advanced && !external
     relay_env := eco.env("ECO_RELAY") != ""
-    rows := 3 if relay_env else 4
+    rows := 3 if relay_env else 5 if a.draft_coordinator == .Own else 4
     height := (1 if external else 2)*ROW+2*PAD+(rows*LINE+H+12 if open else 0)
     fill(a, {M, y, w-2*M, height}, card, CARD_R)
     y += PAD
@@ -85,28 +90,44 @@ settings_page :: proc(a: ^App, y0: int) -> int {
     icon(a, .Up if open else .Down, w-X-ICON, y+ROW/2, ink if hover else muted)
     if !open { return y0+height+GAP }
     y += ROW
-    labels := [4]string{"Address", "Start folder", "Terminal", "Coordinator"}
-    hints := [4]string{"IP:port", "/path", "Command", "IP:port key"}
-    targets := [4]^string{&a.draft_address, &a.draft_path, &a.draft_terminal, &a.draft_relay}
-    for label, i in labels[:rows] {
+    for label, i in ([3]string{"Address", "Start folder", "Terminal"}) {
         text(a, {L, y, 84, H}, label, muted)
+        targets, hints := [3]^string{&a.draft_address, &a.draft_path, &a.draft_terminal}, [3]string{"IP:port", "/path", "Command"}
         field(a, {L+88, y, w-X-L-88, H}, targets[i], hints[i], {kind = .Save})
         y += LINE
     }
+    if !relay_env {
+        text(a, {L, y, 84, H}, "Coordinator", muted)
+        labels := []string{"Eco", "Yours", "Off"}
+        x := L+88+segment_width(a, labels)
+        segment_left(a, &x, y+H/2, labels, int(a.draft_coordinator), {kind = .Coordinator})
+        x = L+88+segment_width(a, labels)+10
+        if a.draft_coordinator == .Off { text(a, {x, y, w-X-x, H}, "Only your network finds this computer", muted, .Small) }
+        y += LINE
+        if a.draft_coordinator == .Own {
+            field(a, {L+88, y, w-X-L-88, H}, &a.draft_relay, "IP:port and its key", {kind = .Save})
+            y += LINE
+        }
+    }
     right := w-X
     button_left(a, &right, y+H/2, "Save", {kind = .Save}, .Primary)
+    if a.invalid_coordinator && a.draft_coordinator == .Own && !relay_env {
+        text(a, {L+88, y, right-L-88, H}, "Enter a valid IP:port and key.", warn, .Small)
+    }
     return y0+height+GAP
 }
 
 fill_drafts :: proc(a: ^App) {
+    a.invalid_coordinator = false
     replace(&a.draft_address, a.cfg.address)
     replace(&a.draft_path, a.cfg.root)
     replace(&a.draft_terminal, a.cfg.terminal)
     replace(&a.draft_relay, relay_text(a.relay))
+    a.draft_coordinator = coordinator_of(a.relay)
 }
 
-// The coordinator as one line, with its key. Empty for none.
-relay_text :: proc(r: eco.Saved_Relay) -> string { return "" if r.address == "" else fmt.tprintf("%s %s", r.address, r.key) }
+// The owner's coordinator as one line, with its key.
+relay_text :: proc(r: eco.Saved_Relay) -> string { return "" if !r.own else fmt.tprintf("%s %s", r.address, r.key) }
 
 save_settings :: proc(a: ^App) {
     old := a.cfg
@@ -116,15 +137,28 @@ save_settings :: proc(a: ^App) {
         notice(a, "The address needs a number and a port, and the folder its whole path.")
         return
     }
-    if eco.env("ECO_RELAY") == "" && strings.trim_space(a.draft_relay) != relay_text(a.relay) {
-        f := strings.fields(a.draft_relay, context.temp_allocator)
+    chosen := a.draft_coordinator
+    if eco.env("ECO_RELAY") == "" && (chosen != coordinator_of(a.relay) || chosen == .Own && strings.trim_space(a.draft_relay) != relay_text(a.relay)) {
         args: []string
-        switch {
-        case len(f) == 0: args = {"clear"}
-        case len(f) == 2 && a.relay.mapped: args = {"set", f[0], f[1], "--map"}
-        case len(f) == 2: args = {"set", f[0], f[1]}
+        switch chosen {
+        case .Eco: args = {"clear"}
+        case .Off: args = {eco.RELAY_OFF}
+        case .Own:
+            f := strings.fields(a.draft_relay, context.temp_allocator)
+            if len(f) == 2 { args = {"set", f[0], f[1], "--map"} if a.relay.mapped else {"set", f[0], f[1]} }
         }
-        if args == nil || eco.relay_settings(args) != 0 { notice(a, "The coordinator needs its address and its key."); return }
+        if chosen == .Own {
+            valid := false
+            if args != nil { _, valid = eco.parse_relay(args[1], args[2], "") }
+            if !valid {
+                a.focus, a.invalid_coordinator = &a.draft_relay, true
+                return
+            }
+        }
+        if eco.relay_settings(args) != 0 {
+            failed(a)
+            return
+        }
     }
     if !save_config(a.config_path, next) { failed(a); return }
     a.cfg = {strings.clone(next.address), strings.clone(next.root), strings.clone(next.terminal)}

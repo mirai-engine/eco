@@ -76,8 +76,10 @@ App :: struct {
     copied_until: u64,
     naming_folder: bool,
     folder_name, browse_for, browse_name, browse_ask: string,
-    result, address, alias, invite_input: string,
-    pair_mode: int,
+    result, alias, invite_input: string,
+    accepted: string, // the computer that the owner said yes to on the page to pair
+    code_wanted: bool, // the page to pair was opened, and shows a code
+    creating_code: bool, // waiting for the first status after creation
     // An invite being made, the last one made and those that nobody used yet.
     offer: Offer,
     invite_code: string,
@@ -85,6 +87,8 @@ App :: struct {
     relay: eco.Saved_Relay,
     advanced: bool,
     draft_address, draft_path, draft_terminal, draft_relay: string,
+    draft_coordinator: Coordinator,
+    invalid_coordinator: bool,
     t3: []T3_Entry,
     t3_here: bool, // T3 Code is on this computer
     // The request on the screen and who is using it.
@@ -168,6 +172,8 @@ edit :: proc(a: ^App, text: string, back := false) {
     }
     if len(value)+len(text) > 4096 { return }
     replace(a.focus, fmt.tprintf("%s%s", value, text))
+    if a.focus == &a.draft_relay { a.invalid_coordinator = false }
+    if a.page == .Pair { replace(&a.result, "") }
     a.selected, a.dirty = false, true
 }
 
@@ -310,6 +316,11 @@ load_data :: proc(a: ^App) {
         append(&devices, Device{name = label if label != "" else fmt.tprintf("pc-%s", key[:12]), key = key})
     }
     a.devices = devices[:]
+    // The computer that was let in is there now, and its page is what comes next.
+    if d := find_device(a, a.accepted); d != nil && d.key != "" {
+        if a.page == .Pair { dispatch(a, {kind = .Device, key = d.key}) }
+        replace(&a.accepted, "")
+    }
     if a.page == .Device && find_device(a, a.device) == nil { a.page = .Devices }
     if a.visible { a.jobs = list_jobs(a.home) }
 }

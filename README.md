@@ -41,10 +41,15 @@ To lend a computer without any of its files, `eco invite create --workspace` giv
 
 ## Connect across networks
 
-Eco sends session traffic directly between paired computers. Local connections need no
-infrastructure. Across IPv4 networks an [optional coordinator](src/relay.md) helps the peers
-try UDP hole punching. Add `--map` when configuring it to request a temporary UDP port via
-PCP or NAT-PMP. If no direct path works, the connection fails.
+Open **Pair** on both computers, enter one computer’s code on the other and confirm that
+the numbers match. Choose access on each computer after pairing. Eco uses the
+[coordinator](src/relay.md) at `mirai.net.ar` automatically. It sees public keys, addresses
+and the temporary pairing code. You can choose your own coordinator or turn it off in
+**Settings → Advanced**.
+
+Eco tries a direct connection first. If that fails, the coordinator can forward encrypted
+commands, terminals, jobs and files up to 256 KiB. Screen video, captures, larger files and
+tunnels require a direct connection.
 
 ## Use ECO from an agent
 

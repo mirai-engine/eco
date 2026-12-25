@@ -79,7 +79,7 @@ control_action :: proc(s: ^Server, request: string) -> string {
         }
         if request != "sessions" && pair_pending(p) {
             fmt.sbprintf(&b, "pending\t%s\t%s\t%s\t%s\t%s\n", string(p.code[:]), hex_key(p.client),
-                         string(p.label[:p.label_len]), net.endpoint_to_string(p.remote, context.temp_allocator),
+                         string(p.label[:p.label_len]), net.endpoint_to_string(p.address, context.temp_allocator),
                          pair_ticket(p))
         }
         if stream, call := pending_access(s); request != "sessions" && call != nil {
@@ -183,7 +183,7 @@ control_action :: proc(s: ^Server, request: string) -> string {
         previous := policy_text(&policy)
         if args[2] == "both" {
             port := return_port(string(p.label[:p.label_len]))
-            if port == 0 || !remember_return_host(p,&s.own,port) {
+            if port == 0 || !remember_return_host(s,p,port) {
                 return "error\tcannot add return computer\n"
             }
             if peer_index(&policy,p.client)<0 || !trust_permits(s.clients,p.client[:]) {

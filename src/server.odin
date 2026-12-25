@@ -807,7 +807,7 @@ serve :: proc(endpoint: net.Endpoint, own: tp.Key_Pair, clients: string,
         if server.network.outside_fd < 0 { return error_exit("cannot bind relay socket") }
         if relay.mapped { mapping_begin(&server.internet.mapping, &server.network.outside) }
     }
-    defer mapping_end(&server.internet.mapping)
+    defer { mapping_end(&server.internet.mapping); delete(server.internet.admitted) }
     server.policy_file = policy_path()
     server.listen = endpoint
     server.policy_required = env("ECO_POLICY") != ""
@@ -843,7 +843,10 @@ serve :: proc(endpoint: net.Endpoint, own: tp.Key_Pair, clients: string,
         if server.invite.code != {} && !invite_live(&server.invite) { server.invite = {} }
         for eco_read(children, raw_data(buffer[:]), c.int(len(buffer))) > 0 {}
         update_net(server)
-        if net_changed(&server.network) { tp.endpoint_network_changed(&server.network.endpoint, &server.internet.mapping.port) }
+        if net_changed(&server.network) {
+            tp.endpoint_network_changed(&server.network.endpoint, &server.internet.mapping.port)
+            server.internet.wait = 0
+        }
         if server.relayed { tick_registration(server) }
         timeout: c.int = 1000
         if server.pairing.active {

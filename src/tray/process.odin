@@ -335,20 +335,23 @@ send_code :: proc(a: ^App, code: string) -> bool {
 
 NAME_HELP :: "Names have letters, numbers, dots and dashes, without spaces."
 
+// Why it did not start, with the cursor where the reason is.
+refuse :: proc(a: ^App, reason: string, field: ^string) { replace(&a.result, reason); a.focus, a.dirty = field, true }
+
 query :: proc(a: ^App, kind: Remote, host: string) {
     if a.task.process != nil { notice(a, "Something else is not done yet. Try again in a moment."); return }
     exe := eco.sibling("eco")
     args: []string
     switch kind {
     case .Join:
-        if _, valid := eco.parse_invite(a.invite_input); !valid { replace(&a.result, "A code has eight letters and numbers."); return }
-        if host != "" && !eco.valid_name(host) { replace(&a.result, NAME_HELP); return }
+        if _, valid := eco.parse_invite(a.invite_input); !valid { refuse(a, "A code has eight letters and numbers.", &a.invite_input); return }
+        if host != "" && !eco.valid_name(host) { refuse(a, NAME_HELP, &a.alias); return }
         args = {exe, "join"}
         if host != "" { args = {exe, "join", host} }
     case .Redeem:
         code, valid := eco.parse_unattended(a.invite_input)
-        if !valid { return }
-        if host != "" && !eco.valid_name(host) { replace(&a.result, NAME_HELP); return }
+        if !valid { a.focus = &a.invite_input; return }
+        if host != "" && !eco.valid_name(host) { refuse(a, NAME_HELP, &a.alias); return }
         list := make([dynamic]string, context.temp_allocator)
         append(&list, exe, "invite", "join", "-")
         if host != "" { append(&list, host) }
@@ -356,11 +359,12 @@ query :: proc(a: ^App, kind: Remote, host: string) {
         if conflict, _ := eco.unattended_conflict(&code); conflict { append(&list, "--replace-coordinator") }
         args = list[:]
     case .Pair:
-        if !eco.valid_name(host) { replace(&a.result, NAME_HELP); return }
-        if !eco.valid_host({name = host, address = a.address}) { replace(&a.result, "The address has numbers and a port, like 192.168.1.20:8443."); return }
+        address := strings.trim_space(a.invite_input)
+        if !eco.valid_name(host) { refuse(a, "Give that computer a name." if host == "" else NAME_HELP, &a.alias); return }
+        if !eco.valid_host({name = host, address = address}) { refuse(a, "The address has numbers and a port, like 192.168.1.20:8443.", &a.invite_input); return }
         ep, valid := net.parse_endpoint(a.cfg.address)
         if a.status.mode == "" || !valid { replace(&a.result, "Eco has to run here first. The list of devices says what is wrong."); return }
-        args = {exe, "pair", a.address, host, "--both", fmt.tprintf("%d", ep.port)}
+        args = {exe, "pair", address, host, "--both", fmt.tprintf("%d", ep.port)}
     case .T3Add: args = {exe, "--host", host, "t3", "add"}
     case .T3Remove: args = {exe, "--host", host, "t3", "remove"}
     case .Discard: args = {exe, "share", "remove", host}
@@ -370,7 +374,9 @@ query :: proc(a: ^App, kind: Remote, host: string) {
     if a.task.process == nil { notice(a, "Eco cannot start its own program. Install it again."); return }
     if kind == .Join {
         code, _ := eco.parse_invite(a.invite_input)
+        typed := strings.clone(a.invite_input, context.temp_allocator)
         if !send_code(a, eco.invite_text(code)) { return }
+        replace(&a.invite_input, typed) // it is no secret, and one letter may be wrong
     }
     if kind == .Redeem && !send_code(a, one_line(a.invite_input)) { return }
     a.task.kind, a.task.used = kind, 0
@@ -441,6 +447,7 @@ poll_task :: proc(a: ^App) {
         if code != 0 {
             message := plain_error(output, host if host != "" else "The other computer")
             replace(&a.result, message)
+            if a.page == .Pair { a.focus = &a.invite_input }
             return
         }
         replace(&a.result, "")

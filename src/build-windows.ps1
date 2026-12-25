@@ -76,7 +76,7 @@ try {
                                    $DesktopLinker, '-o:speed', '-out:bin/eco-desktop.exe')
         return
     }
-    $Linker = '-extra-linker-flags:ws2_32.lib advapi32.lib bcrypt.lib iphlpapi.lib userenv.lib ole32.lib'
+    $Linker = '-extra-linker-flags:ws2_32.lib dnsapi.lib advapi32.lib bcrypt.lib iphlpapi.lib userenv.lib ole32.lib'
     if ($Tray) {
         $Options = @('src/tray', '-target:windows_amd64', "-collection:deps=$((Get-Location).Path)/.eco-deps",
                      "$Linker SDL3.lib SDL3_ttf.lib")

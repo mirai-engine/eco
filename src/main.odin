@@ -46,7 +46,7 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
                                      CLIENTS is the trust store of client keys; approved pairings add to it
   pair UDP [NAME [--both PORT]]      pair a client or two devices with a return port
   identity                           print the local managed server public key
-  invite [lan|internet|cancel]       create or cancel a five-minute pairing code
+  invite [cancel]                    create or cancel a five-minute pairing code
   join [NAME [LAN_PORT]]             enter the other computer's code on stdin
   invite create [--agents codex,claude,agy [--no-usage] | --workspace [RIGHTS] | --share NAME RIGHTS | --full]
                 [--expires 1h|24h|7d|SECONDS] [--name NAME] [--address IP:PORT]
@@ -59,8 +59,11 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   issuer-keygen KEY
   grant ISSUER_KEY SERVER_KEY CLIENT_KEY RWXTN TTL_SECONDS PATH
   client SOCKET UDP KEY PEER         keep a client daemon in the foreground
-  relay UDP KEY CLIENTS              coordinate paired devices for direct UDP, or relay small calls
-  relay set UDP RELAY_PUB [--map] | relay status | relay clear
+  relay UDP KEY [CLIENTS]            be a coordinator: introduce computers, and relay small calls. Without
+                                     CLIENTS for everybody, with a share for each
+  relay set UDP RELAY_PUB [--map]    use that coordinator instead of the one that Eco comes with
+  relay off | relay clear | relay status
+                                     use none, or again the one that Eco comes with
   --map                              request temporary UDP mapping via PCP or NAT-PMP
   agents [--json]                    discover allowed agents on --host NAME
   agents request                     ask --host NAME to share agents for --share LOCAL_FOLDER

@@ -78,7 +78,7 @@ int _fltused = 0x9875;
 #pragma comment(linker, "/alternatename:__chkstk=___chkstk_ms")
 SRC
 "$compiler" -fms-extensions -c "$target/cross_crt.c" -o "$target/cross_crt.obj"
-libraries="-lws2_32 -ladvapi32 -lbcrypt -liphlpapi -luserenv -lole32 -lntdll"
+libraries="-lws2_32 -ldnsapi -ladvapi32 -lbcrypt -liphlpapi -luserenv -lole32 -lntdll"
 if [ "$mode" = desktop ]; then
     # The helper runs in the user's session without a console window; MinGW's GUI startup still
     # calls wmain.

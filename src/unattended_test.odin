@@ -114,6 +114,8 @@ coordinator_vouchers :: proc(t: ^testing.T) {
     if e != nil { return }
     defer _ = os.remove(dir)
     hub := new(Relay_Hub, context.temp_allocator)
+    hub.peers = make([]Hub_Peer, HUB_PEERS, context.temp_allocator)
+    defer { delete(hub.admissions); delete(hub.vouched) }
     hub.clients = fmt.tprintf("%s/peers", dir)
     defer _ = os.remove(hub.clients)
     host, guest, stranger: [32]byte = 1, 2, 3
@@ -147,7 +149,7 @@ coordinator_vouchers :: proc(t: ^testing.T) {
     copy(claim[1:], voucher[:])
     for i in 0..<VOUCHER_PEERS { hub.peers[i] = {id = 7, key = guest, tag = tag} }
     testing.expect(t, !hub_admits(hub, stranger, claim[:]), "one invite takes all the places")
-    hub.peers = {}
+    for &peer in hub.peers { peer = {} }
 
     // The computer that used it is known by its key, until nobody repeats it.
     row[0] = 1
@@ -155,7 +157,7 @@ coordinator_vouchers :: proc(t: ^testing.T) {
     hub_admit(hub, &sponsor, row[:])
     testing.expect(t, hub_admits(hub, guest, nil) && !hub_admits(hub, stranger, nil))
     hub_admit(hub, &{key = guest}, row[:])
-    for &a in hub.admissions { if a.ends != {} { a.ends = time.tick_now() } }
+    for _, &a in hub.admissions { a.ends = time.tick_now() }
     testing.expect(t, !hub_admits(hub, guest, nil) && !hub_admits(hub, guest, claim[:]) && hub_admits(hub, host, nil))
 }
 

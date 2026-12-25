@@ -12,15 +12,13 @@ una terminal, y él no tiene que estar frente a su PC cuando te conectás.
 1. **Esteban** abre Eco y elige **Invite → My AI accounts**. Marca las cuentas y
    hasta cuándo sirve el código. Con **Create and copy** lo copia y te lo manda por un
    chat privado.
-2. **Vos** abrís Eco y elegís **Pair → Enter a code**. Tocá **Paste** y **Pair**. No hay
+2. **Vos** abrís Eco y elegís **Pair**. Tocá **Paste** y **Pair**. No hay
    dígitos para comparar ni nada que aprobar del otro lado.
 3. **Vos** tocás **Add to T3 Code**. Listo.
 
 La PC de Esteban tiene que estar prendida y con Eco aceptando conexiones. El código es una contraseña:
 sirve **una sola vez**, vence, y quien lo tenga recibe lo que Esteban eligió. Lo puede anular con
-**Revoke**, en la primera página, mientras nadie lo haya usado. Si están en casas distintas, Esteban
-necesita un [coordinador](relay.md) configurado en **Settings → Advanced**. El tuyo se configura solo con
-el código. Con el mismo botón puede compartir una carpeta o dar acceso completo a su PC.
+**Revoke**, en la primera página, mientras nadie lo haya usado. Sirve igual entre casas distintas. Con el mismo botón puede compartir una carpeta o dar acceso completo a su PC.
 
 Si las PCs ya están vinculadas, como indica el [punto 2](#2-conectá-las-dos-casas), también alcanza
 con un comando en cada una.
@@ -83,13 +81,8 @@ no entiende el registro nuevo en la política de acceso.
 Si la otra PC ya aparece en Eco con **You on casa**, pasá al punto 3. Para vincularlas por primera vez,
 abrí Eco e iniciá los dos servidores. Usá la misma versión en los dos equipos.
 
-1. **En tu Mac**, abrí **Pair → Show a code**.
-   - **En la misma red**, elegí **On the same network**. El descubrimiento usa la red local
-     IPv4, sin la VM. Ambos servidores deben usar el mismo puerto (por defecto 8443)
-     y la red debe permitir difusión UDP entre los equipos.
-   - **En casas distintas**, elegí **Over the internet** después de configurar el
-     coordinador como se indica abajo.
-2. **En la PC de las cuentas**, abrí **Pair → Enter a code**.
+1. **En tu Mac**, abrí **Pair**. Aparece un código, que sirve en la misma red y entre casas distintas.
+2. **En la PC de las cuentas**, abrí **Pair** también.
    Escribí los ocho caracteres que ves en la Mac y pulsá **Pair**. Podés omitir el
    guion y usar minúsculas. El nombre es opcional. El código se usa una sola vez y
    vence a los cinco minutos de crearlo, incluso si te queda pendiente la aprobación.
@@ -99,25 +92,16 @@ abrí Eco e iniciá los dos servidores. Usá la misma versión en los dos equipo
 
 Podés dictar el código por teléfono y comparar los dígitos en la misma llamada. No hace
 falta pegar un enlace ni abrir WhatsApp Web. Alguien con acceso a la otra pantalla debe
-poder leerla y operar Eco durante esos minutos. **Cancel** retira la invitación.
+poder leerla y operar Eco durante esos minutos.
 El emparejamiento agrega los equipos nuevos sin acceso. Los permisos para usar
 carpetas y agentes se otorgan aparte. Reemplazá `casa` y `mac` por los nombres que ves en Eco.
 
-**Configuración inicial entre casas.** Una VM puede actuar como coordinador si
-ejecuta esta versión de Eco y admite las claves públicas de ambos servidores. En cada
-PC, `eco identity` muestra la clave pública después de iniciar el servidor. Conservá
-`server.key` en su equipo. Seguí la [guía de red](relay.md) para admitir las claves,
-configurar el mismo coordinador en las dos PCs y reiniciar ambos servidores.
-Comprobá `eco relay status`. La VM ayuda a encontrarse y los datos viajan directamente
-entre las PCs. Si los routers impiden el UDP directo, la VM no retransmite la sesión.
-Una vez vinculadas, verificá `eco --host casa --pc route` en la Mac y
-`eco --host mac --pc route` en la otra PC.
+**Entre casas distintas** no hay nada que configurar. Eco trae un [coordinador](relay.md) que presenta a las dos
+PCs, y los datos viajan directamente entre ellas. Si los routers no dejan pasar nada directo, por el coordinador
+van comandos, agentes y archivos chicos, cifrados de punta a punta, y no la pantalla ni archivos grandes.
+Una vez vinculadas, `eco --host casa --pc route` en la Mac dice `udp` o `relay`.
 
-Si la red o el firewall bloquea las respuestas a la difusión local, usá **Pair →
-By address** con una dirección accesible. Para la conexión en ambos sentidos, cada equipo
-debe poder recibir tráfico del otro en su puerto de Eco. Si ambas PCs están detrás del
-mismo router, la conexión por Internet también depende de que el router admita el retorno
-hacia su propia IP pública.
+También podés escribir una dirección IP:puerto en lugar del código, con un nombre.
 
 ## 3. Pedí los agentes desde tu Mac para una carpeta
 

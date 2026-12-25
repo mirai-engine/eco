@@ -318,10 +318,7 @@ address_hash :: proc(g: ^Guard, address: Address, salt: u64 = 0, stamp: u64 = 0)
 // of guessers never shuts out a newcomer.
 @(private)
 failed_record :: proc(g: ^Guard, from: Address, proven: bool) -> (key: u64, record: ^Failed) {
-    sender := from
-    if sender.kind != .Memory { sender.port = 0 }
-    if sender.kind == .IP6 { for &b in sender.ip[8:] { b = 0 } }
-    key = address_hash(g, sender, u64(proven))
+    key = address_hash(g, address_network(from), u64(proven))
     set := &g.failed[key%FAILED_SETS]
     record = &set[0]
     for &other in set {

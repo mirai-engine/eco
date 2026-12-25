@@ -1,18 +1,25 @@
 package eco
 
-import "base:runtime"
-import "core:c"
 import "core:fmt"
 import "core:net"
 import "core:os"
 import "core:strings"
+import "core:sync"
+import "core:thread"
 import "core:time"
 import tp "transport"
 
-// A coordinator introduces the devices that its trust store names, so that they connect directly. A listener
-// stays connected to it, and a client as long as it looks for one or needs it for the way to it. When nothing
-// gets through between two of them it passes on what they send, sealed as it is and slowly: relay_allows says
-// what for.
+// A coordinator introduces devices, so that they connect directly. A listener stays connected to it, and a client
+// as long as it looks for one or needs it for the way to it. When nothing gets through between two of them it
+// passes on what they send, sealed as it is and slowly: relay_allows says what for. It decides nothing: each
+// computer lets in who is in its own trust store.
+//
+// Eco comes with one, which this computer uses unless relay.conf names another or says "off". Its key is what
+// counts. The address here works without a name server, and the name is where it would move to.
+PUBLIC_RELAY_NAME :: "mirai.net.ar"
+PUBLIC_RELAY :: "18.224.216.170:9443"
+PUBLIC_RELAY_KEY :: "8576c3baf4945b3ab32e14c14503cb109061b55eb6983821c10a577b1dccfe3d"
+RELAY_OFF :: "off"
 
 Relay_Config :: struct {
     address: tp.Address,
@@ -71,15 +78,53 @@ relay_config :: proc() -> (Relay_Config, bool) {
     return cfg, ok
 }
 
+// What listens on this computer only, or is reached there, is nobody's business outside unless the owner says so.
 relay_for_endpoint :: proc(ep: net.Endpoint) -> (Relay_Config, bool) {
     cfg, valid := relay_config()
-    if family(ep) != .IP4 { return {}, valid }
+    if family(ep) != .IP4 || relay_public(cfg.key) && net.is_loopback(ep.address) { return {}, valid }
     return cfg, valid
+}
+
+relay_public :: proc(key: tp.Key) -> bool {
+    public: tp.Key
+    return decode_key(PUBLIC_RELAY_KEY, public[:]) && key == public
+}
+
+// A one-shot join has no second attempt. Give DNS a short head start on the first dial only.
+// Refresh in the background thereafter. Both candidates have to prove the same identity.
+relay_addresses :: proc(cfg: Relay_Config, buffer: ^[2]tp.Address) -> []tp.Address {
+    buffer[0] = cfg.address
+    if !relay_public(cfg.key) { return buffer[:1] }
+    @static asked: time.Tick
+    first := asked == {}
+    if first || time.tick_since(asked) >= 10*time.Minute {
+        asked = time.tick_now()
+        if thread.create_and_start(relay_resolve, self_cleanup = true) != nil && first {
+            for sync.atomic_load(&relay_found) == 0 && time.tick_since(asked) < 200*time.Millisecond {
+                time.sleep(2*time.Millisecond)
+            }
+        }
+    }
+    found := transmute([4]byte)sync.atomic_load(&relay_found)
+    if found == {} { return buffer[:1] }
+    buffer[0] = tp.address_ip4(found[0], found[1], found[2], found[3], int(cfg.address.port))
+    if buffer[0] == cfg.address { return buffer[:1] }
+    buffer[1] = cfg.address
+    return buffer[:]
+}
+
+@(private="file") relay_found: u32
+
+@(private="file")
+relay_resolve :: proc() {
+    ep, err := net.resolve_ip4(PUBLIC_RELAY_NAME + ":9443")
+    if err == nil && relay_unicast(ep) { sync.atomic_store(&relay_found, transmute(u32)ep.address.(net.IP4_Address)) }
+    free_all(context.temp_allocator)
 }
 
 parse_relay :: proc(address, pin, mode: string) -> (cfg: Relay_Config, ok: bool) {
     if mode != "" && mode != "0" { return {}, false } // a direct path always comes first
-    if address == "" && pin == "" { return {}, true }
+    if (address == "" || address == RELAY_OFF) && pin == "" { return {}, true }
     ep, parsed := net.parse_endpoint(address)
     if !parsed || !relay_unicast(ep) || !decode_key(pin, cfg.key[:]) || cfg.key == {} { return {}, false }
     cfg.address = tp.address_from_endpoint(ep)
@@ -92,33 +137,43 @@ relay_unicast :: proc(ep: net.Endpoint) -> bool {
            !net.is_limited_broadcast(ep.address)
 }
 
-Saved_Relay :: struct { address, key: string, mapped: bool }
+Saved_Relay :: struct {
+    address, key: string, // none when it is off
+    mapped: bool,
+    own: bool, // the owner's, and not the one that Eco comes with
+}
 
-// The coordinator of this computer, from the environment or relay.conf. No address: it has none.
+// The coordinator of this computer, from the environment or relay.conf, or else the one that Eco comes with.
 saved_relay :: proc() -> (r: Saved_Relay, ok: bool) {
-    r = {env("ECO_RELAY"), env("ECO_RELAY_PEER"), env("ECO_PORTMAP") == "1"}
+    r = {address = env("ECO_RELAY"), key = env("ECO_RELAY_PEER"), mapped = env("ECO_PORTMAP") == "1"}
     if r.address == "" && r.key == "" {
         home := eco_home()
         if home == "" { return }
         data, err := read_config(fmt.tprintf("%s/relay.conf", home), 192)
-        if err == .Not_Exist { return {}, true }
-        if err != nil { return }
+        if err != nil && err != .Not_Exist { return }
         parts := strings.split_n(strings.trim_space(string(data)), "\t", 4, context.temp_allocator)
         if len(parts) == 3 && parts[2] == "map" { r.mapped, parts = true, parts[:2] }
-        if len(parts) != 2 { return }
-        r.address, r.key = parts[0], parts[1]
+        switch {
+        case err == .Not_Exist: r.address, r.key = PUBLIC_RELAY, PUBLIC_RELAY_KEY
+        case len(parts) == 1 && parts[0] == RELAY_OFF: return {}, true
+        case len(parts) != 2: return
+        case: r.address, r.key = parts[0], parts[1]
+        }
     }
+    if r.address == RELAY_OFF && r.key == "" { return {}, true }
+    if strings.equal_fold(r.key, PUBLIC_RELAY_KEY) { r.address = PUBLIC_RELAY } // which may have moved since
+    else { r.own = true }
     _, ok = parse_relay(r.address, r.key, "")
-    return
+    return r, ok && r.address != ""
 }
 
 // A single environment snapshot binds the on-demand daemon to the selected relay and pin.
 load_relay_settings :: proc() -> bool {
     if env("ECO_RELAY") == "" && env("ECO_RELAY_PEER") == "" {
         saved := saved_relay() or_return
-        if saved.address != "" &&
-           (saved.mapped && env("ECO_PORTMAP") == "" && os.set_env("ECO_PORTMAP", "1") != nil ||
-            os.set_env("ECO_RELAY", saved.address) != nil || os.set_env("ECO_RELAY_PEER", saved.key) != nil) { return false }
+        if saved.mapped && env("ECO_PORTMAP") == "" && os.set_env("ECO_PORTMAP", "1") != nil ||
+           os.set_env("ECO_RELAY", saved.address if saved.address != "" else RELAY_OFF) != nil ||
+           saved.key != "" && os.set_env("ECO_RELAY_PEER", saved.key) != nil { return false }
     }
     mapping := env("ECO_PORTMAP")
     if mapping != "" && mapping != "1" && mapping != "0" { return false }
@@ -132,9 +187,10 @@ relay_settings :: proc(args: []string) -> int {
     path := fmt.tprintf("%s/relay.conf", home)
     if len(args) == 1 && args[0] == "status" {
         if !load_relay_settings() { return error_exit("invalid relay configuration") }
-        if env("ECO_RELAY") == "" { fmt.println("off"); return 0 }
-        suffix := "\tmap" if env("ECO_PORTMAP") == "1" else ""
-        fmt.printfln("%s\t%s%s", env("ECO_RELAY"), env("ECO_RELAY_PEER"), suffix)
+        r, ok := saved_relay()
+        if !ok { return error_exit("invalid relay configuration") }
+        if r.address == "" { fmt.println(RELAY_OFF); return 0 }
+        fmt.printfln("%s\t%s%s", r.address if r.own else PUBLIC_RELAY_NAME, r.key, "\tmap" if r.mapped else "")
         return 0
     }
     if len(args) == 1 && args[0] == "clear" {
@@ -143,12 +199,14 @@ relay_settings :: proc(args: []string) -> int {
         }
         return 0
     }
-    mapping := len(args) == 4 && args[3] == "--map"
-    if (!mapping && len(args) != 3) || args[0] != "set" { return error_exit(USAGE) }
-    cfg, valid := parse_relay(args[1], args[2], "")
-    if !valid || cfg.address.kind == .None { return error_exit("expected IPv4:port and relay key") }
-    suffix := "\tmap" if mapping else ""
-    text := fmt.tprintf("%s\t%s%s\n", args[1], args[2], suffix)
+    text := RELAY_OFF + "\n"
+    if len(args) != 1 || args[0] != RELAY_OFF {
+        mapping := len(args) == 4 && args[3] == "--map"
+        if (!mapping && len(args) != 3) || args[0] != "set" { return error_exit(USAGE) }
+        cfg, valid := parse_relay(args[1], args[2], "")
+        if !valid || cfg.address.kind == .None { return error_exit("expected IPv4:port and relay key") }
+        text = fmt.tprintf("%s\t%s%s\n", args[1], args[2], "\tmap" if mapping else "")
+    }
     if !save_private(path, transmute([]byte)text) {
         return error_exit("cannot save relay settings")
     }
@@ -203,15 +261,19 @@ Registration :: struct {
     mapping: Mapping,
     published: Invite_Code,
     announced: time.Tick,
-    admitted: [32]byte, // digest of what publish_admissions said last
+    admitted: [dynamic]byte, // what publish_admissions said last
     admitted_at, scanned: time.Tick,
+    wait: time.Duration, // until the next try, longer each time that nobody answers
 }
+
+REGISTRATION_WAIT :: 16*time.Second
 
 tick_registration :: proc(s: ^Server) {
     r, e := &s.internet, &s.network.endpoint
-    if r.id == 0 && (r.tried == {} || time.tick_since(r.tried) >= time.Second) {
-        r.tried = time.tick_now()
-        r.id, _ = tp.endpoint_connect(e, {peer = r.config.key, addresses = {r.config.address}})
+    if r.id == 0 && (r.tried == {} || time.tick_since(r.tried) >= r.wait) {
+        addresses: [2]tp.Address
+        r.tried, r.wait = time.tick_now(), clamp(2*r.wait, time.Second, REGISTRATION_WAIT)
+        r.id, _ = tp.endpoint_connect(e, {peer = r.config.key, addresses = relay_addresses(r.config, &addresses)})
     }
     if !r.connected { return }
     if mapping_external(&r.mapping) != r.mapping.told { mapping_advertise(&r.mapping, e, r.id, true) }
@@ -219,15 +281,24 @@ tick_registration :: proc(s: ^Server) {
     publish_admissions(s)
 }
 
+registration_address :: proc(s: ^Server) -> net.Endpoint {
+    if !s.internet.connected { return {} }
+    stats, _ := tp.connection_stats(&s.network.endpoint, s.internet.id)
+    ep, _ := tp.address_to_endpoint(stats.address)
+    return ep
+}
+
 registration_event :: proc(s: ^Server, event: tp.Event) {
     r, e := &s.internet, &s.network.endpoint
     #partial switch event.kind {
     case .Connected:
-        r.connected = true
+        r.connected, r.wait = true, 0
         mapping_advertise(&r.mapping, e, r.id, true)
     case .Disconnected:
         r.id, r.connected, r.published, r.tried = 0, false, {}, time.tick_now()
-        r.admitted = {}
+        r.wait = max(r.wait, time.Second)
+        clear(&r.admitted)
+        r.admitted_at = {}
     case .Message:
         receive_invite_match(s, event.data)
         receive_guest(s, event.data)
@@ -239,89 +310,3 @@ registration_event :: proc(s: ^Server, event: tp.Event) {
 // What a device and the coordinator say to each other besides, in messages that are repeated until they are
 // answered.
 Hub_Message :: enum u8 { Publish = 1, Lookup, Match, Admit, Guest }
-
-HUB_PEERS :: 128
-
-Hub_Peer :: struct {
-    id: tp.Connection,
-    key: [32]byte,
-    published: Invite_Code,
-    published_at: time.Tick,
-    tag: [32]byte, // of the invite it came with
-}
-
-Relay_Hub :: struct {
-    net: Net,
-    clients: string,
-    peers: [HUB_PEERS]Hub_Peer,
-    admissions: [HUB_ADMISSIONS]Admission,
-    checked: time.Tick,
-}
-
-hub_event :: proc(hub: ^Relay_Hub, event: tp.Event) {
-    peer: ^Hub_Peer
-    wanted := event.connection if event.kind != .Connected else 0
-    for &slot in hub.peers { if slot.id == wanted { peer = &slot; break } }
-    #partial switch event.kind {
-    case .Connected:
-        if peer == nil { _ = tp.endpoint_abort(&hub.net.endpoint, event.connection); return }
-        peer^ = {id = event.connection, key = event.peer}
-        if tag, given := claim_tag(event.data); given && hub_admitted(hub, tag, false) {
-            peer.tag = tag
-            hub_announce(hub, peer)
-        }
-    case .Disconnected: if peer != nil { peer^ = {} }
-    case .Message: if peer != nil { hub_message(hub, peer, event.data) }
-    case .Opened: _ = tp.stream_reset(&hub.net.endpoint, event.stream)
-    }
-}
-
-// Withdrawing a device from the store ends what it has here, and what it said of others.
-relay_expire :: proc(hub: ^Relay_Hub) {
-    if hub.checked != {} && time.tick_since(hub.checked) < time.Second { return }
-    hub.checked = time.tick_now()
-    for &peer in hub.peers {
-        if peer.id == 0 { continue }
-        if peer.tag != {} { if hub_admitted(hub, peer.tag, false) { hub_announce(hub, &peer) } else { peer.tag = {} } }
-        if trust_permits(hub.clients, peer.key[:]) { continue }
-        for &a in hub.admissions { if a.sponsor == peer.key { a = {} } }
-        if peer.tag != {} || hub_admitted(hub, peer.key, true) { continue }
-        _ = tp.endpoint_abort(&hub.net.endpoint, peer.id)
-        peer = {}
-    }
-}
-
-relay_cli :: proc(args: []string) -> int {
-    if len(args) > 0 && (args[0] == "set" || args[0] == "clear" || args[0] == "status") {
-        return relay_settings(args)
-    }
-    if len(args) != 3 { return error_exit(USAGE) }
-    ep, ok := net.parse_endpoint(args[0])
-    if !ok || family(ep) != .IP4 || ep.port <= 0 || ep.port > 65535 {
-        return error_exit("expected relay IPv4:port")
-    }
-    hub := new(Relay_Hub)
-    defer free(hub)
-    hub.clients = args[2]
-    own, loaded := load_identity(args[1])
-    if !loaded { return error_exit("invalid relay identity") }
-    if _, valid := trust_load(hub.clients); !valid {
-        return error_exit("invalid relay trust store")
-    }
-    limits, valid_rate := relay_limits(env("ECO_RELAY_RATE"))
-    if !valid_rate { return error_exit("ECO_RELAY_RATE: expected KiB per second, or 0") }
-    desc := tp.Endpoint_Desc{identity = own, coordinator = true, relay = limits, max_connections = HUB_PEERS, max_per_key = HUB_PEERS}
-    desc.authorize = {hub, proc(data: rawptr, peer: tp.Key, claim: []u8) -> bool {
-        return hub_admits(cast(^Relay_Hub)data, peer, claim)
-    }}
-    if !net_open(&hub.net, ep, desc) { return error_exit("cannot listen on relay UDP") }
-    defer net_close(&hub.net)
-    eco_listening(c.int(ep.port))
-    for eco_stopping() == 0 {
-        _, _ = runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-        for event in tp.endpoint_update(&hub.net.endpoint, seconds()) { hub_event(hub, event) }
-        relay_expire(hub)
-        _ = eco_wait(hub.net.fd, net_wait(&hub.net, 1000))
-    }
-    return 0
-}

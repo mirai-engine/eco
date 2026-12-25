@@ -127,7 +127,8 @@ dial :: proc(b: ^Bridge) {
 }
 
 dial_hub :: proc(b: ^Bridge) {
-    b.hub, _ = tp.endpoint_connect(&b.net.endpoint, {peer = b.relay.key, addresses = {b.relay.address}})
+    addresses: [2]tp.Address
+    b.hub, _ = tp.endpoint_connect(&b.net.endpoint, {peer = b.relay.key, addresses = relay_addresses(b.relay, &addresses)})
     b.hub_tried = time.tick_now()
     if b.relay.mapped { mapping_begin(&b.mapping, &b.net.udp) }
 }

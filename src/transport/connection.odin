@@ -163,6 +163,7 @@ Peer :: struct {
     introduces: bool, // the application chose it as a coordinator
     announces: bool,  // it chose this end as one
     introductions: [INTRODUCTIONS]Introduction, // that it asked for last
+    asks, asked: Bucket, // introductions that it may ask for, and that others may ask for with it
 }
 
 @(private)
@@ -722,17 +723,22 @@ body_receive :: proc(p: ^Peer, body: []u8, counter: u64) -> bool {
         case .Introduce:
             key: Key
             copy(key[:], take_bytes(&r, KEY_BYTES))
-            if r.failed { return false }
+            introductions += 1
+            if r.failed || introductions > 1 { return false }
             introduce(p, key, false)
         case .Reconnect:
             key: Key
             copy(key[:], take_bytes(&r, KEY_BYTES))
-            if r.failed { return false }
+            introductions += 1
+            if r.failed || introductions > 1 { return false }
+            // The answer goes to where this says it comes from. Nothing proved that yet, so it may not be much larger.
+            if p.from != p.address && 3*len(body) < INTRODUCTION_BYTES { continue }
             introduce(p, key, true)
         case .Agree:
             key: Key
             copy(key[:], take_bytes(&r, KEY_BYTES))
-            if r.failed { return false }
+            introductions += 1
+            if r.failed || introductions > 1 { return false }
             agreed(p, key)
         case .Introduced:
             introductions += 1

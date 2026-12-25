@@ -13,6 +13,9 @@ package transport
 @(private) ADDRESSES :: 6
 @(private) INTRODUCTIONS :: 8 // different ones that a peer may ask for in INTRODUCTION_INTERVAL
 @(private) INTRODUCTION_INTERVAL :: 0.2
+@(private) ASKS_RATE :: 10 // that it may ask for in a second, each peer that hears of it counted, and at once
+@(private) ASKS_BURST :: 40
+@(private) ASKED_RATE :: 100 // that the same peer hears of in a second, from all
 @(private) INTRODUCTION_BYTES :: 1+KEY_BYTES+ADDRESS_BYTES+1+ADDRESSES*ADDRESS_BYTES+8+4
 @(private) RECONNECT_PADDING :: INTRODUCTION_BYTES/3
 
@@ -122,7 +125,9 @@ introduce :: proc(p: ^Peer, key: Key, again: bool) {
         if recent && last.key == key { return }
         if !recent && (place == nil || last.key == key) { place = &last }
     }
-    if place == nil { return }
+    bucket_fill(&p.asks, e.now, ASKS_RATE, ASKS_BURST)
+    if place == nil || p.asks.tokens < 1 { return }
+    p.asks.tokens -= 1
     if again {
         // The one that has the connection knows. The same device may be here more than once.
         place^ = {key = key, time = e.now, waits = true, again = true, from = p.from}
@@ -130,7 +135,8 @@ introduce :: proc(p: ^Peer, key: Key, again: bool) {
         for slot in e.slots {
             q := slot.peer
             if q == nil || q == p || q.state != .Connected || q.opened || q.key != key || count == INTRODUCTIONS { continue }
-            introduction_send(q, p)
+            if count > 0 { if p.asks.tokens < 1 { break }; p.asks.tokens -= 1 }
+            if introduction_allowed(q) { introduction_send(q, p) }
             count += 1
         }
         return
@@ -143,10 +149,19 @@ introduce :: proc(p: ^Peer, key: Key, again: bool) {
         if q == nil || q == p || q.state != .Connected || q.opened || q.key != key || !q.announces { continue }
         if newest == nil || q.last_receive > newest.last_receive { newest = q }
     }
-    place^ = {key = key, time = e.now, waits = newest != nil, from = p.from}
+    place^ = {key = key, time = e.now, waits = newest != nil, from = p.address}
     // The same answer whether it is not here or does not agree. An address that follows takes its place.
     introduction_send(p, nil, key)
-    if newest != nil { introduction_send(newest, p) }
+    if newest != nil && introduction_allowed(newest) { introduction_send(newest, p) }
+}
+
+// Who knows the key of a peer cannot keep it busy.
+@(private)
+introduction_allowed :: proc(q: ^Peer) -> bool {
+    bucket_fill(&q.asked, q.endpoint.now, ASKED_RATE, ASKED_RATE)
+    if q.asked.tokens < 1 { return false }
+    q.asked.tokens -= 1
+    return true
 }
 
 // The peer that was asked for lets the one of this key have its addresses.

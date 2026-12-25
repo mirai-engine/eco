@@ -48,7 +48,8 @@ plain_error :: proc(output, name: string) -> string {
     case text == "": return fmt.tprintf("%s did not answer.", name)
     case has(text, "replaced by a newer"): return ""
     case has(text, "declined"): return SAID_NO
-    case has(text, "request expired"): return NO_ANSWER
+    case has(text, "pairing denied"): return "The other computer did not accept."
+    case has(text, "request expired"), has(text, "pairing timed out"): return NO_ANSWER
     case has(text, "not enabled access requests"), has(text, "open Eco Control"): return fmt.tprintf("Eco is not open on %s.", name)
     case has(text, "only paired"): return fmt.tprintf("%s no longer knows this computer. Pair again.", name)
     case has(text, "client unavailable"): return fmt.tprintf("Cannot connect to %s. Pair again.", name)
@@ -160,8 +161,8 @@ open_desktop :: proc(a: ^App, host: string, control: bool) {
 }
 
 // A thing that can be done, or asked for, or that waits for its answer and can be taken back.
-offer_button :: proc(a: ^App, right: ^int, y: int, host, name: string, allowed: bool, do_label, ask_label, wait_label: string, do_it: Intent, style := Style.Primary) {
-    if allowed { button_left(a, right, y, do_label, do_it, style); return }
+offer_button :: proc(a: ^App, right: ^int, y: int, host, name: string, allowed: bool, do_label, ask_label, wait_label: string, do_it: Intent) {
+    if allowed { button_left(a, right, y, do_label, do_it); return }
     if !asked(a, host, name) {
         button_left(a, right, y, ask_label, {kind = .Ask, key = host, value = name})
         // The row of the screen has two buttons, so it says itself which one.
@@ -204,7 +205,7 @@ remote_card :: proc(a: ^App, y0: int, d: ^Device) -> int {
     offer_button(a, &right, middle, host, eco.REQUEST_CONTROL, r.control, "Control", "Ask to control", "Asking to control",
                  {kind = .View, key = host, index = 1})
     offer_button(a, &right, middle, host, eco.REQUEST_WATCH, r.view, "Watch", "Ask to watch", "Asking to watch",
-                 {kind = .View, key = host, index = 0}, .Normal if r.control else .Primary)
+                 {kind = .View, key = host, index = 0})
     if a.note != "" && a.note_device == host && a.ask.process == nil {
         switch a.note_name {
         case eco.REQUEST_WATCH: note_left(a, &right, middle, fmt.tprintf("%s to watch", a.note))
@@ -268,7 +269,7 @@ remote_card :: proc(a: ^App, y0: int, d: ^Device) -> int {
     row(a, y, ROW, .Spark, "Its AI accounts", r.agents != "", right)
     y += ROW
     right, middle = a.width-X, y+ROW/2
-    offer_button(a, &right, middle, host, eco.REQUEST_PC, r.full, "Open", "Ask", "Asking", {kind = .Shell, key = host}, .Normal)
+    offer_button(a, &right, middle, host, eco.REQUEST_PC, r.full, "Open", "Ask", "Asking", {kind = .Shell, key = host})
     row(a, y, ROW, .Terminal, FULL_LABEL, r.full, right)
     y = y0+height
     if note != "" { y += 8+paragraph(a, X, y+8, a.width-2*X, note, warn, .Small) }

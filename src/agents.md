@@ -14,7 +14,7 @@ Esteban lends the agents of his computer to Tomas, without a terminal and also w
 
 1. **Esteban** chooses **Invite → My AI accounts** in Eco, then **Create and copy**,
    and sends the code to Tomas.
-2. **Tomas** chooses **Pair → Enter a code**, pastes it, and presses **Pair** and
+2. **Tomas** chooses **Pair**, pastes it, and presses **Pair** and
    then **Add to T3 Code**.
 
 See [Invite a friend](README.md#invite-a-friend) for what the code allows and how to withdraw it. For
@@ -61,15 +61,12 @@ in [One shared folder](#one-shared-folder).
   `ECO_AGENT_AGY` on that listener to an absolute executable path. Windows requires a native
   executable. The project computer does not need those CLIs. The agent computer does not
   need T3 Code.
-- For separate networks, configure [UDP rendezvous](relay.md) on both computers.
-  First-time internet invitations require a coordinator on the same build with both
-  public keys admitted. Both connections still need a direct UDP path.
+- Separate networks need nothing else: Eco comes with [a coordinator](relay.md) that introduces the two.
 
 ## Permissions
 
-Start both managed servers. On the project computer select **Pair → Show a
-code** and choose **On the same network** or **Over the internet**. On the agent computer
-select **Enter a code**, type the eight characters and choose **Pair**. Compare the
+Start both managed servers. On the project computer select **Pair**, which
+shows a code. On the agent computer select **Pair** too, type the eight characters and choose **Pair**. Compare the
 verification digits on both screens before selecting **Pair** on the project
 computer. You can also pair by IP address. For these examples, `casa` is the agent computer's alias on the project
 computer. `mac` is the project computer's alias on the agent computer. Substitute the actual

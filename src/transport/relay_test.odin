@@ -245,3 +245,29 @@ the_relay_serves_nobody_else :: proc(t: ^testing.T) {
     }
     testing.expect(t, !endpoint_init(&e, {transport = client.desc.transport, relay = {enabled = true}}), "only a coordinator relays")
 }
+
+// What the coordinator carries in a day ends, for one address before all the others, and comes back the next day.
+@(test)
+the_relay_has_so_much_for_a_day :: proc(t: ^testing.T) {
+    e := Endpoint{desc = {relay = {day = 1000, address_day = 300}}, allocator = context.allocator}
+    defer delete(e.relay_day.addresses)
+    a, b := address_ip4(10, 0, 0, 1, 5), address_ip4(10, 0, 0, 2, 5)
+    other_port := address_ip4(10, 0, 0, 1, 6)
+    for _ in 0..<3 { testing.expect(t, relay_day_allows(&e, a, 100)); relay_day_spend(&e, a, 100) }
+    testing.expect(t, !relay_day_allows(&e, a, 1) && !relay_day_allows(&e, other_port, 1) && relay_day_allows(&e, b, 300))
+    e.relay_day.used = 900
+    testing.expect(t, relay_day_allows(&e, b, 100) && !relay_day_allows(&e, b, 101))
+    e.now = RELAY_DAY
+    testing.expect(t, relay_day_allows(&e, a, 300))
+    testing.expect_value(t, e.relay_day.used, 0)
+
+    // Two that were connected stay without a way once it is spent.
+    p: Pair
+    defer pair_destroy(&p)
+    if !pair_init(t, &p, {relay = {enabled = true, day = 100 << 10}}, per_destination = true) { return }
+    testing.expect(t, pair_relayed(&p))
+    hub := p.w.endpoints[0]
+    data: [900]u8
+    for i := 0; i < 5000 && hub.stats.relay_dropped == 0; i += 1 { message_send(p.w.endpoints[1], p.ends[0], 0, data[:]); world_step(&p.w) }
+    testing.expectf(t, hub.stats.relay_dropped > 0 && hub.stats.relayed <= 100 << 10 && hub.stats.relayed > 90 << 10, "%d", hub.stats.relayed)
+}

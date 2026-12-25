@@ -465,6 +465,21 @@ one_key_has_so_many_connections :: proc(t: ^testing.T) {
     testing.expect_value(t, try_connect(&w, there, 2), Disconnect_Reason.None)
 }
 
+// Nor does one address, however many keys it has.
+@(test)
+one_address_has_so_many_connections :: proc(t: ^testing.T) {
+    w: World
+    world_init(&w, 3, {max_connections = 8, max_per_address = 3})
+    defer world_destroy(&w)
+    there := Connect_Desc{peer = w.keys[0].public}
+    for i in 0..<3 { w.endpoints[1].desc.identity = key_pair(); testing.expect_value(t, try_connect(&w, there), Disconnect_Reason.None) }
+    w.endpoints[1].desc.identity = key_pair()
+    testing.expect_value(t, try_connect(&w, there), Disconnect_Reason.Full)
+    testing.expect_value(t, try_connect(&w, there, 2), Disconnect_Reason.None)
+    a, b := address_ip4(10, 0, 0, 1, 5), address_ip4(10, 0, 0, 1, 6)
+    testing.expect(t, address_network(a) == address_network(b) && address_network(a) != address_network(address_ip4(10, 0, 0, 2, 5)))
+}
+
 // Nobody can make an attempt end as it cannot: a Denied says one thing.
 @(test)
 a_denied_says_one_thing :: proc(t: ^testing.T) {

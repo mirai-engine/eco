@@ -169,7 +169,7 @@ a_remote_click_gives_nothing :: proc(t: ^testing.T) {
         {kind = .Screen, key = other, index = 1}, {kind = .Full, key = KEY, index = 1}, {kind = .Folder, key = KEY, value = "work", index = 2},
         {kind = .Network, key = KEY, value = "work"}, {kind = .AddFolder, key = KEY, value = "docs"}, {kind = .AskAgents, key = KEY, value = "docs"}, {kind = .Browse, key = KEY},
         {kind = .Accounts, key = KEY, index = 1}, {kind = .Provider, key = KEY}, {kind = .CreateInvite}, {kind = .CopyInvite},
-        {kind = .Invitation, value = "lan"}, {kind = .Join}, {kind = .Pair}, {kind = .Save}}
+        {kind = .Invitation, value = "create"}, {kind = .Join}, {kind = .Save}}
     less := []Intent{
         {kind = .Answer, key = TICKET, index = int(Answer.Deny)}, {kind = .Screen, key = KEY}, {kind = .Screen, key = KEY, index = 1},
         {kind = .Full, key = KEY}, {kind = .Folder, key = KEY, value = "work", index = 0}, {kind = .Revoke, key = KEY, value = "work"},

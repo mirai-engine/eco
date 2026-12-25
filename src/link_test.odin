@@ -36,7 +36,7 @@ relay_carries_what_is_small :: proc(t: ^testing.T) {
     none, _ := relay_limits("0")
     some, ok := relay_limits("64")
     testing.expect(t, usual.enabled && usual.rate == 0 && !none.enabled && ok)
-    testing.expect_value(t, some, tp.Relay_Desc{true, 64 << 10, 256 << 10, 512 << 10})
+    testing.expect_value(t, some, tp.Relay_Desc{enabled = true, rate = 64 << 10, burst = 256 << 10, total = 512 << 10})
 }
 
 @(test)
@@ -45,18 +45,19 @@ relay_forgets_who_is_revoked :: proc(t: ^testing.T) {
     testing.expect(t, err == nil)
     defer _ = os.remove_all(dir)
     hub := new(Relay_Hub)
-    defer free(hub)
+    hub.peers = make([]Hub_Peer, 2)
+    defer { delete(hub.peers); free(hub) }
     hub.clients = fmt.tprintf("%s/peers", dir)
     kept, revoked: [32]byte = 1, 2
     entry := trust_entry(revoked[:], "revoked")
     testing.expect(t, trust_put(hub.clients, trust_entry(kept[:], "kept"), false) && trust_put(hub.clients, entry, false))
     hub.peers[0], hub.peers[1] = {id = 1, key = kept}, {id = 2, key = revoked}
-    relay_expire(hub)
+    hub_expire(hub)
     testing.expect(t, hub.peers[0].id == 1 && hub.peers[1].id == 2)
     entry.revoked = true
     testing.expect(t, trust_put(hub.clients, entry, false))
     hub.checked = {}
-    relay_expire(hub)
+    hub_expire(hub)
     testing.expect(t, hub.peers[0].id == 1 && hub.peers[1].id == 0)
 }
 

@@ -79,7 +79,8 @@ Pairing :: struct {
     socket: net.UDP_Socket,
     invited: bool,
     invite_started: time.Tick,
-    remote: net.Endpoint,
+    remote: net.Endpoint, // where its packets come from, which can be the coordinator
+    address: net.Endpoint, // of the other computer
     handshake: noise.Handshake_State,
     cipher: noise.Cipher_States,
     first: [PAIR_FIRST]byte,
@@ -224,13 +225,13 @@ when ODIN_OS != .Linux {
 // terminal; Windows and macOS show a dialog in the operator's session.
 start_pair_approval :: proc(p: ^Pairing) -> bool {
     fmt.printfln("eco: pairing request from %s at %v with code %s%s", string(p.label[:p.label_len]),
-                 net.endpoint_to_string(p.remote, context.temp_allocator), string(p.code[:]),
+                 net.endpoint_to_string(p.address, context.temp_allocator), string(p.code[:]),
                  ". Approve? [y/n]" when ODIN_OS == .Linux else "")
     when ODIN_OS == .Linux {
         return true
     } else {
         text := fmt.tprintf("%s at %s wants to pair with this computer and run commands as you.\n\nCode: %s\n\nApprove only if the other screen shows the same code.",
-                            string(p.label[:p.label_len]), net.endpoint_to_string(p.remote, context.temp_allocator),
+                            string(p.label[:p.label_len]), net.endpoint_to_string(p.address, context.temp_allocator),
                             string(p.code[:]))
         prompt := new(Pair_Prompt)
         if prompt == nil { return false }
@@ -309,14 +310,14 @@ receive_pairing :: proc(server: ^Server, udp: net.UDP_Socket, packet: []byte, fr
     #partial switch header.kind {
     case .Find_Code: if local { lan_invite(server, packet, header, from) }
     case .Pair:
-        if local && !invite_live(&server.invite) { receive_pair(server, udp, packet, header, from) }
+        if local { receive_pair(server, udp, packet, header, from) }
     case .Code_Pair:
         p := server.pairing
         // After consuming the code only the original final packet may
         // retrieve the pending or resolved decision.
         retry := p.active && p.invited && p.completed && header.nonce == 1 &&
                  p.id == header.id && udp == p.socket && same_endpoint(p.remote, from)
-        if retry || invite_route(&server.invite, header.id, from, !local) { receive_pair(server, udp, packet, header, from) }
+        if retry || invite_route(&server.invite, header.id, from, !local, registration_address(server)) { receive_pair(server, udp, packet, header, from) }
     }
 }
 
@@ -330,10 +331,12 @@ receive_pair :: proc(server: ^Server, udp: net.UDP_Socket, packet: []byte, heade
                 _, _ = net.send_udp(udp, p.reply[:p.reply_len], from)
                 return
             }
-            // A resolved request lingers only to report its outcome; a new one replaces it.
-            if !p.completed || p.status == .Pending { return }
+            // A resolved request lingers only to report its outcome; a new one replaces it. So does the computer
+            // that has the code of the owner any other, which anybody can send.
+            if (!p.completed || p.status == .Pending) && (p.invited || header.kind != .Code_Pair) { return }
+            when ODIN_OS != .Linux { if p.completed && !server.controlled { close_pair_approval(string(p.title[:p.title_len])) } }
         }
-        if p.failures >= PAIR_FAILURES {
+        if p.failures >= PAIR_FAILURES && header.kind != .Code_Pair {
             if time.tick_since(p.locked) < PAIR_COOLDOWN { return }
             p.failures = 0
         }
@@ -352,9 +355,9 @@ receive_pair :: proc(server: ^Server, udp: net.UDP_Socket, packet: []byte, heade
         }
         copy(p.first[:], packet)
         p.reply_len = HEADER_SIZE+len(reply)
-        p.id, p.remote, p.started, p.active = header.id, from, time.tick_now(), true
+        p.id, p.remote, p.address, p.started, p.active = header.id, from, from, time.tick_now(), true
         p.socket, p.invited = udp, header.kind == .Code_Pair
-        if p.invited { p.invite_started = server.invite.started }
+        if p.invited { p.invite_started, p.address = server.invite.started, server.invite.from }
         _, _ = net.send_udp(udp, p.reply[:p.reply_len], from)
         return
     }
@@ -451,7 +454,7 @@ return_port :: proc(label: string) -> int {
     return int(port) if ok && port <= 65535 else 0
 }
 
-remember_return_host :: proc(p: ^Pairing, own: ^ecdh.Private_Key, port: int) -> bool {
+remember_return_host :: proc(s: ^Server, p: ^Pairing, port: int) -> bool {
     home := eco_home()
     path := fmt.tprintf("%s/server.key",home)
     device: ecdh.Private_Key
@@ -459,10 +462,11 @@ remember_return_host :: proc(p: ^Pairing, own: ^ecdh.Private_Key, port: int) -> 
     if !load_private(path,&device) { return false }
     a,b: [32]byte
     ecdh.private_key_public_bytes(&device,a[:])
-    ecdh.private_key_public_bytes(own,b[:])
+    ecdh.private_key_public_bytes(&s.own,b[:])
     if a != b || a == p.client { return false }
-    ep := p.remote
+    ep := p.address
     ep.port = port
+    if p.socket == s.network.outside.socket && s.relayed { ep = free_address({ep}, p.client) }
     addr := net.endpoint_to_string(ep,context.temp_allocator)
     if len(addr)>TRUST_LABEL_MAX { return false }
     pin: [32]byte
@@ -527,20 +531,19 @@ pair_client :: proc(address: string, name: string, port := 0, invite: Invite_Cod
     random_bytes(sid[:])
     id := get_u64(sid[:]) | 1
     expected: [32]byte
+    path, by_hub: net.Endpoint // the way that brought an answer, and the one through the coordinator
     kind := Packet_Kind.Pair
     if invite != {} {
         kind = .Code_Pair
         own_key: [32]byte
         ecdh.private_key_public_bytes(&own, own_key[:])
-        if invite[0] == 'W' {
-            endpoint, expected = find_wan_invite(&shared, udp_fd, identity, id, invite)
-        } else {
-            endpoint, expected = find_lan_invite(udp, udp_fd, lan, own_key, id, invite)
-        }
+        endpoint, expected = find_lan_invite(udp, udp_fd, lan, own_key, id, invite)
+        if endpoint.port == 0 { endpoint, expected, by_hub = find_wan_invite(&shared, udp_fd, lan, identity, id, invite) }
         if endpoint.port == 0 || expected == own_key {
-            return error_exit("code not found. Check the code, network and coordinator settings")
+            return error_exit("code not found or expired, or one of the computers is offline")
         }
-        address = net.endpoint_to_string(endpoint, context.temp_allocator)
+        saved := endpoint if by_hub.port == 0 else free_address({endpoint}, expected)
+        address = net.endpoint_to_string(saved, context.temp_allocator)
         if pin := client_peer(address); pin != "" && pin != hex_key(expected) {
             return error_exit("this address already belongs to a different paired computer")
         }
@@ -566,14 +569,16 @@ pair_client :: proc(address: string, name: string, port := 0, invite: Invite_Cod
     for server_name_len == 0 && time.tick_since(start) < PAIR_HANDSHAKE && eco_stopping() == 0 {
         if retry == {} || time.tick_since(retry) >= 250*time.Millisecond {
             _, _ = net.send_udp(udp, first[:], endpoint)
+            if by_hub.port != 0 { _, _ = net.send_udp(udp, first[:], by_hub) }
             retry = time.tick_now()
         }
         if eco_wait(udp_fd, 100) == 0 { continue }
         n, from, recv_err := net.recv_udp(udp, packet[:])
-        if recv_err != nil || !same_endpoint(from, endpoint) || n < PAIR_REPLY_MIN || n > PAIR_REPLY_MAX { continue }
+        if recv_err != nil || !same_endpoint(from, endpoint) && (by_hub.port == 0 || !same_endpoint(from, by_hub)) || n < PAIR_REPLY_MIN || n > PAIR_REPLY_MAX { continue }
         header, valid := parse_header(packet[:n])
         if !valid || header.kind != .Pair_Reply || header.id != id || header.nonce != 0 { continue }
         server_name_len, _ = pair_read_nonce(&handshake, packet[HEADER_SIZE:n], .Handshake_Pending, &n_r, server_name[:])
+        path = from
     }
     if server_name_len == 0 { return error_exit("no pairing reply; check the address, that the server runs and that its firewall admits UDP") }
 
@@ -609,12 +614,12 @@ pair_client :: proc(address: string, name: string, port := 0, invite: Invite_Cod
     start = time.tick_now()
     for time.tick_since(start) < PAIR_WAIT+PAIR_HANDSHAKE && eco_stopping() == 0 {
         if retry == {} || time.tick_since(retry) >= 500*time.Millisecond {
-            _, _ = net.send_udp(udp, final[:final_len], endpoint)
+            _, _ = net.send_udp(udp, final[:final_len], path)
             retry = time.tick_now()
         }
         if eco_wait(udp_fd, 100) == 0 { continue }
         n, from, recv_err := net.recv_udp(udp, packet[:])
-        if recv_err != nil || !same_endpoint(from, endpoint) || n != HEADER_SIZE+1+noise.TAG_SIZE { continue }
+        if recv_err != nil || !same_endpoint(from, path) || n != HEADER_SIZE+1+noise.TAG_SIZE { continue }
         header, valid := parse_header(packet[:n])
         if !valid || header.kind != .Pair_Reply || header.id != id || header.nonce <= last { continue }
         if noise.cipherstates_set_n(&cipher, false, header.nonce) != .Ok { continue }
@@ -639,6 +644,7 @@ pair_client :: proc(address: string, name: string, port := 0, invite: Invite_Cod
                 return error_exit("cannot save paired computer")
             }
             fmt.printfln("paired with %s, server key %s", address, string(hex.encode(server_key[:], context.temp_allocator)))
+            if name != "" { fmt.printfln("paired\t%s\t%s", name, hex_key(server_key)) }
             return 0
         case .Denied:
             return error_exit("pairing denied, expired or paused on the server")

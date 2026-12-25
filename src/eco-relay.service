@@ -1,16 +1,19 @@
 [Unit]
-Description=Eco UDP rendezvous for paired devices
+Description=Eco coordinator
 After=network.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 User=eco-relay
 Group=eco-relay
 WorkingDirectory=/etc/eco-relay
-ExecStart=/usr/local/bin/eco relay 0.0.0.0:9443 relay.key peers
-Restart=on-failure
+ExecStart=/usr/local/bin/eco relay 0.0.0.0:9443 relay.key
+Restart=always
 RestartSec=5
 UMask=0077
+MemoryMax=512M
+LimitNOFILE=1024
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 ProtectSystem=strict

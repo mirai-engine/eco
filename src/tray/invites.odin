@@ -185,12 +185,7 @@ invite_page :: proc(a: ^App, y0: int) -> int {
         button_left(a, &right, y+H/2, "Create and copy", {kind = .CreateInvite}, .Primary)
         a.dim, a.base = false, card
         if !has_coordinator(a) {
-            only :: "Works on your network only."
-            text(a, {X, y, right-X, H}, only, muted, .Small)
-            if !external(a) {
-                button(a, {X+text_width(a, only, .Small)+10, y, button_width(a, "Set coordinator"), H}, "Set coordinator",
-                       {kind = .Page, index = int(Page.Settings), field = &a.draft_relay})
-            }
+            text(a, {X, y, right-X, H}, "Works on your network only.", muted, .Small)
         }
     }
     return invite_rows(a, y+height+GAP+4)

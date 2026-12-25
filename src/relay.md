@@ -1,74 +1,93 @@
-# Self-hosted UDP rendezvous and relay
+# The coordinator
 
-Eco can connect directly with no coordinator. For paired computers on separate IPv4 networks,
-the `eco relay` command runs a coordinator that introduces peers for UDP hole punching.
-When no direct path works, the coordinator passes on what the two send each other: see
-[Relay](#relay).
+Two computers on different networks do not find each other alone. A coordinator introduces them, and from then
+on they talk directly. When no direct path works, it passes on what the two send each other: see
+[Relay](#relay). It decides nothing: each computer only lets in who is paired with it.
 
-## Setup
+Eco uses `mirai.net.ar` on UDP port 9443 by default. It tries the built-in IPv4 address too
+and checks the coordinator's public key at either address. A computer that listens on `127.0.0.1` only, or
+that is reached there, does not use it.
 
-1. Use this build on both computers and the coordinator. To pair by invitation across
-   networks, start both managed servers and run `eco identity` on each to obtain its public
-   key. Admit both public keys in step 2 before pairing. Leave each `server.key` in place.
-   If you already [paired directly](README.md#build-and-pair), you can also get the keys
-   from `eco --host mac whoami`. Admit each identity used as either client or listener.
-2. On the coordinator, as an unprivileged account in a private directory, create a separate
-   relay identity once. Save the printed public key for the endpoints. Substitute the actual
-   public keys for the two variables. Keep each private key on its own machine.
+| | |
+| --- | --- |
+| `eco relay status` | Which one this computer uses: its name or address and its key, or `off` |
+| `eco relay off` | None. Computers are found on the same network and at their saved address |
+| `eco relay set IP:PORT KEY` | One of your own |
+| `eco relay clear` | Again the one that Eco comes with |
 
-   ```sh
-   eco keygen relay.key
-   eco trust add peers "$LINUX_PUB" linux
-   eco trust add peers "$MAC_PUB" mac
-   eco relay 0.0.0.0:9443 relay.key peers
-   ```
-
-3. Allow inbound UDP 9443 on the coordinator. On each computer replace the example address
-   below with the coordinator's public IPv4 address. Use the relay public key from step 2.
-
-   ```sh
-   eco relay set 192.0.2.10:9443 "$RELAY_PUB"
-   eco relay status
-   ```
-
-4. Restart the existing Eco listener on each computer when active work can be interrupted.
-   Use its existing identity, permissions and folders. No extra listener is needed on the PC.
-   For new devices, choose **Pair → Show a code → Over the internet**
-   on one computer. On the other, use **Enter a code → Pair**. Compare the eight digits
-   on both screens and approve with **Pair** on the first computer only if they match.
-   Check the actual route from the client using the saved alias.
-
-   ```sh
-   eco --host mac route
-   ```
-
-The route reports `udp`, the authenticated endpoint and ping time in microseconds, or `relay` and
-the address of the coordinator.
-`eco relay clear` removes the saved setting in `ECO_HOME/relay.conf`. To override the saved
-configuration, set both `ECO_RELAY` and `ECO_RELAY_PEER`. A partial override or
+**Settings → Advanced → Coordinator** does the same. The choice is kept in `ECO_HOME/relay.conf`. To override
+it, set both `ECO_RELAY` and `ECO_RELAY_PEER`, or `ECO_RELAY=off`. A partial override or
 `ECO_RELAY_ONLY=1` is rejected. Restart listeners and manually launched client daemons after
 changing settings. Existing sessions keep their settings.
 
+The route reports `udp`, the authenticated endpoint and ping time in microseconds, or `relay` and
+the address of the coordinator:
+
+```sh
+eco --host mac route
+```
+
+## Your own coordinator
+
+1. On a computer with a public IPv4 address, as an unprivileged account in a private directory, create an
+   identity once and start it. Save the printed public key. Allow inbound UDP 9443.
+
+   ```sh
+   eco keygen relay.key
+   eco relay 0.0.0.0:9443 relay.key
+   ```
+
+2. On each computer, with the public address of the coordinator:
+
+   ```sh
+   eco relay set 192.0.2.10:9443 "$RELAY_PUB"
+   ```
+
+That one serves everybody who knows its address and key. To serve only your computers, give it a trust store with the
+key that `eco identity` prints on each:
+
+```sh
+eco trust add peers "$LINUX_PUB" linux
+eco trust add peers "$MAC_PUB" mac
+eco relay 0.0.0.0:9443 relay.key peers
+```
+
+`eco trust revoke peers "$MAC_PUB"` takes one out.
+
 For Linux, the optional [systemd unit](eco-relay.service) runs the coordinator as an
 unprivileged `eco-relay` user and group. It expects the binary in `/usr/local/bin/eco` and
-the files from step 2 in `/etc/eco-relay`. The service account must own the private key with
-mode 0600 and be able to read the trust store. Use the unit in place of the foreground command.
-The service only needs read access to those files. Run trust updates outside the service.
+`relay.key` in `/etc/eco-relay`, owned by that account with mode 0600. It serves everybody: add `peers` at the end
+of its command for a trust store, which the account has to be able to read. Run trust updates outside the service.
+
+### What each may use
+
+| Without a trust store | |
+| --- | --- |
+| Connections | 1024, of which 64 from one address and 16 of one key. Up to 270 KiB of memory for each |
+| Relayed in a day | 1 GiB, of which 128 MiB from one address. `ECO_RELAY_DAY` sets other MiB, or 0 for no limit |
+| All that it sends in a day | Twice that, of which an eighth to one address. Then 16 KiB/s until the next day |
+| Codes | 40 tries for each connection |
+| Invites and their devices | 320 of each computer |
+
+These counters cover 24-hour periods and reset on a service restart. After the relay quota
+runs out, introductions and direct connections can still work. The separate outbound limit
+includes pairing, protocol traffic and IPv4/UDP headers. These limits do not cap the AWS bill.
+
+With a trust store there are 128 connections and no limit for the day, unless `ECO_RELAY_DAY` sets one.
 
 ## Computers that come with an invite
 
-A computer that uses an [invite](README.md#invite-a-friend) needs no `eco trust add` here. The computer that
-made the invite, which `peers` names, tells the coordinator over its authenticated connection the digest of
+This matters to a coordinator with a trust store. A computer that uses an [invite](README.md#invite-a-friend) needs
+no `eco trust add` there. The computer that made the invite, which `peers` names, tells the coordinator over its authenticated connection the digest of
 a second secret of the code. Whoever brings that secret is admitted while the invite is open, with up to
 four connections, and can only be introduced. Once the invite is used, the same computer vouches for the key
 that used it, for as long as it stays paired there.
 
 - The coordinator learns no secret that opens the other computer. The two secrets do not lead to each other.
-- It writes nothing. It forgets what a computer said ten seconds after that one stops repeating it.
+- It writes nothing. It forgets what a computer withdraws at once, and thirty seconds after that one stops
+  repeating it.
 - Only the computers in `peers` can bring others. One that came with an invite cannot.
 - `eco trust revoke peers KEY` also ends what KEY brought.
-
-Both the coordinator and the computer that makes the invite need this version.
 
 ## Optional port mapping
 
@@ -117,7 +136,7 @@ then ends with the same reason.
 Two devices get 64 KiB/s each way, with bursts of 256 KiB, and all devices together 512 KiB/s. The
 computers know the rate and keep to it, so terminals stay quick. Set `ECO_RELAY_RATE` for the
 coordinator to other KiB/s, with four times that as burst and eight times that for all, or to 0 to
-relay nothing. Only devices in its trust store that both agreed to the introduction are relayed.
+relay nothing. Only two devices that both agreed to the introduction are relayed.
 
 ## macOS local network access
 
@@ -133,17 +152,17 @@ idle for two minutes and check the route again.
 ## Trust and limits
 
 The coordinator uses separate Noise IK control sessions. It sees public identities, addresses,
-the timing of introductions, and how much it relays when. It tells a device where a listener is only when that listener agrees,
+the timing of introductions, and how much it relays when. It keeps none of it on disk. The one that Eco comes with sees this of every computer
+that uses it. It tells a device where a listener is only when that listener agrees,
 which it does for the devices in its own trust store. Both endpoints still enforce pairing and grants.
-Use `eco trust revoke peers "$MAC_PUB"` on the coordinator to remove admission. Manage device
-trust and folder permissions on the host separately. Address-based pairing is disabled on the WAN
-socket. An internet invitation publishes a temporary code to the coordinator over the
-authenticated connection. The coordinator can see this code and introduces admitted
-devices. The listener accepts an invitation handshake only for a matching live invitation,
+Address-based pairing is disabled on the WAN
+socket. While a pairing code is open, the listener tells it to the coordinator over the
+authenticated connection. The coordinator can see this code and introduces who asks for
+it. It also passes the packets of that pairing on, in case nothing else gets through. The listener accepts an invitation handshake only for a matching live invitation,
 endpoint and session. One code allows a single verification request within five minutes.
 The coordinator cannot approve it. The owner still compares the digits and confirms.
 
 ## Local verification
 
 After building, run `./src/build.sh test`, which tests port mapping against a simulated gateway, and
-`python3 -B src/relay_test.py`. Neither touches the physical router.
+`python3 -B src/relay_test.py` and `python3 -B src/public_relay_test.py`. None touches the physical router.

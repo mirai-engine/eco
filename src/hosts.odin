@@ -147,7 +147,8 @@ resolve_target :: proc(alias, share: string, selecting: bool) -> (t: Target, ok:
         }
         t.pin = client_peer(t.address)
     }
-    if alias != "" || t.share != "" || env("ECO_RELAY") != "" {
+    // A local client listening on a socket of its own has already selected its coordinator.
+    if alias != "" || t.share != "" || t.address != "" && env("ECO_RELAY") != "" {
         // Include the credentials so a new pin, identity or signed grant cannot reuse a daemon.
         format :: "%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%t\x00%s\x00%s\x00%s\x00%t"
         id := scope_key(fmt.tprintf(format,

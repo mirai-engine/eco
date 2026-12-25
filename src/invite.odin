@@ -22,15 +22,14 @@ Invitation :: struct {
     sid: u64,
     peer: [32]byte,
     from: net.Endpoint,
-    wan: bool,
+    wan: bool, // it was found through the coordinator, and not on this network
 }
 
-new_invite :: proc(internet: bool) -> Invitation {
+new_invite :: proc() -> Invitation {
     v := Invitation{started = time.tick_now()}
     random_bytes(v.code[:])
     symbols := INVITE_SYMBOLS
     for &b in v.code { b = symbols[b & 31] }
-    v.code[0] = 'W' if internet else 'L'
     return v
 }
 
@@ -51,7 +50,7 @@ parse_invite :: proc(input: string) -> (code: Invite_Code, ok: bool) {
         code[j] = ch
         j += 1
     }
-    return code, code[0] == 'L' || code[0] == 'W'
+    return code, true
 }
 
 invite_live :: proc(v: ^Invitation) -> bool {
@@ -71,15 +70,14 @@ invite_control :: proc(s: ^Server, action: string) -> string {
         }
         return "ok\n"
     }
-    if action != "lan" && action != "internet" { return "error\tunknown invitation mode\n" }
+    if action != "create" { return "error\tunknown invitation mode\n" }
     if family(s.listen) != .IP4 || s.policy.required { return "error\tuse a regular IPv4 listener\n" }
-    if action == "internet" && !s.relayed { return "error\tconfigure the coordinator first\n" }
-    if action == "lan" && env("ECO_LAN") == "0" { return "error\tLAN discovery is disabled\n" }
-    if s.pairing.active && (!s.pairing.completed || pair_pending(s.pairing)) {
+    if !s.relayed && env("ECO_LAN") == "0" { return "error\tthe coordinator and LAN discovery are both off\n" }
+    if s.pairing.active && (s.pairing.invited && !s.pairing.completed || pair_pending(s.pairing)) {
         return "error\tpairing already in progress\n"
     }
     if invite_live(&s.invite) { return "error\tcancel the current code first\n" }
-    s.invite = new_invite(action == "internet")
+    s.invite = new_invite()
     return "ok\n"
 }
 
@@ -88,8 +86,8 @@ invite_cli :: proc(args: []string) -> int {
         switch args[1] { case "create", "list", "revoke", "join": return unattended_cli(args[1:]) }
     }
     if len(args) > 2 { return error_exit(USAGE) }
-    mode := args[1] if len(args) == 2 else "lan"
-    if mode != "lan" && mode != "internet" && mode != "cancel" { return error_exit(USAGE) }
+    mode := args[1] if len(args) == 2 else "create"
+    if mode != "create" && mode != "cancel" { return error_exit(USAGE) }
     path := tray_control_path(eco_home())
     reply, err := control_exchange(path, fmt.tprintf("invite\t%s", mode))
     if err != "" || reply != "ok\n" { return error_exit("start Eco Control and check settings", err if err != "" else reply) }
@@ -146,9 +144,10 @@ match_invite :: proc(v: ^Invitation, sid: u64, peer: [32]byte, from: net.Endpoin
     return true
 }
 
-invite_route :: proc(v: ^Invitation, sid: u64, from: net.Endpoint, wan: bool) -> bool {
+// hub is where the coordinator is, by way of which it may come too.
+invite_route :: proc(v: ^Invitation, sid: u64, from: net.Endpoint, wan: bool, hub := net.Endpoint{}) -> bool {
     return invite_live(v) && v.matched != {} && time.tick_since(v.matched) < INVITE_MATCH &&
-           v.sid == sid && v.wan == wan && same_endpoint(v.from, from)
+           v.sid == sid && v.wan == wan && (same_endpoint(v.from, from) || wan && hub.port != 0 && same_endpoint(hub, from))
 }
 
 // The LAN probe contains a session-specific lookup tag, never the printed
@@ -164,7 +163,7 @@ invite_identity :: proc(key: [32]byte, sid: u64) -> [32]byte {
 
 lan_invite :: proc(s: ^Server, packet: []byte, h: Record, from: net.Endpoint) {
     v := &s.invite
-    if !invite_live(v) || v.code[0] != 'L' || len(packet) != HEADER_SIZE+64 || h.nonce != 0 ||
+    if !invite_live(v) || len(packet) != HEADER_SIZE+64 || h.nonce != 0 ||
        (!net.is_private_use(from.address) && !net.is_loopback(from.address)) || env("ECO_LAN") == "0" { return }
     key, own: [32]byte
     copy(key[:], packet[HEADER_SIZE:])
@@ -217,10 +216,10 @@ find_lan_invite :: proc(udp: net.UDP_Socket, fd: c.int, lan: net.Endpoint,
     return {}, {}
 }
 
-valid_wan_code :: proc(code: Invite_Code) -> bool {
+valid_code :: proc(code: Invite_Code) -> bool {
     code := code
     parsed, ok := parse_invite(string(code[:]))
-    return ok && parsed == code && code[0] == 'W'
+    return ok && parsed == code
 }
 
 // Advertisements live only on the authenticated connection of a listener. A short lease also removes them
@@ -228,7 +227,7 @@ valid_wan_code :: proc(code: Invite_Code) -> bool {
 publish_invite :: proc(s: ^Server) {
     r, v := &s.internet, &s.invite
     code: Invite_Code
-    if invite_live(v) && v.code[0] == 'W' { code = v.code }
+    if invite_live(v) { code = v.code }
     if r.published == code && (code == {} || time.tick_since(r.announced) < time.Second) { return }
     r.published, r.announced = code, time.tick_now()
     message: [9]byte
@@ -237,55 +236,13 @@ publish_invite :: proc(s: ^Server) {
     _ = tp.message_send(&s.network.endpoint, r.id, 0, message[:])
 }
 
-hub_message :: proc(hub: ^Relay_Hub, peer: ^Hub_Peer, message: []byte) {
-    code: Invite_Code
-    if len(message) > 0 && message[0] == byte(Hub_Message.Admit) { hub_admit(hub, peer, message[1:]); return }
-    // With only an invite it can be introduced to whose it is, and nothing else.
-    if len(message) < 9 || !hub_admits(hub, peer.key, nil) { return }
-    copy(code[:], message[1:])
-    switch Hub_Message(message[0]) {
-    case .Publish:
-        if len(message) == 9 && (code == {} || valid_wan_code(code)) { peer.published, peer.published_at = code, time.tick_now() }
-    case .Lookup:
-        if len(message) == 17 && valid_wan_code(code) { introduce_invitation(hub, peer, code, get_u64(message[9:])) }
-    case .Match, .Admit, .Guest:
-    }
-}
-
-// Both devices must be admitted by the coordinator. Reject ambiguous codes and never introduce a peer to
-// itself.
-introduce_invitation :: proc(hub: ^Relay_Hub, joiner: ^Hub_Peer, code: Invite_Code, sid: u64) {
-    host: ^Hub_Peer
-    for &peer in hub.peers {
-        if peer.id == 0 || peer.published != code || time.tick_since(peer.published_at) >= 4*time.Second { continue }
-        if host != nil || peer.key == joiner.key { return }
-        host = &peer
-    }
-    if host == nil || sid == 0 { return }
-    e := &hub.net.endpoint
-    for pair in ([2][2]^Hub_Peer{{host, joiner}, {joiner, host}}) {
-        to, other := pair[0], pair[1]
-        stats, _ := tp.connection_stats(e, other.id)
-        remote, _ := tp.address_to_endpoint(stats.address)
-        if !relay_unicast(remote) { return }
-        message: [55]byte
-        message[0] = byte(Hub_Message.Match)
-        code := code
-        copy(message[1:], code[:])
-        put_u64(message[9:], sid)
-        copy(message[17:], other.key[:])
-        relay_address(message[49:], remote)
-        _ = tp.message_send(e, to.id, 0, message[:])
-    }
-}
-
 read_match :: proc(message: []byte) -> (code: Invite_Code, sid: u64, peer: [32]byte, ep: net.Endpoint, ok: bool) {
     if len(message) != 55 || message[0] != byte(Hub_Message.Match) { return }
     copy(code[:], message[1:])
     sid = get_u64(message[9:])
     copy(peer[:], message[17:49])
     ep = relay_endpoint(message[49:])
-    return code, sid, peer, ep, ep.port != 0 && peer != {} && valid_wan_code(code)
+    return code, sid, peer, ep, ep.port != 0 && peer != {} && valid_code(code)
 }
 
 receive_invite_match :: proc(s: ^Server, message: []byte) {
@@ -297,15 +254,17 @@ receive_invite_match :: proc(s: ^Server, message: []byte) {
 }
 
 // Asks the coordinator from the socket that then pairs, so that the other NAT knows its address.
-find_wan_invite :: proc(udp: ^tp.Udp, fd: c.int, own: tp.Key_Pair, sid: u64, code: Invite_Code) -> (net.Endpoint, [32]byte) {
-    if !load_relay_settings() { return {}, {} }
-    cfg, ok := relay_config()
-    if !ok || cfg.address.kind == .None { return {}, {} }
+// hub is where the coordinator answered, which passes the pairing on too.
+find_wan_invite :: proc(udp: ^tp.Udp, fd: c.int, lan: net.Endpoint, own: tp.Key_Pair, sid: u64, code: Invite_Code) -> (found_at: net.Endpoint, key: [32]byte, hub_at: net.Endpoint) {
+    if !load_relay_settings() { return }
+    cfg, ok := relay_for_endpoint(lan)
+    if !ok || cfg.address.kind == .None { return }
     e := new(tp.Endpoint)
     defer free(e)
-    if !tp.endpoint_init(e, {transport = tp.udp_transport(udp), protocol = PROTOCOL, identity = own}) { return {}, {} }
+    if !tp.endpoint_init(e, {transport = tp.udp_transport(udp), protocol = PROTOCOL, identity = own}) { return }
     defer tp.endpoint_destroy(e)
-    hub, _ := tp.endpoint_connect(e, {peer = cfg.key, addresses = {cfg.address}})
+    addresses: [2]tp.Address
+    hub, _ := tp.endpoint_connect(e, {peer = cfg.key, addresses = relay_addresses(cfg, &addresses)})
     lookup: [17]byte
     code := code
     lookup[0] = byte(Hub_Message.Lookup)
@@ -317,10 +276,13 @@ find_wan_invite :: proc(udp: ^tp.Udp, fd: c.int, own: tp.Key_Pair, sid: u64, cod
         for event in tp.endpoint_update(e, seconds()) {
             #partial switch event.kind {
             case .Connected: connected = true
-            case .Disconnected: return {}, {}
+            case .Disconnected: return
             case .Message:
                 found, session, peer, ep, valid := read_match(event.data)
-                if valid && found == code && session == sid { return ep, peer }
+                if !valid || found != code || session != sid { continue }
+                stats, _ := tp.connection_stats(e, hub)
+                hub_at, _ = tp.address_to_endpoint(stats.address)
+                return ep, peer, hub_at
             }
         }
         if connected && time.tick_since(asked) >= 300*time.Millisecond {
@@ -329,5 +291,5 @@ find_wan_invite :: proc(udp: ^tp.Udp, fd: c.int, own: tp.Key_Pair, sid: u64, cod
         }
         _ = eco_wait(fd, c.int(min(tp.endpoint_due(e), 0.1)*1000+0.999))
     }
-    return {}, {}
+    return
 }

@@ -8,19 +8,18 @@ import "core:time"
 invitation_codes :: proc(t: ^testing.T) {
     for text in ([]string{"labcdef2", " LABC-DEF2\n", "LaBc-Def2"}) {
         code, ok := parse_invite(text)
-        testing.expect(t, ok && invite_text(code) == "LABC-DEF2" && !valid_wan_code(code))
+        testing.expect(t, ok && invite_text(code) == "LABC-DEF2" && valid_code(code))
     }
-    for text in ([]string{"", "AABCDEF2", "WABC-DEF0", "LBCIDEF2", "W1234567", "LAB-CDEF2", "LABCDEF22"}) {
+    for text in ([]string{"", "WABC-DEF0", "LBCIDEF2", "W1234567", "LAB-CDEF2", "LABCDEF22"}) {
         _, ok := parse_invite(text)
         testing.expect(t, !ok)
     }
-    code, ok := parse_invite("wxyz2345")
-    testing.expect(t, ok && valid_wan_code(code))
+    testing.expect(t, !valid_code({}) && !valid_code({0 = 'a', 1 = 'B'}))
 }
 
 @(test)
 invitation_routes_and_deadlines :: proc(t: ^testing.T) {
-    v := new_invite(true)
+    v := new_invite()
     peer := [32]byte{0 = 3}
     addr, _ := net.parse_endpoint("127.0.0.1:8443")
     other := addr
@@ -29,6 +28,8 @@ invitation_routes_and_deadlines :: proc(t: ^testing.T) {
     testing.expect(t, match_invite(&v, 2, peer, addr, true))
     testing.expect(t, invite_route(&v, 2, addr, true))
     testing.expect(t, !invite_route(&v, 2, other, true))
+    // By way of the coordinator too, and only from there.
+    testing.expect(t, invite_route(&v, 2, other, true, other) && !invite_route(&v, 2, other, false, other) && !invite_route(&v, 3, other, true, other))
     testing.expect(t, !invite_route(&v, 2, addr, false))
     testing.expect(t, !match_invite(&v, 3, peer, addr, true))
     v.matched = time.tick_add(time.tick_now(), -INVITE_MATCH)

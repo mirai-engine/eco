@@ -157,6 +157,13 @@ def main():
         owner = dict(settings, ECO_HOME=str(base / "owner"), ECO_JOBS=str(base / "jobs"),
                      ECO_CONTROL_SOCKET=str(base / "control"))
         hub = ("relay", relay, base / "relay", base / "peers")
+        usual = output(admin, "relay", "status")
+        assert usual.startswith("mirai.net.ar\t"), usual
+        # An explicit local client is independent of the coordinator used by on-demand clients.
+        local = dict(admin, ECO_SOCKET=str(base / "local"))
+        for selection in (local, dict(local, ECO_RELAY="off"), dict(settings, ECO_SOCKET=local["ECO_SOCKET"])):
+            assert f"socket\t{local['ECO_SOCKET']}\n" in output(selection, "status")
+        output(admin, "relay", "off")
         assert output(admin, "relay", "status") == "off\n"
         rejected(admin, "relay", "set", relay, "invalid")
         output(admin, "relay", "set", relay, keys["relay"])
@@ -166,7 +173,8 @@ def main():
         rejected(admin, "relay", "set", "0.0.0.0:8443", keys["relay"])
         assert output(admin, "relay", "status") == saved
         output(admin, "relay", "clear")
-        assert output(admin, "relay", "status") == "off\n"
+        assert output(admin, "relay", "status") == usual
+        assert output(dict(admin, ECO_RELAY="off"), "relay", "status") == "off\n"
         rejected(dict(admin, ECO_RELAY_ONLY="1"), "relay", "status")
 
         @contextmanager

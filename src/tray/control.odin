@@ -6,7 +6,7 @@ import "core:strings"
 import sdl "vendor:sdl3"
 import eco ".."
 
-Pending :: struct {code, ticket, label, address: string}
+Pending :: struct {code, ticket, label, address, key: string}
 Share_Request :: struct {
     ticket, key, label, name, folder: string,
     mask: u8,
@@ -63,7 +63,7 @@ parse_status :: proc(text: string) -> (s: Status, ok: bool) {
             for b, i in transmute([]byte)f[1] {
                 if i != 4 && (b < '0' || b > '9') { return {}, false }
             }
-            s.pending = {f[1], f[5], f[3], f[4]}
+            s.pending = {f[1], f[5], f[3], f[4], f[2]}
         case "request":
             if len(f) != 7 || !hex_id(f[1],32) || !hex_id(f[2],64) || s.access.ticket != "" ||
                !eco.valid_request(f[4]) || !eco.valid_field(f[3]) || !eco.valid_field(f[6]) { return {}, false }
@@ -202,6 +202,7 @@ poll_control :: proc(a: ^App, now: u64) {
     if cn.action {
         cn.action, cn.next, a.refresh, a.dirty = false, 0, 0, true
         if string(reply) == "ok\n" { return }
+        a.creating_code = false
         // The request comes back if it is still there.
         replace(&a.answered, "")
         gone := false
@@ -210,8 +211,17 @@ poll_control :: proc(a: ^App, now: u64) {
         return
     }
     if string(cn.tx[3:cn.size]) == "marker" { return }
-    _, cn.up = parse_status(string(reply))
+    status, up := parse_status(string(reply))
+    cn.up = up
     if cn.up && a.trouble != "" { replace(&a.trouble, ""); a.dirty = true } // It was started elsewhere.
     next := string(reply) if cn.up else ""
     if next != cn.last { replace(&cn.last, next); a.dirty = true }
+    if a.creating_code && cn.up { a.creating_code, a.dirty = false, true }
+    if a.code_wanted && cn.up {
+        a.code_wanted, a.dirty = false, true
+        if a.page == .Pair && status.invitation == "" && status.pending.code == "" && a.task.process == nil {
+            a.status = status
+            dispatch(a, {kind = .Invitation, value = "create"})
+        }
+    }
 }

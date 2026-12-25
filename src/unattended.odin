@@ -300,14 +300,14 @@ create_unattended :: proc(grant: Invite_Grant, life: u64, addresses: []net.Endpo
     if env("ECO_PEER") != "" { return "", "clear ECO_PEER first" }
     relay, configured := saved_relay()
     if !configured { return "", "check the coordinator settings" }
-    if relay.address != "" {
+    if relay.address != "" && (relay.own || len(addresses) == 0 || !net.is_loopback(addresses[0].address)) {
         v.relay, _ = net.parse_endpoint(relay.address)
         _ = decode_key(relay.key, v.relay_key[:])
     }
     for ep in addresses {
         if v.count < len(v.addresses) && relay_unicast(ep) { v.addresses[v.count] = ep; v.count += 1 }
     }
-    if v.count == 0 && v.relay.port == 0 { return "", "nobody could reach this computer. Set up a coordinator or a network address" }
+    if v.count == 0 && v.relay.port == 0 { return "", "nobody could reach this computer. Its coordinator is off and it has no network address" }
     if _, valid := parse_peer(server_identity()); !valid { return "", "allow connections to this computer first" }
     v.host, _ = parse_peer(server_identity())
 
@@ -540,12 +540,13 @@ forget_guests :: proc(s: ^Server, invites: ^Invites) {
 }
 
 ADMISSION_BYTES :: 33
+ADMISSION_OVER :: 2 // in the first byte, which is 1 for a device and 0 for an invite
 ADMISSIONS_MESSAGE :: 30 // that fit in one message
-ADMISSION_REPEAT :: 3*time.Second
-ADMISSION_LIFE :: 10*time.Second
+ADMISSION_REPEAT :: 10*time.Second
+ADMISSION_LIFE :: 30*time.Second
 
-// Tells the coordinator which invites are open and which devices came with one. It believes this only of a computer
-// that its own trust store names, and forgets it when it is not repeated.
+// Tells the coordinator which invites are open and which devices came with one. One with a trust store believes
+// this only of a computer in it. It forgets what is not repeated.
 publish_admissions :: proc(s: ^Server, force := false) {
     r := &s.internet
     if !s.relayed || !r.connected || !force && r.scanned != {} && time.tick_since(r.scanned) < time.Second { return }
@@ -560,9 +561,17 @@ publish_admissions :: proc(s: ^Server, force := false) {
     for &guest in invites.guests {
         for &entry in entries { if entry.key == guest && trust_active(&entry, now) { append(&rows, 1); append(&rows, ..guest[:]); break } }
     }
-    digest := blake3.hash(rows[:])
-    if digest == r.admitted && time.tick_since(r.admitted_at) < ADMISSION_REPEAT { return }
-    r.admitted, r.admitted_at = digest, time.tick_now()
+    if string(rows[:]) == string(r.admitted[:]) && r.admitted_at != {} && time.tick_since(r.admitted_at) < ADMISSION_REPEAT { return }
+    r.admitted_at = time.tick_now()
+    current := string(rows[:])
+    // What it said and is no longer so ends at once.
+    for old := r.admitted[:]; len(old) > 0; old = old[ADMISSION_BYTES:] {
+        kept := false
+        for i := 0; i < len(current); i += ADMISSION_BYTES { kept ||= current[i:][:ADMISSION_BYTES] == string(old[:ADMISSION_BYTES]) }
+        if !kept { append(&rows, old[0]|ADMISSION_OVER); append(&rows, ..old[1:ADMISSION_BYTES]) }
+    }
+    clear(&r.admitted)
+    append(&r.admitted, current)
     for left := rows[:]; len(left) > 0; {
         n := min(len(left), ADMISSIONS_MESSAGE*ADMISSION_BYTES)
         message: [1+ADMISSIONS_MESSAGE*ADMISSION_BYTES]byte
@@ -596,71 +605,6 @@ guest_expected :: proc(s: ^Server, key: [32]byte) -> bool {
     return false
 }
 
-// The coordinator
-
-HUB_ADMISSIONS :: 1024
-VOUCHER_PEERS :: 4 // connections that one invite may open at the coordinator
-
-Admission :: struct {
-    value, sponsor: [32]byte,
-    guest: bool, // value is a device, or else the digest of a voucher
-    ends: time.Tick,
-}
-
-admission_live :: proc(a: ^Admission) -> bool { return a.ends != {} && time.tick_since(a.ends) < 0 }
-
-hub_admitted :: proc(hub: ^Relay_Hub, value: [32]byte, guest: bool) -> bool {
-    value, found := value, 0
-    for &a in hub.admissions {
-        found |= crypto.compare_constant_time(a.value[:], value[:]) & int(a.guest == guest && admission_live(&a))
-    }
-    return found == 1
-}
-
-claim_tag :: proc(claim: []byte) -> (tag: [32]byte, ok: bool) {
-    if len(claim) != 1+32 || claim[0] != CLAIM_VOUCHER { return }
-    return voucher_tag(claim[1:]), true
-}
-
-hub_admits :: proc(hub: ^Relay_Hub, peer: [32]byte, claim: []byte) -> bool {
-    peer := peer
-    if trust_permits(hub.clients, peer[:]) || hub_admitted(hub, peer, true) { return true }
-    tag, given := claim_tag(claim)
-    if !given || !hub_admitted(hub, tag, false) { return false }
-    count := 0
-    for other in hub.peers { if other.id != 0 && other.tag == tag { count += 1 } }
-    return count < VOUCHER_PEERS
-}
-
-hub_admit :: proc(hub: ^Relay_Hub, sponsor: ^Hub_Peer, rows: []byte) {
-    if len(rows) == 0 || len(rows)%ADMISSION_BYTES != 0 || !trust_permits(hub.clients, sponsor.key[:]) { return }
-    for left := rows; len(left) > 0; left = left[ADMISSION_BYTES:] {
-        next := Admission{sponsor = sponsor.key, guest = left[0] == 1, ends = time.tick_add(time.tick_now(), ADMISSION_LIFE)}
-        copy(next.value[:], left[1:ADMISSION_BYTES])
-        place: ^Admission
-        for &a in hub.admissions {
-            if a.value == next.value && a.sponsor == next.sponsor && a.guest == next.guest { place = &a; break }
-            if place == nil && !admission_live(&a) { place = &a }
-        }
-        if place != nil && left[0] <= 1 { place^ = next }
-    }
-}
-
-// Tells whose invite it is, until it is used or over.
-hub_announce :: proc(hub: ^Relay_Hub, guest: ^Hub_Peer) {
-    for &a in hub.admissions {
-        if a.guest || a.value != guest.tag || !admission_live(&a) { continue }
-        for &host in hub.peers {
-            if host.id == 0 || host.key != a.sponsor || host.key == guest.key { continue }
-            message: [65]byte
-            message[0] = byte(Hub_Message.Guest)
-            copy(message[1:], guest.tag[:])
-            copy(message[33:], guest.key[:])
-            _ = tp.message_send(&hub.net.endpoint, host.id, 0, message[:])
-        }
-    }
-}
-
 // The computer that brings the invite
 
 unattended_input :: proc() -> string {
@@ -675,13 +619,22 @@ unattended_input :: proc() -> string {
     return string(buffer[:used])
 }
 
-// Whether the invite needs a coordinator other than the one this computer uses. It has one at a time.
+// Whether the invite needs a coordinator other than the one this computer uses, which has one at a time, and
+// changing it would take something away: what its owner chose, or the way to the computers it knows.
 unattended_conflict :: proc(v: ^Unattended_Code) -> (conflict, ok: bool) {
     relay := saved_relay() or_return
-    if v.relay.port == 0 || relay.address == "" { return false, true }
+    if unattended_same_relay(v, relay) { return false, true }
+    if relay.own || relay.address == "" { return true, true }
+    hosts := load_hosts(fmt.tprintf("%s/hosts.conf", eco_home())) or_return
+    clients := trust_load(fmt.tprintf("%s/clients", eco_home())) or_return
+    return len(hosts) > 0 || len(clients) > 0, true
+}
+
+unattended_same_relay :: proc(v: ^Unattended_Code, relay: Saved_Relay) -> bool {
+    if v.relay.port == 0 { return true }
     key: [32]byte
     ep, _ := net.parse_endpoint(relay.address)
-    return !same_endpoint(ep, v.relay) || !decode_key(relay.key, key[:]) || key != v.relay_key, true
+    return decode_key(relay.key, key[:]) && key == v.relay_key && (relay_public(key) || same_endpoint(ep, v.relay))
 }
 
 unattended_join_cli :: proc(args: []string) -> int {
@@ -770,11 +723,9 @@ join_unattended :: proc(v: ^Unattended_Code, wanted: string, switching: bool) ->
     }
     share := grant.what if grant.kind == .Share || grant.kind == .Workspace else ""
     if host != nil { share = host.share }
-    if v.relay.port != 0 {
-        saved, _ := saved_relay()
-        if saved.address == "" || switching {
-            if relay_settings({"set", net.endpoint_to_string(v.relay, context.temp_allocator), hex_key(v.relay_key)}) != 0 { return 125 }
-        }
+    if saved, _ := saved_relay(); !unattended_same_relay(v, saved) {
+        args := []string{"clear"} if relay_public(v.relay_key) else {"set", net.endpoint_to_string(v.relay, context.temp_allocator), hex_key(v.relay_key)}
+        if relay_settings(args) != 0 { return 125 }
     }
     key := v.host
     if !trust_put(known, trust_entry(key[:], address), true) { return error_exit("cannot store the server in", known) }
@@ -797,6 +748,7 @@ use_unattended :: proc(n: ^Net, v: ^Unattended_Code) -> (row: string, remote: ne
     addresses: [UNATTENDED_ADDRESSES]tp.Address
     for ep, i in v.addresses[:v.count] { addresses[i] = tp.address_from_endpoint(ep) }
 
+    known: [2]tp.Address // of the coordinator
     direct, introduced, hub: tp.Connection
     link := Link{net = n, scope = -1}
     stream: ^Stream
@@ -836,7 +788,7 @@ use_unattended :: proc(n: ^Net, v: ^Unattended_Code) -> (row: string, remote: ne
             if failure_rank(failure) == 3 { return "", {}, false, UNATTENDED_GONE if failure == .Unauthorized else connect_failure(failure) }
             if refused && direct == 0 { return "", {}, true, "the coordinator does not know this invite. It was used, expired or was withdrawn, or that computer is off" }
             if v.relay.port != 0 && introduced == 0 && hub == 0 && failure == .None && !refused && (direct == 0 || time.tick_since(began) >= 500*time.Millisecond) {
-                hub, _ = tp.endpoint_connect(e, {peer = v.relay_key, claim = pass[:], addresses = {tp.address_from_endpoint(v.relay)}})
+                hub, _ = tp.endpoint_connect(e, {peer = v.relay_key, claim = pass[:], addresses = relay_addresses({address = tp.address_from_endpoint(v.relay), key = v.relay_key}, &known)})
                 introduced, _ = tp.endpoint_connect(e, {peer = v.host, claim = claim[:], coordinator = hub})
             } else if direct == 0 && introduced == 0 {
                 return "", {}, true, "that computer does not answer. It may be off, or on another network without a coordinator"
@@ -867,20 +819,26 @@ use_unattended :: proc(n: ^Net, v: ^Unattended_Code) -> (row: string, remote: ne
     return "", {}, true, "that computer does not answer"
 }
 
-// The address to keep for the other computer, whose key is found by it. One that only answers by way of the
-// coordinator gets one of RFC 5737, where nobody is: the coordinator finds it anyway.
-UNATTENDED_NOWHERE :: "192.0.2."
-
+// The address to keep for the other computer, whose key is found by it.
 unattended_address :: proc(link: ^Link, v: ^Unattended_Code) -> net.Endpoint {
     candidates := make([dynamic]net.Endpoint, context.temp_allocator)
     if !link_relayed(link) { append(&candidates, link_remote(link)) }
     append(&candidates, ..v.addresses[:v.count])
-    for i := 0; i+2 < len(v.host); i += 3 {
-        append(&candidates, net.Endpoint{net.IP4_Address{192, 0, 2, v.host[i]}, 1024+int(get_u16(v.host[i+1:]))%64512})
+    return free_address(candidates[:], v.host)
+}
+
+// The first of these that is no other computer's here. When none is left it gets one of RFC 5737, where nobody
+// is: the coordinator finds it anyway. Two behind one router can have the same address seen from outside.
+free_address :: proc(wanted: []net.Endpoint, key: [32]byte) -> net.Endpoint {
+    key := key
+    candidates := make([dynamic]net.Endpoint, context.temp_allocator)
+    append(&candidates, ..wanted)
+    for i := 0; i+2 < len(key); i += 3 {
+        append(&candidates, net.Endpoint{net.IP4_Address{192, 0, 2, key[i]}, 1024+int(get_u16(key[i+1:]))%64512})
     }
     for ep in candidates {
         pin := client_peer(net.endpoint_to_string(ep, context.temp_allocator))
-        if ep.port != 0 && (pin == "" || pin == hex_key(v.host)) { return ep }
+        if ep.port != 0 && (pin == "" || pin == hex_key(key)) { return ep }
     }
     return {}
 }

@@ -50,6 +50,15 @@ address_to_endpoint :: proc "contextless" (address: Address) -> (endpoint: net.E
     return {}, false
 }
 
+// Without the port, and of IPv6 only the network, as one end has all the addresses of its own.
+@(private)
+address_network :: proc "contextless" (address: Address) -> Address {
+    a := address
+    if a.kind != .Memory { a.port = 0 }
+    if a.kind == .IP6 { for &b in a.ip[8:] { b = 0 } }
+    return a
+}
+
 // A dual-stack socket shows an IPv4 peer as ::ffff:a.b.c.d: that is its IPv4 address.
 @(private)
 address_unmap :: proc "contextless" (ip: [16]u8, port: u16) -> Address {

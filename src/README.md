@@ -298,9 +298,10 @@ Set `ECO_LAN=0` to disable it. Pairing by IP, explicit numeric targets without a
 
 ### Across networks
 
-An optional [self-hosted coordinator](relay.md) can introduce admitted IPv4 peers for first-time
-pairing by invitation and for UDP hole punching after pairing. Use `eco relay set UDP RELAY_PUB --map` to also request a temporary UDP port from
-the local gateway via PCP or NAT-PMP. Use `eco relay status` to inspect the configuration
+Eco uses a [coordinator](relay.md) at `mirai.net.ar` to introduce computers over IPv4
+when they pair or change networks. It sees public keys, addresses, temporary pairing codes
+and traffic timing. Session contents are encrypted end to end. `eco relay off` disables it,
+and `eco relay set` uses [one of your own](relay.md#your-own-coordinator). Use `eco relay status` to see which one there is
 and `eco --host studio route` to check the actual connection. If direct UDP fails, the coordinator
 passes on commands, terminals, jobs and small files, sealed end to end and slowly, until a direct path
 is found. It refuses the screen, files over 256 KiB and tunnels.
@@ -513,13 +514,12 @@ An invite pairs one computer while nobody is at this one. Neither side uses a te
 1. **Here**, choose **Invite**. Pick **My AI accounts**, **A new empty folder**,
    **One of my folders** or **Full access**, and until when the code can be used. **Create
    and copy** puts one long code, `eco-invite-1:…`, on the clipboard. Send it in a private chat.
-2. **On the other computer**, choose **Pair → Enter a code → Paste → Pair**.
+2. **On the other computer**, choose **Pair → Paste → Pair**.
    After an invite for the accounts, **Add to T3 Code** is the only step left. Without T3 Code there, **Copy command** takes its place.
 
-This computer has to be on, with Eco accepting connections. The code brings the address of the
-[coordinator](relay.md), if this computer has one, and the other one saves it. A computer that already uses
-another coordinator is asked before changing. Without one the code works on the same network only. Set
-yours with **Set coordinator**, which opens **Settings → Advanced**.
+This computer has to be on, with Eco accepting connections. If it uses a [coordinator](relay.md) of its own, the
+code brings its address and the other computer saves it. One that has paired computers already, or a
+coordinator of its own, is asked before changing. With the coordinator off the code works on the same network only.
 
 | | |
 | --- | --- |
@@ -551,22 +551,20 @@ The secret in an argument of `eco invite join CODE` is visible to the other prog
 
 ### Devices
 
-With both managed servers running, choose **Pair → Show a code**.
-**On the same network** uses local IPv4 broadcast on the listener port without a coordinator.
-**Over the internet** requires [a configured coordinator](relay.md) running this build and
-both server identities admitted. On the second computer choose **Enter a code**, type the
-eight characters and select **Pair**. The name is optional. Compare the separate
+With Eco open on both computers, choose **Pair**, which shows a code. On the second computer choose
+**Pair** too, type the eight characters of the first one and select **Pair**. The same code works on the
+same network, which is tried first with a local IPv4 broadcast on the listener port, and over the
+internet. The name is optional. Compare the separate
 verification digits on both screens and select **Pair** on the first computer
 only if they match. A code is single use and expires in five minutes including approval.
 
 The CLI equivalents use the running managed listeners and their server identities.
-Run `eco invite` for LAN or `eco invite internet` for an internet code. Use `eco join` on
+Run `eco invite` for a code. Use `eco join` on
 the other computer and enter the code at the prompt. `eco join NAME LAN_PORT` overrides
 the default name and destination port. Approve the matching request in Eco Control.
 Use `eco invite cancel` to withdraw the invitation. `ECO_LAN=0` disables LAN discovery.
 
-For manual pairing select **By address** and enter an alias and a reachable numeric
-IP:port. Compare the digits and choose **Pair**. Each PC uses its server identity
+To pair by address, enter a reachable numeric IP:port in place of the code, and a name. Compare the digits and choose **Pair**. Each PC uses its server identity
 in both directions and saves the new peer as a guest. The return address uses the observed
 IP and advertised listening port. Both addresses must be reachable for direct access.
 
@@ -1132,7 +1130,7 @@ respect the grant expiry. The job namespace binds to the client identity and gra
   to configure.
 - When either computer gets another address, a call goes on over it. Behind NATs the coordinator that
   introduced the two says where the other is, within about a second. A link made without it asks after three
-  silent seconds, if one is configured. A change of the network of the computer itself is noticed at once.
+  silent seconds, unless it is off. A change of the network of the computer itself is noticed at once.
 - Without a direct path the coordinator passes on what the two send, up to 64 KiB/s each way. A call that is
   not for it, such as the desktop or a large file, waits three seconds for a direct path when it was there
   before, and ends with the reason. The connection tries every five seconds to get direct again.
@@ -1224,6 +1222,7 @@ python3 -B src/pty_job_test.py
 python3 -B src/shell_test.py
 python3 -B src/tools_test.py
 python3 -B src/relay_test.py
+python3 -B src/public_relay_test.py
 python3 -B src/lan_test.py            # Linux, unshare with user namespaces and iproute2
 python3 -B src/terminal_bench.py      # POSIX, optional Neovim or Vim samples
 python3 -B src/desktop_test.py
@@ -1244,6 +1243,8 @@ The terminal benchmark uses a 120 by 40 PTY and a loopback datagram counter. It 
 and incremental updates of the same counter at 60 Hz, then measures an idle editor and typing.
 UDP payload counts include acknowledgments and exclude IP and UDP headers.
 
+The public relay test runs a coordinator without a trust store: two computers behind NATs pair with a code and
+with an invite, with a hole through them and without, and what it relays in a day ends.
 The unattended test uses invites over a real coordinator that knows only the computer that made them:
 agents, a folder and full access, without any way but the relay, used twice, expired, withdrawn and forged.
 `./src/build.sh test` also presses the buttons of Eco Control on both computers, on windows that are never shown.

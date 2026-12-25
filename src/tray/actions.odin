@@ -15,7 +15,7 @@ Action :: enum {
     // A request
     Answer, AskedProvider, MacAllow, MacLater,
     // Pairing and invites
-    PairMode, Invitation, Pair, Join, PasteCode, CancelTask,
+    Invitation, Join, PasteCode, CancelTask, Coordinator,
     OfferKind, OfferAgent, OfferShare, OfferRights, OfferNetwork, OfferLife, CreateInvite, CopyInvite, RevokeInvite,
     // Settings
     Login, Advanced, Save,
@@ -88,7 +88,7 @@ widens :: proc(a: ^App, i: Intent) -> bool {
     case .AskAgents:
         d := find_device(a, i.key)
         return d != nil && !agents_folder(a, d.key, i.value)
-    case .AddFolder, .Browse, .Invitation, .CreateInvite, .CopyInvite, .Join, .Pair, .Save, .T3Add: return true
+    case .AddFolder, .Browse, .Invitation, .CreateInvite, .CopyInvite, .Join, .Save, .T3Add: return true
     }
     return false
 }
@@ -156,12 +156,13 @@ dispatch :: proc(a: ^App, i: Intent) {
     case .None:
     case .Page:
         if a.page == .Pair { stop(&a.task.process) }
+        if a.page == .Settings { replace(&a.message, "") }
+        a.code_wanted, a.selected = false, false
         a.page, a.scroll, a.refresh = Page(i.index), 0, 0
         a.advanced, a.naming_folder, a.focus = false, false, nil
-        for text in ([]^string{&a.invite_code, &a.invite_input, &a.device, &a.result, &a.alias, &a.address, &a.note}) { replace(text, "") }
+        for text in ([]^string{&a.invite_code, &a.invite_input, &a.device, &a.result, &a.alias, &a.note}) { replace(text, "") }
         a.offer = {agents = 7, life = 1}
-        if a.page == .Pair { a.pair_mode = 0 }
-        if i.field != nil { a.advanced, a.focus = true, i.field; fill_drafts(a) }
+        if a.page == .Pair { a.code_wanted, a.focus, a.control.next = true, &a.invite_input, 0 }
     case .Device:
         dispatch(a, {kind = .Page, index = int(Page.Device)})
         replace(&a.device, i.key)
@@ -265,6 +266,7 @@ dispatch :: proc(a: ^App, i: Intent) {
             a.mac_due, a.mac_known, a.mac_next = true, false, 0
         }
         replace(&a.answered, i.key)
+        if q := a.status.pending; i.key == q.ticket && i.index != int(Answer.Deny) && a.page == .Pair { replace(&a.accepted, q.key) }
         send(a, command)
     case .AskedProvider:
         if mask := a.agent_mask ~ (1<<uint(i.index)); mask & 7 != 0 { a.agent_mask = mask }
@@ -277,20 +279,21 @@ dispatch :: proc(a: ^App, i: Intent) {
         }
     case .MacLater: a.mac_due = false
 
-    case .PairMode:
-        stop(&a.task.process)
-        a.pair_mode = i.index
-        a.focus = &a.invite_input if i.index == 1 else (&a.alias if i.index == 2 else nil)
-        replace(&a.result, "")
-    case .Invitation: send(a, fmt.tprintf("invite\t%s", i.value))
-    case .Join: query(a, .Redeem if eco.is_unattended(a.invite_input) else .Join, a.alias)
-    case .Pair: query(a, .Pair, a.alias)
+    case .Invitation:
+        send(a, fmt.tprintf("invite\t%s", i.value))
+        a.creating_code = a.control.action
+    case .Join: query(a, .Redeem if eco.is_unattended(a.invite_input) else .Pair if is_address(a.invite_input) else .Join, a.alias if is_address(a.invite_input) else "")
     case .PasteCode:
         if clip := s.GetClipboardText(); clip != nil {
             replace(&a.invite_input, one_line(string(cstring(clip))))
+            replace(&a.result, "")
+            a.focus, a.selected = &a.invite_input, false
             s.free(clip)
         }
-    case .CancelTask: stop(&a.task.process); replace(&a.result, "")
+    case .CancelTask:
+        stop(&a.task.process)
+        replace(&a.result, "")
+        a.focus = &a.invite_input
     case .OfferKind: a.offer.kind = eco.Invite_Kind(i.index)
     case .OfferAgent: a.offer.agents ~= u8(1)<<uint(i.index)
     case .OfferShare: replace(&a.offer.share, i.value)
@@ -319,6 +322,9 @@ dispatch :: proc(a: ^App, i: Intent) {
         }
         if !ok { failed(a) }
     case .Advanced: a.advanced = !a.advanced; fill_drafts(a)
+    case .Coordinator:
+        a.draft_coordinator, a.invalid_coordinator = Coordinator(i.index), false
+        a.focus = &a.draft_relay if a.draft_coordinator == .Own else nil
     case .Save: save_settings(a)
     }
 }

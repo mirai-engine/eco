@@ -76,7 +76,7 @@ class Lab(Pair):
         assert result.returncode and not result.stdout and reason in result.stderr.decode(), (reason, result)
         assert before == (output(self.host, "trust", "list", self.base / "casa/clients"), output(self.host, "access", "list"))
         assert output(env, "host", "list") == "", "a refused invite left a computer behind"
-        assert output(env, "relay", "status") == "off\n", "a refused invite changed the coordinator"
+        assert output(env, "relay", "status").startswith("mirai.net.ar\t"), "a refused invite changed the coordinator"
 
     def daemon(self, env, name, *flags):
         spec = selection(env, "--host", name, *flags)
@@ -282,9 +282,10 @@ class Unattended(unittest.TestCase):
 
     def test_same_network_without_a_coordinator(self):
         lab = self.lab()
-        output(lab.host, "relay", "clear")
+        output(lab.host, "relay", "off")
         code = output(lab.host, "invite", "create", "--agents", "codex").strip()
         friend = lab.new("mac")
+        output(friend, "relay", "off")
         self.assertEqual(lab.join(friend, code)[0], "casa")
         self.assertEqual(output(friend, "relay", "status"), "off\n")
         self.assertIn(b"this invite is from this computer", rejected(lab.host, "invite", "join", code))

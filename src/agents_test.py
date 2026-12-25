@@ -170,10 +170,9 @@ class Pair:
 
     def invite_pair(self, mac, internet):
         owner, joining = self.client, self.host
-        mode = "internet" if internet else "lan"
-        _, locator, seconds = output(owner, "invite", mode).strip().split("\t")
+        _, locator, seconds = output(owner, "invite").strip().split("\t")
         assert 290 <= int(seconds) <= 300 and len(locator) == 9
-        rejected(owner, "invite", mode)
+        rejected(owner, "invite")
         assert "pending\t" not in output(owner, "control", "pending")
         args = [BINARY, "join"] if internet else [BINARY, "join", "mac", mac.split(":")[1]]
         with subprocess.Popen(args, env=joining, stdin=subprocess.PIPE,
@@ -521,7 +520,6 @@ class Tests(Case):
     def test_invite_lan(self):
         with ExitStack() as stack:
             p = self.pair = Pair(stack, invite=True)
-            rejected(p.client, "invite", "internet")
             p.approve("once", "codex")
             self.prompt(self.session(), "go")
             self.assertTrue((p.project / "codex.copy").exists())
@@ -572,7 +570,7 @@ class Tests(Case):
         with ExitStack() as stack:
             p = Pair(stack, rendezvous=True, invite=True)
             output(p.host, "trust", "revoke", p.base / "peers", p.hostkey)
-            code = output(p.client, "invite", "internet").split("\t")[1]
+            code = output(p.client, "invite").split("\t")[1]
             result = cli("join", "other", env=p.host, data=(code + "\n").encode(), check=False)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(output(p.client, "control", "pending"), "none\n")

@@ -40,6 +40,19 @@ Relay_Desc :: struct {
     rate: int,  // of a pair each way; 64 KiB
     burst: int, // that a pair may send at once each way, and all together; 256 KiB
     total: int, // of all pairs, both ways; 512 KiB
+    // In bytes of a day of 24 hours; zero is no limit. What is over goes nowhere, and no new pair is made.
+    day: int, // of all pairs
+    address_day: int, // of what comes from one IP address, or IPv6 network
+}
+
+@(private) RELAY_DAY :: 24*60*60.0
+@(private) RELAY_DAY_ADDRESSES :: 1 << 14
+
+@(private)
+Relay_Day :: struct {
+    began: f64,
+    used: int,
+    addresses: map[Address]int,
 }
 
 @(private)
@@ -60,7 +73,7 @@ relay_init :: proc(e: ^Endpoint) -> bool {
     if r.rate == 0 { r.rate = 64 << 10 }
     if r.burst == 0 { r.burst = 256 << 10 }
     if r.total == 0 { r.total = 512 << 10 }
-    if !e.desc.coordinator || r.rate < 0 || r.rate > int(max(u32)) || r.burst < DATAGRAM_BYTES || r.total < 0 { return false }
+    if !e.desc.coordinator || r.rate < 0 || r.rate > int(max(u32)) || r.burst < DATAGRAM_BYTES || r.total < 0 || r.day < 0 || r.address_day < 0 { return false }
     e.relay_total.tokens = f64(r.burst)
     return true
 }
@@ -70,19 +83,41 @@ bucket_fill :: proc(b: ^Bucket, now: f64, rate, burst: int) {
     b^ = {min(b.tokens+(now-b.time)*f64(rate), f64(burst)), now}
 }
 
+// Whether this many bytes more from the address stay under the limits of the day.
+@(private)
+relay_day_allows :: proc(e: ^Endpoint, from: Address, size: int) -> bool {
+    d, r := &e.relay_day, e.desc.relay
+    if e.now-d.began >= RELAY_DAY { d.began, d.used = e.now, 0; clear(&d.addresses) }
+    if r.day != 0 && d.used+size > r.day { return false }
+    if r.address_day == 0 { return true }
+    network := address_network(from)
+    used, known := d.addresses[network]
+    return used+size <= r.address_day && (known || len(d.addresses) < RELAY_DAY_ADDRESSES)
+}
+
+@(private)
+relay_day_spend :: proc(e: ^Endpoint, from: Address, size: int) {
+    e.relay_day.used += size
+    if e.desc.relay.address_day == 0 { return }
+    e.relay_day.addresses.allocator = e.allocator
+    e.relay_day.addresses[address_network(from)] += size
+}
+
 // The token of two peers that agreed to be introduced. Asking again brings the same one, with what it has spent.
 // Zero: there is no relay here, or no room.
 @(private)
 relay_pair :: proc(e: ^Endpoint, p, q: ^Peer) -> u64 {
     ends := [2]Connection{peer_handle(p), peer_handle(q)}
     free: ^Relay_Pair
-    index := 0
+    index, near := 0, 0
     for &pair, i in e.relays {
         if pair.token != 0 && (pair.ends == ends || pair.ends == {ends[1], ends[0]}) { pair.used = e.now; return pair.token }
         gone := pair.token == 0 || e.now-pair.used > RELAY_UNUSED || peer_from(e, pair.ends[0]) == nil || peer_from(e, pair.ends[1]) == nil
-        if gone && free == nil { free, index = &pair, i }
+        if gone { if free == nil { free, index = &pair, i }; continue }
+        for end in pair.ends { if a := address_network(peer_from(e, end).address); a == address_network(p.address) || a == address_network(q.address) { near += 1; break } }
     }
-    if free == nil { return 0 }
+    // One address leaves nearly all the places to the others.
+    if free == nil || near >= len(e.relays)/16 || !relay_day_allows(e, p.address, 1) || !relay_day_allows(e, q.address, 1) { return 0 }
     full := Bucket{f64(e.desc.relay.burst), e.now}
     free^ = {ends = ends, used = e.now, ways = {full, full}}
     crypto.rand_bytes(([^]u8)(&free.token)[:8])
@@ -104,9 +139,10 @@ relay_forward :: proc(e: ^Endpoint, bytes: []u8, token: u64, from: Address) -> b
     r, size := e.desc.relay, f64(len(bytes))
     bucket_fill(&pair.ways[way], e.now, r.rate, r.burst)
     bucket_fill(&e.relay_total, e.now, r.total, r.burst)
-    if pair.ways[way].tokens < size || e.relay_total.tokens < size { e.stats.relay_dropped += 1; return true }
+    if pair.ways[way].tokens < size || e.relay_total.tokens < size || !relay_day_allows(e, from, len(bytes)) { e.stats.relay_dropped += 1; return true }
     pair.ways[way].tokens -= size
     e.relay_total.tokens -= size
+    relay_day_spend(e, from, len(bytes))
     pair.used = e.now
     e.stats.relayed += u64(len(bytes))
     send_copy(e, ends[1-way].address, bytes)

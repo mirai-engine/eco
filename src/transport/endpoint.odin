@@ -78,6 +78,7 @@ Endpoint_Desc :: struct {
     extension: Extension,
     max_connections: int, // 64
     max_per_key: int,     // of those, how many who connects may have with the same key; 8
+    max_per_address: int, // and with the same IP address, or IPv6 network; no limit
     max_streams: int,     // that each end of a connection may have open; 32
     // What a stream may always hold each way, whatever others do, and so the largest message with the
     // four bytes of its size. A power of two from 4 KiB; 32 KiB.
@@ -136,6 +137,7 @@ Endpoint :: struct {
     guard: Guard,
     relays: []Relay_Pair,
     relay_total: Bucket,
+    relay_day: Relay_Day,
     slots: []Slot,
     events: [dynamic]Event,
     claims: [dynamic][]u8, // of the events
@@ -159,7 +161,7 @@ endpoint_init :: proc(e: ^Endpoint, desc: Endpoint_Desc) -> bool {
     if d.timeout == 0 { d.timeout = 12 }
     if d.connect_timeout == 0 { d.connect_timeout = 5 }
     if d.keepalive == 0 { d.keepalive = 20 }
-    if d.transport.send == nil || d.max_connections < 0 || d.max_connections > 1 << 16 || d.max_per_key < 0 ||
+    if d.transport.send == nil || d.max_connections < 0 || d.max_connections > 1 << 16 || d.max_per_key < 0 || d.max_per_address < 0 ||
        d.max_streams < 0 || d.max_streams > 1 << 16 || d.stream_bytes < 4 << 10 || d.stream_bytes > 1 << 28 ||
        !math.is_power_of_two(d.stream_bytes) || peer_pool(d) < 0 ||
        !(d.timeout > 0) || !(d.connect_timeout > 0) || !(d.keepalive > 0) ||
@@ -171,7 +173,7 @@ endpoint_init :: proc(e: ^Endpoint, desc: Endpoint_Desc) -> bool {
     e.guard.mac = mac_key(d.identity.public)
     e.guard.tokens = HANDSHAKE_BURST
     e.slots = make([]Slot, d.max_connections, e.allocator)
-    if d.relay.enabled { e.relays = make([]Relay_Pair, RELAY_PAIRS, e.allocator) }
+    if d.relay.enabled { e.relays = make([]Relay_Pair, max(RELAY_PAIRS, d.max_connections/4), e.allocator) }
     e.incoming = make([][DATAGRAM_BYTES]u8, RECEIVE_LIMIT, e.allocator)
     e.outgoing = make([][DATAGRAM_BYTES]u8, BATCH, e.allocator)
     e.events.allocator, e.claims.allocator = e.allocator, e.allocator
@@ -202,6 +204,7 @@ endpoint_destroy :: proc(e: ^Endpoint) {
     delete(e.claims)
     delete(e.slots, e.allocator)
     delete(e.relays, e.allocator)
+    delete(e.relay_day.addresses)
     wipe(slice.to_bytes(e.incoming), e.allocator)
     wipe(slice.to_bytes(e.outgoing), e.allocator)
     crypto.zero_explicit(e, size_of(Endpoint))
@@ -330,6 +333,9 @@ connection_stats :: proc(e: ^Endpoint, c: Connection) -> (stats: Connection_Stat
     for _, s in p.streams { stats.unacknowledged += int(s.out.to-s.out.from) }
     return stats, true
 }
+
+// Its place among the connections of the endpoint, under max_connections. Another one takes it once this ended.
+connection_place :: proc(c: Connection) -> int { return int(u32(c)) }
 
 @(private)
 peer_handle :: proc(p: ^Peer) -> Connection { return Connection(u64(p.generation) << 32 | u64(p.index)) }

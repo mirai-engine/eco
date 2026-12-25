@@ -419,7 +419,7 @@ initiate_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
     if a := e.desc.authorize; !a.check(a.data, peer, claim) {
         verdict = .Unauthorized
     } else {
-        p = peer_make(e) if key_has_room(e, peer) else nil
+        p = peer_make(e) if key_has_room(e, peer) && address_has_room(e, from) else nil
         if p == nil { verdict = .Full }
     }
 
@@ -461,7 +461,7 @@ handshake_confirm :: proc(p: ^Peer) -> bool {
     claim := h.claim[:h.claim_size]
     failed_refund(&e.guard, p.address, h.proven)
     a := e.desc.authorize
-    if h.invitation != 0 && h.invitation != e.invitation.id || !a.check(a.data, p.key, claim) || !key_has_room(e, p.key) {
+    if h.invitation != 0 && h.invitation != e.invitation.id || !a.check(a.data, p.key, claim) || !key_has_room(e, p.key) || !address_has_room(e, p.address) {
         peer_free(p)
         return false
     }
@@ -491,6 +491,19 @@ key_has_room :: proc(e: ^Endpoint, key: Key) -> bool {
         count += 1
     }
     return count < e.desc.max_per_key
+}
+
+// The same for the address it comes from.
+@(private)
+address_has_room :: proc(e: ^Endpoint, from: Address) -> bool {
+    if e.desc.max_per_address == 0 { return true }
+    count := 0
+    for slot in e.slots {
+        p := slot.peer
+        if p == nil || p.opened || p.state == .Confirming && !p.handshake.agreed || address_network(p.address) != address_network(from) { continue }
+        count += 1
+    }
+    return count < e.desc.max_per_address
 }
 
 // From here on it can send and receive.
