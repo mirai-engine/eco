@@ -2,38 +2,21 @@ package transport
 
 import "core:crypto"
 import "core:crypto/aegis"
-import "core:crypto/ecdh"
 import "core:crypto/ed25519"
-import "core:crypto/hkdf"
 import "core:crypto/hmac"
-import "core:crypto/mlkem"
-import "core:crypto/noise"
 import "core:crypto/sha2"
-import "core:crypto/siphash"
+import "core:crypto/x25519"
 import "core:encoding/endian"
 
-// A connection starts with one of two Noise handshakes against the key of the end that accepts,
-// which the other knows beforehand:
+// A connection starts with one of two handshakes, a round trip each, against the key of the end that
+// accepts, which the other knows beforehand. They are in noise.odin. The first message proves the opener's
+// key or that it has the invitation, and carries a claim. The application judges them, and who is refused
+// hears nothing. The message can be recorded and sent again, so the accepting end reports nothing and takes
+// no data until a datagram under the keys of the connection shows that its sender holds them.
 //
-//     IK       -> e, es, s, ss      <- e, ee, se    the opener proves its own key
-//     NKpsk0   -> psk, e, es        <- e, ee        the opener proves it has the invitation
-//
-// The first message proves the opener's key or that it has the invitation, and carries a claim. The
-// application judges them and the answer, which only that opener can read, brings the verdict: who is
-// told of a connection has been accepted. The message can be recorded and sent again, so the
-// accepting end reports nothing and takes no data until a datagram under the keys of the connection
-// shows that its sender holds them.
-//
-// Under the keys of Noise the two then exchange a secret with ML-KEM-768, whose key is too large for the
-// first datagram, and mix it into both keys before anything of the application goes: who records it all
-// and breaks X25519 one day still reads nothing but the claim.
-//
-//     Kem      -> the encapsulation key, in two datagrams     <- the ciphertext, and a proof of the secret
-//
-// Every datagram is then sealed with AEGIS-128L, on the AES instructions of the processor. There is
-// a key per direction and the counter of the datagram is the nonce. The key of a direction is the
-// first block that the key Noise gives it encrypts, as in Noise's own Rekey, and is derived anew
-// every REKEY_INTERVAL datagrams.
+// Every datagram is then sealed with AEGIS-128L, on the AES instructions of the processor. There is a key
+// per direction, of which the first half seals, and the number of the datagram is the nonce. Every
+// REKEY_INTERVAL datagrams the key gives way to one derived from it.
 
 KEY_BYTES :: 32
 Key :: [KEY_BYTES]u8
@@ -50,48 +33,39 @@ Authorize :: struct {
     check: proc(data: rawptr, peer: Key, claim: []u8) -> bool,
 }
 
-@(private) NOISE_IK :: "Noise_IK_25519_ChaChaPoly_SHA256"
-@(private) NOISE_NK :: "Noise_NKpsk0_25519_ChaChaPoly_SHA256"
-@(private) TRANSPORT_VERSION :: 3 // of everything both ends must agree on in this package
 @(private) TAG_BYTES :: aegis.TAG_SIZE_128
 @(private) MAC_BYTES :: 16
-@(private) PROLOGUE_BYTES :: 17 // type, salt, protocol
-@(private) PROOF_BYTES :: 16 // a stamp and the cookie made of it and an address
-@(private) INITIATE_HEADER :: PROLOGUE_BYTES+PROOF_BYTES
-@(private) SETUP_BYTES :: 10 // the slot of an end, and what it takes: bytes ahead in a stream and open streams
-@(private) RESPONSE_BYTES :: 9+KEY_BYTES+1+SETUP_BYTES+ADDRESS_BYTES+TAG_BYTES
-@(private) INITIATE_LEAST :: INITIATE_HEADER+KEY_BYTES+SETUP_BYTES+TAG_BYTES+MAC_BYTES
-#assert(RESPONSE_BYTES <= INITIATE_LEAST) // a made-up sender gains nothing
-@(private) COOKIE_SECONDS :: 10
-@(private) KEM_HEADER :: 4 // type, slot of the receiver, part
-@(private) KEM_PUBLIC :: 1184
-@(private) KEM_CIPHERTEXT :: 1088
-@(private) KEM_HALF :: KEM_PUBLIC/2
-@(private) KEM_PROBE :: 2 // the part after the two halves: a cookie, for an address that was never asked
-#assert(KEM_HEADER+KEM_CIPHERTEXT+MAC_BYTES+TAG_BYTES <= PACKET_BYTES)
+@(private) COOKIE_BYTES :: 16
+@(private) COOKIE_SECONDS :: 10 // a cookie serves for these and up to as many more
 @(private) REKEY_INTERVAL :: u64(1) << 24
+@(private) EPOCHS_MOST :: 16 // that a sender may be ahead after an outage
 
-// The accepting end computes HANDSHAKE_RATE key exchanges a second, and once it ran out asks for
-// a cookie for BUSY_SECONDS: made-up addresses never return it.
+// The accepting end computes HANDSHAKE_RATE key exchanges a second.
 @(private) HANDSHAKE_RATE :: 200.0
 @(private) HANDSHAKE_BURST :: 40.0
-@(private) BUSY_SECONDS :: 1.0
 
-// An Initiate that leads to no connection costs its sender: an address (an IPv6 /64) presents FAILED_BURST
-// of them, then one every FAILED_INTERVAL. due is the time up to which it spent its allowance. An
-// address has one allowance with a cookie and another without, which others can spend in its name.
+// A Hello that leads to no connection costs its sender, whose address a cookie has proven: an address (an
+// IPv6 /64) presents FAILED_BURST of them, then one every FAILED_INTERVAL. due is the time up to which it
+// spent its allowance.
 @(private) FAILED_WAYS :: 8
 @(private) FAILED_SETS :: 64
 @(private) FAILED_BURST :: 4
 @(private) FAILED_INTERVAL :: 1.0
 @(private) Failed :: struct { key: u64, due: f64 }
 
+// Who was refused repeats its Hello until it gives up, and may be allowed meanwhile. Copies that come sooner are dropped
+// unread, and cost nothing.
+@(private) REFUSED :: 64
+@(private) REFUSED_SECONDS :: 0.9
+
 @(private)
 Guard :: struct {
-    secret: [16]u8, // of cookies and of the table
-    mac: Key,       // of the Initiates to this end, which whoever knows its public key can make
-    tokens, token_time, busy_until: f64,
+    secret: Key, // of cookies and of the table
+    mac: Key,    // of the Hellos to this end, which whoever knows its public key can make
+    tokens, token_time: f64,
     failed: [FAILED_SETS][FAILED_WAYS]Failed,
+    refused: [REFUSED]struct { id: u64, until: f64 },
+    refused_next: int,
 }
 
 @(private)
@@ -102,7 +76,7 @@ Cipher :: struct {
 }
 
 @(private)
-Secure :: struct { send, receive, receive_old: Cipher }
+Secure :: struct { send, receive, receive_old: Cipher, interval: u64 }
 
 // A new identity.
 key_pair :: proc() -> Key_Pair {
@@ -113,119 +87,30 @@ key_pair :: proc() -> Key_Pair {
 }
 
 key_pair_from :: proc(private: Key) -> (pair: Key_Pair) {
-    key: ecdh.Private_Key
-    defer ecdh.private_key_clear(&key)
     pair.private = private
-    ensure(ecdh.private_key_set_bytes(&key, .X25519, pair.private[:]))
-    ecdh.private_key_public_bytes(&key, pair.public[:])
+    x25519.scalarmult_basepoint(pair.public[:], pair.private[:])
+    return
+}
+
+@(private)
+hmac_of :: proc(key: ^Key, text: string) -> (sum: Key) {
+    hmac.sum(.BLAKE2S, sum[:], transmute([]u8)text, key[:])
     return
 }
 
 // Keyed by the accepting end's public key: it drops strays and whoever does not know that key.
 @(private)
-mac_key :: proc(public: Key) -> (key: Key) {
+mac_key :: proc(public: Key) -> Key {
     public := public
-    hkdf.extract_and_expand(.SHA256, nil, public[:], transmute([]u8)string("eco transport mac"), key[:])
-    return
+    return hmac_of(&public, "nx-wan hello")
 }
 
 @(private)
 mac_of :: proc(key: ^Key, bytes: []u8) -> (mac: [MAC_BYTES]u8) {
-    sum: [32]u8
-    hmac.sum(.SHA256, sum[:], bytes, key[:])
+    sum: Key
+    hmac.sum(.BLAKE2S, sum[:], bytes, key[:])
     copy(mac[:], sum[:])
     return
-}
-
-@(private)
-protocol_hash :: proc(protocol: string) -> u64 {
-    sum: [32]u8
-    ctx: sha2.Context_256
-    sha2.init_256(&ctx)
-    sha2.update(&ctx, []u8{TRANSPORT_VERSION})
-    sha2.update(&ctx, transmute([]u8)protocol)
-    sha2.final(&ctx, sum[:])
-    return endian.unchecked_get_u64le(sum[:])
-}
-
-// Starts a handshake. The opener passes the peer's key, and the secret of an invitation or its own
-// identity; the accepting end passes no peer. False when a key is not usable.
-@(private)
-noise_begin :: proc(hs: ^noise.Handshake_State, initiator: bool, header: []u8, own: ^Key_Pair, peer, secret: ^Key) -> bool {
-    private: ecdh.Private_Key
-    defer ecdh.private_key_clear(&private)
-    public: ecdh.Public_Key
-    invited := Packet(header[0]) == .Invited
-    own_key: ^ecdh.Private_Key
-    peer_key: ^ecdh.Public_Key
-    if !initiator || !invited {
-        if !ecdh.private_key_set_bytes(&private, .X25519, own.private[:]) { return false }
-        own_key = &private
-    }
-    if initiator {
-        if !ecdh.public_key_set_bytes(&public, .X25519, peer[:]) { return false }
-        peer_key = &public
-    }
-    return noise.handshake_init(hs, initiator, header, own_key, peer_key, NOISE_NK if invited else NOISE_IK,
-                                secret[:] if invited else nil) == .Ok
-}
-
-// The keys of a finished handshake. The state is wiped.
-@(private)
-noise_keys :: proc(hs: ^noise.Handshake_State, s: ^Secure, initiator: bool) -> bool {
-    states: noise.Cipher_States
-    defer noise.cipherstates_reset(&states)
-    if noise.handshake_split(hs, &states) != .Ok { return false }
-    noise.handshake_reset(hs)
-    for opener in ([2]bool{true, false}) {
-        states.initiator = opener // whose sending key seals
-        block: [KEY_BYTES+noise.TAG_SIZE]u8
-        zeros: Key
-        defer crypto.zero_explicit(&block, len(block))
-        if _, status := noise.seal_message(&states, nil, zeros[:], block[:]); status != .Ok { return false }
-        cipher := &s.send if opener == initiator else &s.receive
-        copy(cipher.key[:], block[:KEY_BYTES])
-        aegis.init(&cipher.aead, cipher.key[:aegis.KEY_SIZE_128L])
-    }
-    return true
-}
-
-// Replaces the keys of Noise by those that also take the secret of ML-KEM. Each direction has its own, so
-// the proof, which the opener compares, is of the one that only the accepting end sends with.
-@(private)
-secure_mix :: proc(s: ^Secure, secret, public, ciphertext: []u8, opener: bool) -> (proof: [MAC_BYTES]u8) {
-    info: [20+32]u8
-    label := copy(info[:], "eco transport kem 1 ")
-    ctx: sha2.Context_256
-    sha2.init_256(&ctx)
-    sha2.update(&ctx, public)
-    sha2.update(&ctx, ciphertext)
-    sha2.final(&ctx, info[label:])
-    for cipher in ([2]^Cipher{&s.send, &s.receive}) {
-        mixed: Key
-        hkdf.extract_and_expand(.SHA256, cipher.key[:], secret, info[:], mixed[:])
-        cipher^ = {key = mixed}
-        aegis.init(&cipher.aead, cipher.key[:aegis.KEY_SIZE_128L])
-        crypto.zero_explicit(&mixed, KEY_BYTES)
-    }
-    hkdf.expand(.SHA256, s.receive.key[:] if opener else s.send.key[:], transmute([]u8)string("eco transport kem proof"), proof[:])
-    return
-}
-
-// The encapsulation key of the opener comes from a seed, which is all it keeps until the answer.
-@(private)
-kem_public :: proc(seed, public: []u8) {
-    key: mlkem.Decapsulation_Key
-    defer mlkem.decapsulation_key_clear(&key)
-    ensure(mlkem.decapsulation_key_set_bytes(&key, .ML_KEM_768, seed))
-    mlkem.decapsulation_key_encaps_bytes(&key, public)
-}
-
-@(private)
-kem_open :: proc(seed, ciphertext, secret: []u8) -> bool {
-    key: mlkem.Decapsulation_Key
-    defer mlkem.decapsulation_key_clear(&key)
-    return mlkem.decapsulation_key_set_bytes(&key, .ML_KEM_768, seed) && mlkem.decaps(&key, ciphertext, secret)
 }
 
 // An application that knows its users by Ed25519 keys puts this in front of its claim: the public key and
@@ -262,24 +147,41 @@ identity_verify :: proc(claim: []u8, peer: Key, protocol: string) -> (identity: 
 identity_message :: proc(endpoint: Key, protocol: string) -> (message: [32+8+KEY_BYTES]u8) {
     endpoint := endpoint
     copy(message[:32], "eco transport identity 1")
-    endian.unchecked_put_u64le(message[32:], protocol_hash(protocol))
+    sum: [32]u8
+    ctx: sha2.Context_256
+    sha2.init_256(&ctx)
+    sha2.update(&ctx, transmute([]u8)protocol)
+    sha2.final(&ctx, sum[:])
+    copy(message[32:40], sum[:])
     copy(message[40:], endpoint[:])
     return
 }
 
 @(private)
+cipher_make :: proc(key: Key) -> (c: Cipher) {
+    c.key = key
+    aegis.init(&c.aead, c.key[:aegis.KEY_SIZE_128L])
+    return
+}
+
+@(private)
 cipher_next :: proc(c: ^Cipher) {
-    next: Key
-    hkdf.expand(.SHA256, c.key[:], transmute([]u8)string("eco transport rekey"), next[:])
-    c.key = next
-    crypto.zero_explicit(&next, KEY_BYTES)
+    c.key = hmac_of(&c.key, "nx-wan rekey")
     aegis.init(&c.aead, c.key[:aegis.KEY_SIZE_128L])
     c.epoch += 1
 }
 
+// The two keys that a handshake ends with, of which the first seals what the opener sends.
+@(private)
+secure_make :: proc(keys: [2]Key, opener: bool, interval := REKEY_INTERVAL) -> (s: Secure) {
+    s.send, s.receive = cipher_make(keys[0 if opener else 1]), cipher_make(keys[1 if opener else 0])
+    s.interval = interval
+    return
+}
+
 @(private)
 secure_seal :: proc(s: ^Secure, counter: u64, aad, body, tag: []u8) {
-    if s.send.epoch < counter/REKEY_INTERVAL { cipher_next(&s.send) }
+    for s.send.epoch < counter/s.interval { cipher_next(&s.send) }
     nonce: [aegis.IV_SIZE_128L]u8
     endian.unchecked_put_u64le(nonce[:], counter)
     aegis.seal(&s.send.aead, body, tag, nonce[:], aad, body)
@@ -290,35 +192,38 @@ secure_seal :: proc(s: ^Secure, counter: u64, aad, body, tag: []u8) {
 secure_open :: proc(s: ^Secure, counter: u64, aad, body, tag: []u8) -> bool {
     nonce: [aegis.IV_SIZE_128L]u8
     endian.unchecked_put_u64le(nonce[:], counter)
-    switch epoch := counter/REKEY_INTERVAL; epoch {
-    case s.receive.epoch: return aegis.open(&s.receive.aead, body, nonce[:], aad, body, tag)
-    case s.receive.epoch+1:
-        next := s.receive
-        cipher_next(&next)
-        if !aegis.open(&next.aead, body, nonce[:], aad, body, tag) { return false }
-        s.receive_old, s.receive = s.receive, next
-        return true
-    case s.receive.epoch-1:
-        return s.receive.epoch > 0 && aegis.open(&s.receive_old.aead, body, nonce[:], aad, body, tag)
+    epoch := counter/s.interval
+    if epoch == s.receive.epoch { return aegis.open(&s.receive.aead, body, nonce[:], aad, body, tag) }
+    if epoch < s.receive.epoch {
+        return epoch+1 == s.receive.epoch && s.receive_old.epoch == epoch && aegis.open(&s.receive_old.aead, body, nonce[:], aad, body, tag)
     }
-    return false
+    if epoch > s.receive.epoch+EPOCHS_MOST { return false }
+    last, next := s.receive, s.receive
+    defer { crypto.zero_explicit(&last, size_of(Cipher)); crypto.zero_explicit(&next, size_of(Cipher)) }
+    for next.epoch < epoch { last = next; cipher_next(&next) }
+    if !aegis.open(&next.aead, body, nonce[:], aad, body, tag) { return false }
+    s.receive_old, s.receive = last, next
+    return true
 }
 
+// What an address has to return before anything is kept for it. slot is of time.
 @(private)
-address_hash :: proc(g: ^Guard, address: Address, salt: u64 = 0, stamp: u64 = 0) -> u64 {
-    buffer: [ADDRESS_BYTES+16]u8
+cookie_of :: proc(g: ^Guard, address: Address, id, slot: u64) -> [COOKIE_BYTES]u8 {
+    buffer: [2*size_of(u64)+ADDRESS_BYTES]u8
     w := Writer{buffer = buffer[:]}
-    put_address(&w, address)
-    put_u64(&w, salt)
-    put_u64(&w, stamp)
-    return siphash.sum_2_4(buffer[:], g.secret[:])
+    put_u64(&w, slot)
+    put_u64(&w, id)
+    if address.kind == .Relay { put_u8(&w, u8(address.kind)); ip := address.ip; put_bytes(&w, ip[:]); put_u16(&w, address.port) }
+    else { put_address(&w, address) }
+    return mac_of(&g.secret, buffer[:])
 }
 
 // The key of an address, and its record: its own, or the one of its set that frees soonest, so a crowd
 // of guessers never shuts out a newcomer.
 @(private)
-failed_record :: proc(g: ^Guard, from: Address, proven: bool) -> (key: u64, record: ^Failed) {
-    key = address_hash(g, address_network(from), u64(proven))
+failed_record :: proc(g: ^Guard, from: Address) -> (key: u64, record: ^Failed) {
+    hash := cookie_of(g, address_network(from), 0, max(u64))
+    key = endian.unchecked_get_u64le(hash[:])
     set := &g.failed[key%FAILED_SETS]
     record = &set[0]
     for &other in set {
@@ -329,20 +234,32 @@ failed_record :: proc(g: ^Guard, from: Address, proven: bool) -> (key: u64, reco
 }
 
 @(private)
-failed_spent :: proc(g: ^Guard, from: Address, now: f64, proven: bool) -> bool {
-    key, record := failed_record(g, from, proven)
+failed_spent :: proc(g: ^Guard, from: Address, now: f64) -> bool {
+    key, record := failed_record(g, from)
     return record.key == key && record.due-now > (FAILED_BURST-1)*FAILED_INTERVAL
 }
 
 @(private)
-failed_charge :: proc(g: ^Guard, from: Address, now: f64, proven: bool) {
-    key, record := failed_record(g, from, proven)
+failed_charge :: proc(g: ^Guard, from: Address, now: f64) {
+    key, record := failed_record(g, from)
     record^ = {key, (max(record.due, now) if record.key == key else now)+FAILED_INTERVAL}
 }
 
 @(private)
-failed_refund :: proc(g: ^Guard, from: Address, proven: bool) {
-    if key, record := failed_record(g, from, proven); record.key == key { record.due -= FAILED_INTERVAL }
+failed_refund :: proc(g: ^Guard, from: Address) {
+    if key, record := failed_record(g, from); record.key == key { record.due -= FAILED_INTERVAL }
+}
+
+@(private)
+refused_add :: proc(g: ^Guard, id: u64, now: f64) {
+    g.refused[g.refused_next] = {id, now+REFUSED_SECONDS}
+    g.refused_next = (g.refused_next+1)%REFUSED
+}
+
+@(private)
+refused_before :: proc(g: ^Guard, id: u64, now: f64) -> bool {
+    for r in g.refused { if r.id == id && now < r.until { return true } }
+    return false
 }
 
 // Whether the accepting end computes one more key exchange now.
@@ -350,13 +267,7 @@ failed_refund :: proc(g: ^Guard, from: Address, proven: bool) {
 handshake_allowed :: proc(g: ^Guard, now: f64) -> bool {
     g.tokens = min(g.tokens+(now-g.token_time)*HANDSHAKE_RATE, HANDSHAKE_BURST)
     g.token_time = now
-    if g.tokens < 1 { g.busy_until = now+BUSY_SECONDS; return false }
+    if g.tokens < 1 { return false }
     g.tokens -= 1
     return true
-}
-
-// The key the opener of an IK handshake proved.
-@(private)
-noise_peer :: proc(hs: ^noise.Handshake_State, key: ^Key) {
-    ecdh.public_key_bytes(&hs.rs, key[:])
 }

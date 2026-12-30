@@ -92,6 +92,13 @@ address_normalize :: proc "contextless" (address: Address) -> Address {
     return a
 }
 
+// Of a network at home or at work.
+@(private)
+address_private :: proc "contextless" (address: Address) -> bool {
+    ip := address.ip
+    return address.kind == .IP4 && (ip[0] == 10 || ip[0] == 172 && ip[1] & 0xf0 == 16 || ip[0] == 192 && ip[1] == 168) || address.kind == .Memory
+}
+
 // Reachable across the internet: a public IPv4 address or a global unicast IPv6 one.
 address_global :: proc "contextless" (address: Address) -> bool {
     ip := address.ip

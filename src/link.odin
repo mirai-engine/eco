@@ -8,7 +8,7 @@ import tp "transport"
 // What both ends of a connection share: the socket with the transport on it, a connection with its rights,
 // and a stream for each call.
 
-PROTOCOL :: "eco 4" // of everything the two computers say to each other through the transport
+PROTOCOL :: "eco 5" // of everything the two computers say to each other through the transport, which is NX-WAN
 STREAM_MAX :: 16
 STREAM_BYTES :: 4 << 20
 CONNECT_SECONDS :: 4.0
@@ -83,7 +83,7 @@ net_open :: proc(n: ^Net, bind: net.Endpoint, desc: tp.Endpoint_Desc) -> bool {
     if n.fd < 0 { return false }
     d := desc
     d.transport = {n, net_send, net_receive}
-    d.protocol = PROTOCOL
+    d.protocol, d.reserved = PROTOCOL, PAIR_MARKER
     // A coordinator has no streams: the least that the transport takes.
     if d.coordinator { d.max_streams, d.stream_bytes, d.peer_bytes = 1, 4 << 10, 2 << 20 }
     else { d.max_streams, d.stream_bytes, d.peer_bytes = STREAM_MAX, STREAM_BYTES, (4*STREAM_MAX+2)*STREAM_BYTES }

@@ -64,10 +64,6 @@ sockets_carry_connections_and_introductions_over_ipv4_and_ipv6 :: proc(t: ^testi
     to6, _ := endpoint_connect(&six.endpoint, {peer = coordinator.key.public, addresses = {loop6}})
     _, ok = nodes_wait(nodes, 2, .Connected)
     testing.expect(t, ok, "over IPv6")
-    s4, _ := connection_stats(&four.endpoint, to4)
-    s6, _ := connection_stats(&six.endpoint, to6)
-    testing.expect_value(t, s4.observed, address_ip4(127, 0, 0, 1, int(four.udp.address.port)))
-    testing.expect_value(t, s6.observed, six.udp.address)
 
     // The coordinator sees one by IPv4 alone, which the other's socket does not reach.
     loop6.port = four.udp.address.port

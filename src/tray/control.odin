@@ -58,10 +58,12 @@ parse_status :: proc(text: string) -> (s: Status, ok: bool) {
             if !valid || !parsed || seconds == 0 || seconds > 300 { return {}, false }
             s.invitation, s.seconds = eco.invite_text(code), int(seconds)
         case "pending":
-            if len(f) != 6 || !hex_id(f[2], 64) || !hex_id(f[5], 32) ||
-               len(f[1]) != 9 || f[1][4] != '-' || s.pending.code != "" { return {}, false }
-            for b, i in transmute([]byte)f[1] {
-                if i != 4 && (b < '0' || b > '9') { return {}, false }
+            if len(f) != 6 || !hex_id(f[2], 64) || !hex_id(f[5], 32) || s.pending.code != "" { return {}, false }
+            if f[1] != eco.PAIR_KNOWN {
+                if len(f[1]) != 9 || f[1][4] != '-' { return {}, false }
+                for b, i in transmute([]byte)f[1] {
+                    if i != 4 && (b < '0' || b > '9') { return {}, false }
+                }
             }
             s.pending = {f[1], f[5], f[3], f[4], f[2]}
         case "request":

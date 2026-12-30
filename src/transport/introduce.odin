@@ -16,8 +16,7 @@ package transport
 @(private) ASKS_RATE :: 10 // that it may ask for in a second, each peer that hears of it counted, and at once
 @(private) ASKS_BURST :: 40
 @(private) ASKED_RATE :: 100 // that the same peer hears of in a second, from all
-@(private) INTRODUCTION_BYTES :: 1+KEY_BYTES+ADDRESS_BYTES+1+ADDRESSES*ADDRESS_BYTES+8+4
-@(private) RECONNECT_PADDING :: INTRODUCTION_BYTES/3
+@(private) INTRODUCTION_BYTES :: 1+KEY_BYTES+ADDRESS_BYTES+1+ADDRESSES*ADDRESS_BYTES+8+9
 
 @(private)
 Address_List :: struct {
@@ -30,8 +29,6 @@ Introduction :: struct {
     key: Key,
     time: f64,
     waits: bool, // for that peer to agree
-    again: bool, // the two are connected
-    from: Address, // where it asked from: if it moved, the answer may come before the proof
 }
 
 @(private)
@@ -63,11 +60,11 @@ connection_advertise :: proc(e: ^Endpoint, c: Connection, addresses: []Address) 
     return nil
 }
 
-// An opener that waits asks again with each Initiate, so nothing here is sent twice for a loss.
+// An opener that waits asks again with each Hello, so nothing here is sent twice for a loss.
 @(private)
 introduction_ask :: proc(p: ^Peer) {
     c := peer_from(p.endpoint, p.coordinator)
-    if c != nil && c.state == .Connected { key_send(c, .Introduce, p.key) }
+    if c != nil && c.state == .Connected { p.handshake.asked = true; key_send(c, .Introduce, p.key) }
 }
 
 // Names the coordinator, over a connection to it, that this one asks where its other end is when it gets no
@@ -85,9 +82,9 @@ connection_coordinator :: proc(e: ^Endpoint, c, coordinator: Connection) -> Erro
 reconnect_ask :: proc(p: ^Peer) {
     if p.introduces || p.key == {} { return }
     e := p.endpoint
-    if c := peer_from(e, p.coordinator); c != nil && c.state == .Connected { key_send(c, .Reconnect, p.key); return }
+    if c := peer_from(e, p.coordinator); c != nil && c.state == .Connected { key_send(c, .Introduce, p.key); return }
     for slot in e.slots {
-        if c := slot.peer; c != nil && c != p && c.introduces && c.state == .Connected { key_send(c, .Reconnect, p.key) }
+        if c := slot.peer; c != nil && c != p && c.introduces && c.state == .Connected { key_send(c, .Introduce, p.key) }
     }
 }
 
@@ -96,28 +93,23 @@ reconnect_ask :: proc(p: ^Peer) {
 @(private)
 seek :: proc(p: ^Peer, to: Address) {
     address := address_normalize(to)
-    if address.kind == .None || address == p.address || p.counter-p.tail >= SENT_WINDOW-1 { return }
-    w := datagram_begin(p, false)
-    put_u8(&w, u8(Frame.Ping))
-    datagram_send(p, &w, true, address)
+    if address.kind != .None && address != p.address { aside_send(p, address, .Ping) }
 }
 
 @(private)
 key_send :: proc(p: ^Peer, frame: Frame, key: Key) {
-    if p.counter-p.tail >= RECORD_WINDOW { return }
+    if p.counter-p.tail >= RECORD_WINDOW || path_room(p) < PATH_LEAST { return }
     w, key := datagram_begin(p), key
-    if room(&w) < 1+KEY_BYTES+RECONNECT_PADDING { return }
+    if room(&w) < 1+KEY_BYTES { return }
     put_u8(&w, u8(frame))
     put_bytes(&w, key[:])
-    // The answer may go to an address not proven yet, where less than three times this may arrive.
-    if frame == .Reconnect { for _ in 0..<RECONNECT_PADDING { put_u8(&w, u8(Frame.Ping)) } }
     datagram_send(p, &w, false)
 }
 
 @(private)
-introduce :: proc(p: ^Peer, key: Key, again: bool) {
+introduce :: proc(p: ^Peer, key: Key) {
     e := p.endpoint
-    if !e.desc.coordinator || p.key == {} || key == {} || p.state != .Connected { return }
+    if !e.desc.coordinator || p.key == {} || key == {} || key == p.key || p.state != .Connected { return }
     // Each one makes this end send to two peers, and those to addresses that others chose.
     place: ^Introduction
     for &last in p.introductions {
@@ -128,31 +120,18 @@ introduce :: proc(p: ^Peer, key: Key, again: bool) {
     bucket_fill(&p.asks, e.now, ASKS_RATE, ASKS_BURST)
     if place == nil || p.asks.tokens < 1 { return }
     p.asks.tokens -= 1
-    if again {
-        // The one that has the connection knows. The same device may be here more than once.
-        place^ = {key = key, time = e.now, waits = true, again = true, from = p.from}
-        count := 0
-        for slot in e.slots {
-            q := slot.peer
-            if q == nil || q == p || q.state != .Connected || q.opened || q.key != key || count == INTRODUCTIONS { continue }
-            if count > 0 { if p.asks.tokens < 1 { break }; p.asks.tokens -= 1 }
-            if introduction_allowed(q) { introduction_send(q, p) }
-            count += 1
-        }
-        return
-    }
     // Of the connections of that key, one that asked to be introduced, as the same device may be here to look
-    // for others, and the one heard of last, as one that restarted has left its old connection behind.
-    newest: ^Peer
+    // for others, and the one heard of last, as one that restarted has left its old connection behind. Who opened
+    // a connection does not ask to be introduced to anybody, but the other end of it finds it here too.
+    target: ^Peer
     for slot in e.slots {
         q := slot.peer
-        if q == nil || q == p || q.state != .Connected || q.opened || q.key != key || !q.announces { continue }
-        if newest == nil || q.last_receive > newest.last_receive { newest = q }
+        if q == nil || q == p || q.state != .Connected || q.opened || q.key != key { continue }
+        if target == nil || q.announces && !target.announces || q.announces == target.announces && q.last_receive > target.last_receive { target = q }
     }
-    place^ = {key = key, time = e.now, waits = newest != nil, from = p.address}
-    // The same answer whether it is not here or does not agree. An address that follows takes its place.
-    introduction_send(p, nil, key)
-    if newest != nil && introduction_allowed(newest) { introduction_send(newest, p) }
+    // Who is not here and who does not agree are the same: nobody hears why.
+    place^ = {key = key, time = e.now, waits = target != nil}
+    if target != nil && introduction_allowed(target) { introduction_send(target, p, relay_pair(e, p, target)) }
 }
 
 // Who knows the key of a peer cannot keep it busy.
@@ -167,33 +146,33 @@ introduction_allowed :: proc(q: ^Peer) -> bool {
 // The peer that was asked for lets the one of this key have its addresses.
 @(private)
 agreed :: proc(p: ^Peer, key: Key) {
+    if !p.endpoint.desc.coordinator || p.state != .Connected { return }
     for slot in p.endpoint.slots {
         q := slot.peer
         if q == nil || q.state != .Connected || q.key != key { continue }
         for &asked in q.introductions {
-            if !asked.waits || asked.key != p.key || !asked.again && !p.announces { continue }
+            if !asked.waits || asked.key != p.key { continue }
             asked.waits = false
-            introduction_send(q, p, relay = relay_pair(p.endpoint, q, p), to = asked.from)
+            introduction_send(q, p, relay_pair(p.endpoint, q, p))
         }
     }
 }
 
-// Tells p where q is, which just said something, or that nobody with this key is here. If q moved, that is where
-// it says to be now: the proof is for p to ask, as for those that it advertises.
+// Tells p where q is, which just said something.
 @(private)
-introduction_send :: proc(p, q: ^Peer, absent := Key{}, relay: u64 = 0, to := Address{}) {
-    if p.counter-p.tail >= RECORD_WINDOW { return }
+introduction_send :: proc(p, q: ^Peer, relay: u64) {
+    if p.counter-p.tail >= RECORD_WINDOW || path_room(p) < PATH_LEAST { return }
     w := datagram_begin(p)
-    if room(&w) < INTRODUCTION_BYTES { return }
+    // Who asks just after it moved gets no more than three times what it sent.
+    if room(&w) < INTRODUCTION_BYTES-(ADDRESSES-q.announced.count)*ADDRESS_BYTES { return }
+    key := q.key
     put_u8(&w, u8(Frame.Introduced))
-    key, address, others := absent, Address{}, Address_List{}
-    if q != nil { key, address, others = q.key, q.from, q.announced }
     put_bytes(&w, key[:])
-    put_address(&w, address)
-    put_addresses(&w, &others)
+    put_address(&w, q.address)
+    put_addresses(&w, &q.announced)
     put_u64(&w, relay)
-    put_u32(&w, u32(p.endpoint.desc.relay.rate))
-    datagram_send(p, &w, false, to)
+    put_number(&w, u64(p.endpoint.desc.relay.rate))
+    datagram_send(p, &w, false)
 }
 
 // It counts from the coordinator that an attempt names, and from one that this end told its addresses.
@@ -205,8 +184,9 @@ introduced :: proc(p: ^Peer, r: ^Reader) -> bool {
     seen := take_address(r)
     list: Address_List
     take_addresses(r, &list) or_return
-    token, rate := take_u64(r), f64(take_u32(r))
+    token, rate := take_u64(r), f64(take_number(r))
     if r.failed { return false }
+    if p.state != .Connected { return true }
     relay := relay_address(p, token) if token != 0 && rate > 0 else Address{}
     if p.introduces { p.relay_rate = rate }
     for slot in e.slots {
@@ -214,24 +194,19 @@ introduced :: proc(p: ^Peer, r: ^Reader) -> bool {
         if q == nil || q.state != .Connecting || q.key != key || q.coordinator != peer_handle(p) { continue }
         h := q.handshake
         p.relay_rate = rate
-        if seen.kind == .None {
-            if !h.introduced { h.denied = .Absent }
-            continue
-        }
-        if h.denied == .Absent { h.denied = .None }
         first := !h.introduced
         h.introduced = true
-        // What it says now takes the place of what it said before.
-        before := h.candidates
+        // What it says now takes the place of what it said before. The same address keeps its cookie.
+        before, count := h.candidates, h.candidate_count
         h.candidate_count = h.given
         candidate_add(h, seen)
         for address in list.items[:list.count] { candidate_add(h, address) }
-        if first { h.relay_at = e.now+RELAY_AFTER }
         candidate_add(h, relay)
-        for &old in h.candidates[h.candidate_count:] { old = {} }
-        if first && h.candidates != before { h.next = e.now } // later ones wait their turn
+        for &candidate in h.candidates[h.given:h.candidate_count] {
+            for old in before[h.given:count] { if old.address == candidate.address { candidate.cookie = old.cookie } }
+        }
+        if first { h.relay_at, h.next, h.tries = e.now+RELAY_AFTER, e.now, 0 } // later ones wait their turn
     }
-    if seen.kind == .None { return true }
     connected := false
     for slot in e.slots {
         q := slot.peer
@@ -250,8 +225,9 @@ introduced :: proc(p: ^Peer, r: ^Reader) -> bool {
     // Who comes with the invitation has a key that nobody knows yet.
     if e.invitation.secret == {} && !a.check(a.data, key, nil) { return true }
     key_send(p, .Agree, key)
-    punch := [1]u8{u8(Packet.Punch)}
-    send_copy(e, seen, punch[:])
+    punch: [HEADER_BYTES]u8
+    header_write(punch[:], 0, .Punch)
+    if seen.kind != .None { send_copy(e, seen, punch[:]) }
     for address in list.items[:list.count] { if address.kind != .None { send_copy(e, address, punch[:]) } }
     return true
 }

@@ -178,7 +178,7 @@ class Pair:
         with subprocess.Popen(args, env=joining, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as pairing:
             try:
-                pairing.stdin.write(locator.lower().replace("-", "") + "\n")
+                pairing.stdin.write(f"  {locator[:2]} {locator[2:].lower()} \n")
                 pairing.stdin.flush()
                 def pending():
                     if pairing.poll() is not None:
@@ -187,7 +187,10 @@ class Pair:
                                  if r.startswith("pending\t")), None)
                 row = wait_for(pending, 15)
                 _, code, key, label, _, ticket = row.split("\t")
-                assert code in pairing.stdout.readline() and key == self.hostkey and label.endswith(":casa")
+                # The code did the checking: there is nothing to compare, and one press answers.
+                said = pairing.stdout.readline()
+                assert code == "known" and said.startswith("approve it on ") and "verification" not in said, said
+                assert key == self.hostkey and label.endswith(":casa")
                 assert "invite\t" not in output(owner, "control", "status")
                 assert not output(owner, "host", "list") and not output(joining, "host", "list")
                 rejected(owner, "control", "approve", code + "@" + ticket, "full")

@@ -11,7 +11,7 @@ Watch :: struct { tap: Tap, relayed, largest: int, readable: bool }
 watch_init :: proc(x: ^Watch, e: ^Endpoint) {
     look :: proc(data: rawptr, d: ^Datagram) -> bool {
         x := (^Watch)(data)
-        if Packet(d.bytes[0]) == .Relay { x.relayed += 1 }
+        if Packet(d.bytes[8]) == .Relay { x.relayed += 1 }
         x.largest = max(x.largest, len(d.bytes))
         x.readable ||= strings.contains(string(d.bytes), MARK)
         return true
@@ -212,10 +212,8 @@ the_relay_serves_nobody_else :: proc(t: ^testing.T) {
     ends := [2]Address{peer_from(hub, pair.ends[0]).address, peer_from(hub, pair.ends[1]).address}
     send :: proc(e: ^Endpoint, token: u64, from: Address, inner: Packet) {
         bytes: [100]u8
-        w := Writer{buffer = bytes[:]}
-        put_u8(&w, u8(Packet.Relay))
-        put_u64(&w, token)
-        put_u8(&w, u8(inner))
+        header_write(bytes[:], token, .Relay)
+        header_write(bytes[RELAY_HEADER:], 5, inner)
         packet_receive(e, bytes[:], from)
     }
     was := hub.stats.relayed

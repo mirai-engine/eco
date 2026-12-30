@@ -61,9 +61,9 @@ serve :: proc(udp: ^tp.Udp, e: ^tp.Endpoint) {
                 add(&delays[0 if now-first < START else 1], now-at)
             case .Stream:
                 for {
-                    n, _ := tp.stream_read(e, event.stream, buffer) or_break
-                    if n == 0 { break }
-                    bytes[0 if now-first < START else 1] += n
+                    message, ok, _, err := tp.stream_read_message(e, event.stream, buffer)
+                    if !ok || err != nil { break }
+                    bytes[0 if now-first < START else 1] += len(message)
                 }
             case .Disconnected:
                 all := f64(bytes[0]+bytes[1])/(now-first)/1e6
@@ -79,7 +79,7 @@ serve :: proc(udp: ^tp.Udp, e: ^tp.Endpoint) {
 
 send :: proc(udp: ^tp.Udp, e: ^tp.Endpoint, key: tp.Key, address: tp.Address, length: f64) {
     c, _ := tp.endpoint_connect(e, {peer = key, addresses = {address}})
-    chunk := make([]u8, 256 << 10)
+    chunk := make([]u8, 16 << 10)
     bulk: tp.Stream
     first, next := 0.0, 0.0
     left := false
@@ -97,7 +97,7 @@ send :: proc(udp: ^tp.Udp, e: ^tp.Endpoint, key: tp.Key, address: tp.Address, le
         }
         wait := tp.endpoint_due(e)
         if !left && first > 0 {
-            for { if n, _ := tp.stream_write(e, bulk, chunk); n < len(chunk) { break } }
+            for tp.stream_send_message(e, bulk, chunk) == nil {}
             now := seconds()
             if now >= next {
                 next += 0.016

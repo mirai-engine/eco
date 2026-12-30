@@ -69,37 +69,30 @@ memory_goes_back_without_the_bytes_of_the_application :: proc(t: ^testing.T) {
     testing.expect_value(t, s.found, 0)
 }
 
-// A peer leaves so many gaps and names so many chunks in a datagram, and no more.
+// A peer leaves so many gaps, and no more.
 @(test)
-what_a_datagram_holds_has_limits :: proc(t: ^testing.T) {
+the_gaps_of_a_connection_have_a_limit :: proc(t: ^testing.T) {
     w: World
     world_init(&w, 2)
     defer world_destroy(&w)
     server := w.endpoints[0]
-    // Single bytes, every other one.
+    // Single bytes of a message, every other one.
     send :: proc(server: ^Endpoint, p: ^Peer, last, count: int) {
         bytes, out: [PACKET_BYTES]u8
         w := Writer{buffer = bytes[:]}
         for i in 0..<count {
             put_u8(&w, u8(Frame.Chunk))
-            put_number(&w, 0)
-            put_number(&w, u64(last-2*i))
-            put_u16(&w, 1)
+            for value in ([]int{0, 0, 30_000, last-2*i, 1}) { put_number(&w, u64(value)) }
             put_u8(&w, 7)
         }
         forge(server, out[:hostile_datagram(p, out[:], bytes[:w.used])], address_memory(1))
     }
     a, b, _ := world_connect(t, &w)
     p, q := peer_from(w.endpoints[1], a), peer_from(server, b)
-    for i in 1..=GAPS_MOST/CHUNKS_MOST { send(server, p, 2*i*CHUNKS_MOST+1, CHUNKS_MOST) }
-    testing.expect(t, q.state == .Connected && q.gaps == GAPS_MOST)
-    send(server, p, 2*(GAPS_MOST+1)+1, 1)
-    testing.expect_value(t, q.state, Peer_State.Ended)
-
-    a, b, _ = world_connect(t, &w)
-    p, q = peer_from(w.endpoints[1], a), peer_from(server, b)
-    send(server, p, 2*CHUNKS_MOST+1, CHUNKS_MOST)
-    testing.expect_value(t, q.state, Peer_State.Connected)
-    send(server, p, 2*CHUNKS_MOST+3, CHUNKS_MOST+1)
+    // The head of the message is one.
+    send(server, p, 2*CHUNKS_MOST-1, CHUNKS_MOST-1)
+    for i in 2..=GAPS_MOST/CHUNKS_MOST { send(server, p, 2*i*CHUNKS_MOST-1, CHUNKS_MOST) }
+    testing.expectf(t, q.state == .Connected && q.gaps == GAPS_MOST, "%d", q.gaps)
+    send(server, p, 2*GAPS_MOST+1, 1)
     testing.expect_value(t, q.state, Peer_State.Ended)
 }

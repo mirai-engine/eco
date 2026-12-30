@@ -29,7 +29,7 @@ Relay_Config :: struct {
 
 RELAY_FILE_MAX :: 256 << 10
 RELAY_GRACE :: 3*time.Second // for a direct path to come back before a call is refused that was there before
-RELAY_CODE :: 1 // of a stream that ended for this
+RELAY_CODE :: 16 // of a stream that ended for this
 RELAY_REFUSED :: "no direct path to that computer: through the coordinator Eco carries commands, terminals, jobs and files up to 256 KiB, " +
                  "and no larger files or tunnels"
 RELAY_SCREEN :: "no direct path to that computer, and the coordinator does not carry its screen"
@@ -259,7 +259,7 @@ Registration :: struct {
     connected: bool,
     tried: time.Tick,
     mapping: Mapping,
-    published: Invite_Code,
+    published: Invite_Tag,
     announced: time.Tick,
     admitted: [dynamic]byte, // what publish_admissions said last
     admitted_at, scanned: time.Tick,

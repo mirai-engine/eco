@@ -66,9 +66,8 @@ in [One shared folder](#one-shared-folder).
 ## Permissions
 
 Start both managed servers. On the project computer select **Pair → Create code**.
-On the agent computer open **Pair**, type the eight characters and choose **Pair**. Compare the
-verification digits on both screens before selecting **Pair** on the project
-computer. You can also pair by IP address. For these examples, `casa` is the agent computer's alias on the project
+On the agent computer open **Pair**, type the eight characters and choose **Pair**. Then select **Pair** on the project
+computer. You can also pair by IP address, and then compare the digits on both screens first. For these examples, `casa` is the agent computer's alias on the project
 computer. `mac` is the project computer's alias on the agent computer. Substitute the actual
 aliases. With `--share`, both directions must use the saved server keys and pins. Check the two
 `whoami` outputs. Each `identity` must equal the other computer's `peer`.

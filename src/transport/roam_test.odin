@@ -149,9 +149,9 @@ an_idle_connection_follows_a_change_of_network :: proc(t: ^testing.T) {
     }
 }
 
-// Who asks for a peer it has no connection with, and that does not know it, learns nothing.
+// Who asks for a peer that does not know it learns nothing.
 @(test)
-a_reconnect_tells_a_stranger_nothing :: proc(t: ^testing.T) {
+an_introduction_tells_a_stranger_nothing :: proc(t: ^testing.T) {
     w: World
     world_init(&w, 3, {coordinator = true})
     defer world_destroy(&w)
@@ -165,7 +165,7 @@ a_reconnect_tells_a_stranger_nothing :: proc(t: ^testing.T) {
     spent_tap(&tap, &spent, w.endpoints[1])
     told: Spent
     spent_tap(&back, &told, w.endpoints[0])
-    key_send(peer_from(w.endpoints[2], b), .Reconnect, w.keys[1].public)
+    key_send(peer_from(w.endpoints[2], b), .Introduce, w.keys[1].public)
     for _ in 0..<300 { world_step(&w) }
     testing.expect_value(t, spent.there, 0)
     testing.expect(t, w.peer == w.keys[2].public, "it was asked about the stranger")

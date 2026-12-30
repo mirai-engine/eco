@@ -91,8 +91,7 @@ view_reason :: proc(reason, host: string, shown: bool) -> (heading, detail: stri
     switch {
     case has(reason, RELAY_SCREEN):
         return say("No direct connection to %s", name), "The coordinator does not carry video.\nAnother network on either side may work."
-    case has(reason, "another version of Eco"): return say("%s has another version of Eco", name), "Update both computers."
-    case has(reason, "no authenticated direct path"): return say("Cannot reach %s", name), "It may be off or offline, or Eco is not running there."
+    case has(reason, "no authenticated direct path"): return say("Cannot reach %s", name), "It may be off or offline, or not running this version of Eco, or it does not allow this computer."
     case has(reason, "no answer from the other computer"): return say("Lost the connection to %s", name), ""
     case has(reason, "ended the session") || shown && (has(reason, "access changed") || has(reason, "to watch the screen")): return say("%s ended the session", name), ""
     case has(reason, "does not allow this device") || has(reason, "to watch the screen"): return say("%s does not allow this computer", name), "Ask for access in Eco."

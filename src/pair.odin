@@ -17,9 +17,12 @@ import tp "transport"
 
 // Pairing runs Noise XX because neither side knows the other's static key yet. The initiator
 // commits to its static key and a fresh nonce N_I in the first message and opens the commitment
-// only in the third, after the responder has revealed its own nonce N_R. The verification code
-// hashes both ephemeral and static keys and both nonces, and nothing either side can choose
-// after seeing the other's nonce, so a machine in the middle that runs one handshake with each
+// only in the third, after the responder has revealed its own nonce N_R.
+//
+// Between two that share an invitation code the handshake also takes the key that CPace makes of it, so who completes
+// it knows the code, and the owner only says yes. By address alone nothing proves who the other end is, and the two
+// show a verification code. It hashes both ephemeral and static keys and both nonces, and nothing either side can
+// choose after seeing the other's nonce, so a machine in the middle that runs one handshake with each
 // side matches the two codes with probability 10^-8 per attempt instead of grinding a label.
 //
 // The transport needs the key of the other end beforehand, so these packets are Eco's own. They come to the
@@ -44,8 +47,11 @@ PAIR_HANDSHAKE :: 5*time.Second
 PAIR_LINGER :: 10*time.Second
 PAIR_FAILURES :: 5
 PAIR_COOLDOWN :: 10*time.Minute
+PAIR_KNOWN :: "known" // in place of the digits, of a computer that has the code
+PAIR_WAITS :: "approve it on " // what join says, and the name of the other computer
 
-Packet_Kind :: enum u8 { Pair = 1, Pair_Reply, Find_Code, Found_Code, Code_Pair }
+// 3 to 5 were the search by a hash of the code, which could be guessed offline.
+Packet_Kind :: enum u8 { Pair = 1, Pair_Reply, Find_Code = 6, Found_Code, Code_Pair }
 
 Record :: struct {
     kind: Packet_Kind,
@@ -65,7 +71,7 @@ parse_header :: proc(data: []byte) -> (Record, bool) {
        data[5] | data[6] | data[7] != 0 { return {}, false }
     kind := Packet_Kind(data[4])
     id, nonce := get_u64(data[8:]), get_u64(data[16:])
-    return {kind, id, nonce}, kind >= .Pair && kind <= .Code_Pair && id != 0
+    return {kind, id, nonce}, (kind == .Pair || kind == .Pair_Reply || kind >= .Find_Code && kind <= .Code_Pair) && id != 0
 }
 
 Pair_Status :: enum u8 { Pending, Approved, Denied, Both }
@@ -90,7 +96,7 @@ Pairing :: struct {
     reply_len, final_len, label_len, name_len, title_len, failures: int,
     client: [32]byte,
     label, name: [PAIR_LABEL_MAX]byte,
-    code: [9]byte,
+    code: [9]byte, // that both show, or none when it came with an invitation
     title: [32]byte,
     started, resolved, locked: time.Tick,
     active, completed: bool,
@@ -224,15 +230,17 @@ when ODIN_OS != .Linux {
 // Linux servers have no common desktop to ask in, so the operator answers in the server's
 // terminal; Windows and macOS show a dialog in the operator's session.
 start_pair_approval :: proc(p: ^Pairing) -> bool {
-    fmt.printfln("eco: pairing request from %s at %v with code %s%s", string(p.label[:p.label_len]),
-                 net.endpoint_to_string(p.address, context.temp_allocator), string(p.code[:]),
+    shown := "which has the code made here" if p.invited else fmt.tprintf("with code %s", string(p.code[:]))
+    fmt.printfln("eco: pairing request from %s at %v %s%s", string(p.label[:p.label_len]),
+                 net.endpoint_to_string(p.address, context.temp_allocator), shown,
                  ". Approve? [y/n]" when ODIN_OS == .Linux else "")
     when ODIN_OS == .Linux {
         return true
     } else {
-        text := fmt.tprintf("%s at %s wants to pair with this computer and run commands as you.\n\nCode: %s\n\nApprove only if the other screen shows the same code.",
-                            string(p.label[:p.label_len]), net.endpoint_to_string(p.address, context.temp_allocator),
-                            string(p.code[:]))
+        check := "It has the code that this computer made." if p.invited else
+                 fmt.tprintf("Code: %s\n\nApprove only if the other screen shows the same code.", string(p.code[:]))
+        text := fmt.tprintf("%s at %s wants to pair with this computer and run commands as you.\n\n%s",
+                            string(p.label[:p.label_len]), net.endpoint_to_string(p.address, context.temp_allocator), check)
         prompt := new(Pair_Prompt)
         if prompt == nil { return false }
         prompt.pairing, prompt.serial = p, p.serial
@@ -308,16 +316,17 @@ receive_pairing :: proc(server: ^Server, udp: net.UDP_Socket, packet: []byte, fr
     if !ok { return }
     local := udp == server.network.udp.socket
     #partial switch header.kind {
-    case .Find_Code: if local { lan_invite(server, packet, header, from) }
+    case .Find_Code: receive_find(server, udp, packet, header, from, local)
     case .Pair:
         if local { receive_pair(server, udp, packet, header, from) }
     case .Code_Pair:
+        // One that began goes on after the code is used, to its end.
         p := server.pairing
-        // After consuming the code only the original final packet may
-        // retrieve the pending or resolved decision.
-        retry := p.active && p.invited && p.completed && header.nonce == 1 &&
-                 p.id == header.id && udp == p.socket && same_endpoint(p.remote, from)
-        if retry || invite_route(&server.invite, header.id, from, !local, registration_address(server)) { receive_pair(server, udp, packet, header, from) }
+        begun := p.active && p.invited && p.id == header.id && udp == p.socket && same_endpoint(p.remote, from) &&
+                 (header.nonce != 0 || string(packet) == string(p.first[:]))
+        if begun || header.nonce == 0 && invite_route(&server.invite, header.id, from, !local, registration_address(server)) {
+            receive_pair(server, udp, packet, header, from)
+        }
     }
 }
 
@@ -341,7 +350,9 @@ receive_pair :: proc(server: ^Server, udp: net.UDP_Socket, packet: []byte, heade
             p.failures = 0
         }
         reset_pairing(p)
-        if noise.handshake_init(&p.handshake, false, packet[:16], &server.own, nil, PAIR_SUITE) != .Ok ||
+        started := noise.handshake_init(&p.handshake, false, packet[:16], &server.own, nil, PAIR_SUITE) == .Ok
+        if started && header.kind == .Code_Pair { pair_bind(&p.handshake, server.invite.key[:], packet[:16]) }
+        if !started ||
            !pair_read_first(&p.handshake, packet[HEADER_SIZE:], &p.commit) {
             reset_pairing(p)
             return
@@ -357,7 +368,7 @@ receive_pair :: proc(server: ^Server, udp: net.UDP_Socket, packet: []byte, heade
         p.reply_len = HEADER_SIZE+len(reply)
         p.id, p.remote, p.address, p.started, p.active = header.id, from, from, time.tick_now(), true
         p.socket, p.invited = udp, header.kind == .Code_Pair
-        if p.invited { p.invite_started, p.address = server.invite.started, server.invite.from }
+        if p.invited { p.invite_started, p.address = server.invite.started, server.invite.guest.from if server.invite.wan else from }
         _, _ = net.send_udp(udp, p.reply[:p.reply_len], from)
         return
     }
@@ -381,9 +392,7 @@ receive_pair :: proc(server: ^Server, udp: net.UDP_Socket, packet: []byte, heade
     ecdh.public_key_bytes(&p.handshake.rs, p.client[:])
     if p.invited {
         v := &server.invite
-        claim := p.client if v.wan else invite_identity(p.client, p.id)
-        matched := v.started == p.invite_started && v.peer == claim && invite_live(v) &&
-                   return_port(string(p.label[:label_len])) != 0
+        matched := v.started == p.invite_started && invite_live(v) && return_port(string(p.label[:label_len])) != 0
         server.invite = {}
         if !matched {
             noise.handshake_reset(&p.handshake)
@@ -399,11 +408,11 @@ receive_pair :: proc(server: ^Server, udp: net.UDP_Socket, packet: []byte, heade
         send_pair_status(udp, p)
         return
     }
-    p.code = pair_session_code(&p.handshake, n_i[:], p.nonce[:])
+    p.code = pair_session_code(&p.handshake, n_i[:], p.nonce[:]) if !p.invited else {}
     noise.handshake_reset(&p.handshake)
     p.label_len = label_len
     sync.atomic_store(&p.serial, p.serial+1)
-    p.title_len = len(fmt.bprintf(p.title[:], "eco pairing %s", string(p.code[:])))
+    p.title_len = len(fmt.bprintf(p.title[:], "eco pairing %s", string(p.code[:]) if !p.invited else hex_key(p.client)[:8]))
     if !server.controlled && !start_pair_approval(p) { p.status, p.resolved = .Denied, time.tick_now() }
     send_pair_status(udp, p)
 }
@@ -502,7 +511,7 @@ remember_guest :: proc(key: [32]byte, label: string) -> bool {
     return save_policy(path,&policy) && trust_put(clients,trust_entry(key[:],label),false)
 }
 
-pair_client :: proc(address: string, name: string, port := 0, invite: Invite_Code = {}, lan := net.Endpoint{}) -> int {
+pair_client :: proc(address: string, name: string, port := 0, invite: Invite_Code = {}, lan := net.Endpoint{}, lan_port := 0) -> int {
     address := address
     name := name
     endpoint, ok := net.parse_endpoint(address)
@@ -530,21 +539,22 @@ pair_client :: proc(address: string, name: string, port := 0, invite: Invite_Cod
     sid: [8]byte
     random_bytes(sid[:])
     id := get_u64(sid[:]) | 1
-    expected: [32]byte
     path, by_hub: net.Endpoint // the way that brought an answer, and the one through the coordinator
+    found: Found_Peer
+    defer crypto.zero_explicit(&found, size_of(found))
     kind := Packet_Kind.Pair
     if invite != {} {
         kind = .Code_Pair
-        own_key: [32]byte
-        ecdh.private_key_public_bytes(&own, own_key[:])
-        endpoint, expected = find_lan_invite(udp, udp_fd, lan, own_key, id, invite)
-        if endpoint.port == 0 { endpoint, expected, by_hub = find_wan_invite(&shared, udp_fd, lan, identity, id, invite) }
-        if endpoint.port == 0 || expected == own_key {
+        ok = false
+        found, ok = find_lan_invite(udp, udp_fd, lan, lan_port, id, invite)
+        if !ok { found, ok = find_wan_invite(&shared, udp_fd, lan, identity, id, invite) }
+        if !ok || found.key == identity.public {
             return error_exit("code not found or expired, or one of the computers is offline")
         }
-        saved := endpoint if by_hub.port == 0 else free_address({endpoint}, expected)
+        endpoint, by_hub = found.at, found.hub
+        saved := endpoint if by_hub.port == 0 else free_address({endpoint}, found.key)
         address = net.endpoint_to_string(saved, context.temp_allocator)
-        if pin := client_peer(address); pin != "" && pin != hex_key(expected) {
+        if pin := client_peer(address); pin != "" && pin != hex_key(found.key) {
             return error_exit("this address already belongs to a different paired computer")
         }
     }
@@ -557,6 +567,7 @@ pair_client :: proc(address: string, name: string, port := 0, invite: Invite_Cod
     if noise.handshake_init(&handshake, true, first[:16], &own, nil, PAIR_SUITE) != .Ok {
         return error_exit("cannot start pairing")
     }
+    if invite != {} { pair_bind(&handshake, found.secret[:], first[:16]) }
     if _, written := pair_write_first(&handshake, n_i[:], first[HEADER_SIZE:]); !written {
         return error_exit("cannot start pairing")
     }
@@ -598,7 +609,7 @@ pair_client :: proc(address: string, name: string, port := 0, invite: Invite_Cod
     code := pair_session_code(&handshake, n_i[:], n_r[:])
     server_key: [32]byte
     ecdh.public_key_bytes(&handshake.rs, server_key[:])
-    if invite != {} && expected != server_key { return error_exit("invitation identity changed") }
+    if invite != {} && found.key != server_key { return error_exit("invitation identity changed") }
     if invite != {} && name == "" {
         hosts, valid := load_hosts(fmt.tprintf("%s/hosts.conf", eco_home()))
         if !valid { return error_exit("cannot read computer names") }
@@ -606,8 +617,12 @@ pair_client :: proc(address: string, name: string, port := 0, invite: Invite_Cod
         name, unique = new_host_name(hosts[:], string(server_name[:server_name_len]), server_key)
         if !unique { return error_exit("choose a new computer name") }
     }
-    fmt.printfln("verification code %s from %s; approve it on the server if it shows the same code",
-                 string(code[:]), string(server_name[:server_name_len]))
+    // Who is there knows the code, so there is nothing to compare.
+    if invite != {} { fmt.printfln("%s%s", PAIR_WAITS, string(server_name[:server_name_len])) }
+    else {
+        fmt.printfln("verification code %s from %s; approve it on the server if it shows the same code",
+                     string(code[:]), string(server_name[:server_name_len]))
+    }
 
     last: u64
     retry = {}

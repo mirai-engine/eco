@@ -1,28 +1,43 @@
 package eco
 
 import "core:c"
+import "core:crypto"
+import "core:crypto/argon2id"
 import "core:fmt"
 import "core:net"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:time"
 import tp "transport"
 
-// A code locates an invitation. It is never a credential. The normal pairing
-// handshake and owner verification still take place directly between devices.
+// Eight characters that the owner reads to who joins. The two computers prove to each other that they know them with
+// CPace, in pace.odin, so what the owner approves is who typed them and nobody in between. Nothing on the way learns
+// the code. A coordinator, which has to tell whose it is, only gets invite_tag.
 Invite_Code :: [8]byte
 INVITE_SYMBOLS :: "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 #assert(len(INVITE_SYMBOLS) == 32)
 INVITE_LIFE :: 5*time.Minute
-INVITE_MATCH :: 10*time.Second
+INVITE_MATCH :: 10*time.Second // for who the coordinator named to come
+INVITE_FIND :: 2*time.Second // in which one search, right or wrong, has the code for itself
+INVITE_SEARCH :: 2500*time.Millisecond // on this network, longer than a wrong search takes the code
+NEXUS_PORT :: 47000 // where Nexus OS listens
+Invite_Tag :: [16]byte
 
 Invitation :: struct {
     code: Invite_Code,
-    started, matched: time.Tick,
+    started: time.Tick,
+    tag: Invite_Tag,
+    // Who asked the coordinator for the tag, and may search from outside.
+    guest: struct { sid: u64, from: net.Endpoint, at: time.Tick },
+    // The last search, its answer, and the key that who made it has too if its code was right.
     sid: u64,
-    peer: [32]byte,
     from: net.Endpoint,
-    wan: bool, // it was found through the coordinator, and not on this network
+    wan: bool, // it came from outside this network
+    matched: time.Tick,
+    find: [FIND_SIZE]byte,
+    found: [FOUND_SIZE]byte,
+    key: [32]byte,
 }
 
 new_invite :: proc() -> Invitation {
@@ -38,19 +53,27 @@ invite_text :: proc(code: Invite_Code) -> string {
     return fmt.tprintf("%s-%s", string(code[:4]), string(code[4:]))
 }
 
+// As a person writes it: in any case, with spaces and hyphens anywhere.
 parse_invite :: proc(input: string) -> (code: Invite_Code, ok: bool) {
-    s := strings.trim_space(input)
-    if len(s) != 8 && (len(s) != 9 || s[4] != '-') { return }
     j := 0
-    for b, i in transmute([]byte)s {
-        if len(s) == 9 && i == 4 { continue }
-        ch := b
-        if ch >= 'a' && ch <= 'z' { ch -= 'a'-'A' }
-        if strings.index_byte(INVITE_SYMBOLS, ch) < 0 { return {}, false }
+    for b in transmute([]byte)strings.trim_space(input) {
+        if b == ' ' || b == '-' { continue }
+        ch := b-('a'-'A') if b >= 'a' && b <= 'z' else b
+        if j == len(code) || strings.index_byte(INVITE_SYMBOLS, ch) < 0 { return {}, false }
         code[j] = ch
         j += 1
     }
-    return code, true
+    return code, j == len(code)
+}
+
+// By what a coordinator knows a code, which it must not learn: it could stand between the two. It takes a while to
+// compute, and for every code there is a few thousand years of a processor core, where one is good for five minutes. The key of the
+// coordinator is in it, so nobody has them all from before for another one.
+invite_tag :: proc(code: Invite_Code, coordinator: tp.Key) -> (tag: Invite_Tag, ok: bool) {
+    code, salt := code, scope_key(fmt.tprintf("eco-invite-tag-v2\t%s", hex_key(coordinator)))
+    work := argon2id.Parameters{memory_size = 64 << 10, passes = 2, parallelism = 1}
+    ok = argon2id.derive(&work, code[:], salt[:], tag[:]) == nil
+    return
 }
 
 invite_live :: proc(v: ^Invitation) -> bool {
@@ -77,7 +100,12 @@ invite_control :: proc(s: ^Server, action: string) -> string {
         return "error\tpairing already in progress\n"
     }
     if invite_live(&s.invite) { return "error\tcancel the current code first\n" }
-    s.invite = new_invite()
+    v := new_invite()
+    if s.relayed {
+        tagged: bool
+        if v.tag, tagged = invite_tag(v.code, s.internet.config.key); !tagged { return "error\tout of memory\n" }
+    }
+    s.invite = v
     return "ok\n"
 }
 
@@ -110,11 +138,11 @@ join_cli :: proc(args: []string) -> int {
     if !loaded { return error_exit("cannot read hosts") }
     for h in hosts { if h.name == alias { return error_exit("choose a new computer name") } }
     if env("ECO_PEER") != "" { return error_exit("clear ECO_PEER before pairing") }
-    lan_port := local.port
+    chosen := 0
     if len(args) == 3 {
         n, valid := decimal_seconds(args[2])
         if !valid || n == 0 || n > 65535 { return error_exit("invalid LAN port") }
-        lan_port = int(n)
+        chosen = int(n)
     }
     path := fmt.tprintf("%s/server.key", home)
     if os.set_env("ECO_KEY", path) != nil { return error_exit("cannot select server key") }
@@ -129,91 +157,121 @@ join_cli :: proc(args: []string) -> int {
     }
     code, valid := parse_invite(string(buffer[:used]))
     if !valid { return error_exit("expected an eight-character Eco invitation code") }
-    port := local.port
-    local.port = lan_port
-    return pair_client(addr, alias, port, code, local)
+    return pair_client(addr, alias, local.port, code, local, chosen)
 }
 
-// Only one candidate may use the invitation during the short handshake window.
-match_invite :: proc(v: ^Invitation, sid: u64, peer: [32]byte, from: net.Endpoint, wan: bool) -> bool {
-    if !invite_live(v) || sid == 0 || peer == {} || !relay_unicast(from) { return false }
-    if v.matched != {} && time.tick_since(v.matched) < INVITE_MATCH {
-        return sid == v.sid && v.peer == peer && v.wan == wan && same_endpoint(v.from, from)
+// Whether the coordinator said who has this session, and that it comes from here or by way of it.
+invite_expected :: proc(v: ^Invitation, sid: u64, from, hub: net.Endpoint) -> bool {
+    return v.guest.at != {} && time.tick_since(v.guest.at) < INVITE_MATCH && v.guest.sid == sid &&
+           (same_endpoint(v.guest.from, from) || hub.port != 0 && same_endpoint(hub, from))
+}
+
+// The answer to a search, or none. What came first has the code for a moment, and only its copies are answered: that
+// is how often somebody without the code may guess.
+invite_answer :: proc(v: ^Invitation, own: [32]byte, packet: []byte, h: Record, from: net.Endpoint, wan: bool, hub := net.Endpoint{}) -> []byte {
+    if !invite_live(v) || len(packet) != FIND_SIZE || h.nonce != 0 || !relay_unicast(from) || wan && !invite_expected(v, h.id, from, hub) { return nil }
+    if v.matched != {} && time.tick_since(v.matched) < INVITE_FIND {
+        copied := v.wan == wan && (wan || same_endpoint(v.from, from)) && string(packet) == string(v.find[:])
+        return v.found[:] if copied else nil
     }
-    v.sid, v.peer, v.from, v.wan, v.matched = sid, peer, from, wan, time.tick_now()
-    return true
+    scalar: [32]byte
+    defer crypto.zero_explicit(&scalar, size_of(scalar))
+    random_bytes(scalar[:])
+    found, key, ok := found_write(packet, v.code, own, &scalar)
+    if !ok { return nil }
+    copy(v.find[:], packet)
+    v.found, v.key, v.sid, v.from, v.wan, v.matched = found, key, h.id, from, wan, time.tick_now()
+    return v.found[:]
 }
 
-// hub is where the coordinator is, by way of which it may come too.
+// Whether a pairing may start with the key of the last search.
 invite_route :: proc(v: ^Invitation, sid: u64, from: net.Endpoint, wan: bool, hub := net.Endpoint{}) -> bool {
-    return invite_live(v) && v.matched != {} && time.tick_since(v.matched) < INVITE_MATCH &&
-           v.sid == sid && v.wan == wan && (same_endpoint(v.from, from) || wan && hub.port != 0 && same_endpoint(hub, from))
+    return invite_live(v) && v.matched != {} && time.tick_since(v.matched) < INVITE_FIND && v.sid == sid && v.wan == wan &&
+           (invite_expected(v, sid, from, hub) if wan else same_endpoint(v.from, from))
 }
 
-// The LAN probe contains a session-specific lookup tag, never the printed
-// string. Only a matching local listener responds, with an equal-size packet.
-invite_probe :: proc(code: Invite_Code, sid: u64, key: [32]byte) -> [32]byte {
-    code := code
-    return scope_key(fmt.tprintf("eco-invite-lan-v1\t%s\t%d\t%s", string(code[:]), sid, hex_key(key)))
-}
-
-invite_identity :: proc(key: [32]byte, sid: u64) -> [32]byte {
-    return scope_key(fmt.tprintf("eco-invite-id-v1\t%s\t%d", hex_key(key), sid))
-}
-
-lan_invite :: proc(s: ^Server, packet: []byte, h: Record, from: net.Endpoint) {
-    v := &s.invite
-    if !invite_live(v) || len(packet) != HEADER_SIZE+64 || h.nonce != 0 ||
-       (!net.is_private_use(from.address) && !net.is_loopback(from.address)) || env("ECO_LAN") == "0" { return }
-    key, own: [32]byte
-    copy(key[:], packet[HEADER_SIZE:])
-    own = s.identity.public
-    tag := invite_probe(v.code, h.id, key)
-    if invite_identity(own, h.id) == key || string(tag[:]) != string(packet[HEADER_SIZE+32:]) ||
-       !match_invite(v, h.id, key, from, false) { return }
-    write_header(packet, .Found_Code, h.id, 0)
-    copy(packet[HEADER_SIZE:], own[:])
-    response := invite_probe(v.code, h.id, invite_identity(own, h.id))
-    copy(packet[HEADER_SIZE+32:], response[:])
-    _, _ = net.send_udp(s.network.udp.socket, packet, from)
-}
-
-find_lan_invite :: proc(udp: net.UDP_Socket, fd: c.int, lan: net.Endpoint,
-                        key: [32]byte, sid: u64, code: Invite_Code) -> (net.Endpoint, [32]byte) {
-    if env("ECO_LAN") == "0" { return {}, {} }
-    loopback := net.is_loopback(lan.address)
-    destination := lan
-    if !loopback {
-        if net.set_option(udp, .Broadcast, true) != nil { return {}, {} }
-        destination.address = net.IP4_Address{255, 255, 255, 255}
+receive_find :: proc(s: ^Server, udp: net.UDP_Socket, packet: []byte, h: Record, from: net.Endpoint, local: bool) {
+    if local && (!net.is_private_use(from.address) && !net.is_loopback(from.address) || env("ECO_LAN") == "0") { return }
+    p := s.pairing
+    if p.active && p.invited && (!p.completed || pair_pending(p)) { return }
+    if found := invite_answer(&s.invite, s.identity.public, packet, h, from, !local, registration_address(s)); found != nil {
+        _, _ = net.send_udp(udp, found, from)
     }
-    packet: [HEADER_SIZE+64]byte
-    write_header(packet[:], .Find_Code, sid, 0)
-    identity := invite_identity(key,sid)
-    copy(packet[HEADER_SIZE:], identity[:])
-    tag := invite_probe(code, sid, identity)
-    copy(packet[HEADER_SIZE+32:], tag[:])
-    start := time.tick_now()
+}
+
+// The address that reaches all of the network of each interface that is up. A router, or a computer with several
+// networks, sends to 255.255.255.255 by one of them alone.
+subnet_broadcasts :: proc() -> []net.IP4_Address {
+    context.allocator = context.temp_allocator
+    interfaces, err := net.enumerate_interfaces()
+    if err != nil { return nil }
+    return interface_broadcasts(interfaces)
+}
+
+interface_broadcasts :: proc(interfaces: []net.Network_Interface) -> []net.IP4_Address {
+    out := make([dynamic]net.IP4_Address, context.temp_allocator)
+    for i in interfaces {
+        if i.link.state != {} && .Up not_in i.link.state || .Loopback in i.link.state { continue }
+        for lease in i.unicast {
+            ip := lease.address.(net.IP4_Address) or_continue
+            if net.is_loopback(ip) { continue }
+            length := net.length_from_netmask(lease.netmask) or_continue
+            all := net.broadcast_address(net.IP4_Prefix{ip, u8(length)}) or_continue
+            if !slice.contains(out[:], all) { append(&out, all) }
+        }
+    }
+    return out[:]
+}
+
+// Where a search goes. Without a port of the owner's choice, also where Nexus OS listens.
+search_targets :: proc(lan: net.Endpoint, chosen: int, broadcasts: []net.IP4_Address) -> []net.Endpoint {
+    out := make([dynamic]net.Endpoint, context.temp_allocator)
+    ports := [2]int{chosen if chosen != 0 else lan.port, NEXUS_PORT}
+    for port, i in ports {
+        if i > 0 && (chosen != 0 || port == ports[0]) { continue }
+        if net.is_loopback(lan.address) { append(&out, net.Endpoint{lan.address, port}); continue }
+        append(&out, net.Endpoint{net.IP4_Address{255, 255, 255, 255}, port})
+        for all in broadcasts { append(&out, net.Endpoint{all, port}) }
+    }
+    return out[:]
+}
+
+// What somebody that knows the code is found with: its address, its key, and the key of the exchange.
+Found_Peer :: struct {
+    at, hub: net.Endpoint, // hub: where the coordinator answers, which passes the pairing on too
+    key, secret: [32]byte,
+}
+
+// Asks all of these until who knows the code answers. hub is one of them.
+search :: proc(udp: net.UDP_Socket, fd: c.int, targets: []net.Endpoint, hub: net.Endpoint, sid: u64, code: Invite_Code, wait: time.Duration) -> (found: Found_Peer, ok: bool) {
+    salt, scalar: [32]byte
+    defer crypto.zero_explicit(&scalar, size_of(scalar))
+    random_bytes(salt[:])
+    random_bytes(scalar[:])
+    find := find_write(code, sid, &salt, &scalar)
     sent: time.Tick
-    for time.tick_since(start) < 1200*time.Millisecond && eco_stopping() == 0 {
-        if sent == {} || time.tick_since(sent) >= 350*time.Millisecond {
-            _, _ = net.send_udp(udp, packet[:], destination)
+    for start := time.tick_now(); time.tick_since(start) < wait && eco_stopping() == 0; {
+        if sent == {} || time.tick_since(sent) >= 250*time.Millisecond {
+            for to in targets { _, _ = net.send_udp(udp, find[:], to) }
             sent = time.tick_now()
         }
         if eco_wait(fd, 100) == 0 { continue }
-        buf: [len(packet)+1]byte
-        n, from, e := net.recv_udp(udp, buf[:])
-        if e != nil || n != len(packet) || from.port != destination.port ||
-           (!net.is_private_use(from.address) && !net.is_loopback(from.address)) { continue }
-        h, valid := parse_header(buf[:n])
-        if !valid || h.kind != .Found_Code || h.id != sid || h.nonce != 0 { continue }
-        peer: [32]byte
-        copy(peer[:], buf[HEADER_SIZE:])
-        response := invite_probe(code, sid, invite_identity(peer, sid))
-        if string(buf[HEADER_SIZE+32:n]) != string(response[:]) { continue }
-        if peer != {} && peer != key { return from, peer }
+        packet: [FOUND_SIZE+1]byte
+        n, from, e := net.recv_udp(udp, packet[:])
+        if e != nil { continue }
+        expected := false
+        for to in targets {
+            expected ||= from.port == to.port && (same_endpoint(from, to) || hub.port == 0 && (net.is_private_use(from.address) || net.is_loopback(from.address)))
+        }
+        if !expected { continue }
+        if peer, secret, read := found_read(packet[:n], find[:], &scalar); read { return {at = from, hub = hub, key = peer, secret = secret}, true }
     }
-    return {}, {}
+    return
+}
+
+find_lan_invite :: proc(udp: net.UDP_Socket, fd: c.int, lan: net.Endpoint, chosen: int, sid: u64, code: Invite_Code) -> (Found_Peer, bool) {
+    if env("ECO_LAN") == "0" || !net.is_loopback(lan.address) && net.set_option(udp, .Broadcast, true) != nil { return {}, false }
+    return search(udp, fd, search_targets(lan, chosen, subnet_broadcasts()), {}, sid, code, INVITE_SEARCH)
 }
 
 valid_code :: proc(code: Invite_Code) -> bool {
@@ -226,50 +284,53 @@ valid_code :: proc(code: Invite_Code) -> bool {
 // after a crash or a lost withdrawal.
 publish_invite :: proc(s: ^Server) {
     r, v := &s.internet, &s.invite
-    code: Invite_Code
-    if invite_live(v) { code = v.code }
-    if r.published == code && (code == {} || time.tick_since(r.announced) < time.Second) { return }
-    r.published, r.announced = code, time.tick_now()
-    message: [9]byte
+    tag: Invite_Tag
+    if invite_live(v) { tag = v.tag }
+    if r.published == tag && (tag == {} || time.tick_since(r.announced) < time.Second) { return }
+    r.published, r.announced = tag, time.tick_now()
+    message: [PUBLISH_BYTES]byte
     message[0] = byte(Hub_Message.Publish)
-    copy(message[1:], code[:])
+    copy(message[1:], tag[:])
     _ = tp.message_send(&s.network.endpoint, r.id, 0, message[:])
 }
 
-read_match :: proc(message: []byte) -> (code: Invite_Code, sid: u64, peer: [32]byte, ep: net.Endpoint, ok: bool) {
-    if len(message) != 55 || message[0] != byte(Hub_Message.Match) { return }
-    copy(code[:], message[1:])
-    sid = get_u64(message[9:])
-    copy(peer[:], message[17:49])
-    ep = relay_endpoint(message[49:])
-    return code, sid, peer, ep, ep.port != 0 && peer != {} && valid_code(code)
+PUBLISH_BYTES :: 1+size_of(Invite_Tag)
+LOOKUP_BYTES :: PUBLISH_BYTES+8
+MATCH_BYTES :: LOOKUP_BYTES+6
+
+read_match :: proc(message: []byte) -> (tag: Invite_Tag, sid: u64, ep: net.Endpoint, ok: bool) {
+    if len(message) != MATCH_BYTES || message[0] != byte(Hub_Message.Match) { return }
+    copy(tag[:], message[1:])
+    sid = get_u64(message[PUBLISH_BYTES:])
+    ep = relay_endpoint(message[LOOKUP_BYTES:])
+    return tag, sid, ep, ep.port != 0 && sid != 0 && tag != {}
 }
 
 receive_invite_match :: proc(s: ^Server, message: []byte) {
-    code, sid, peer, ep, ok := read_match(message)
-    if ok && s.invite.code == code && match_invite(&s.invite, sid, peer, ep, true) {
-        // Opens the NAT for the pairing that comes next.
-        _, _ = net.send_udp(s.network.outside.socket, []byte{'E', 'C', 'O'}, ep)
-    }
+    tag, sid, ep, ok := read_match(message)
+    v := &s.invite
+    if !ok || !invite_live(v) || v.tag != tag || v.guest.at != {} && time.tick_since(v.guest.at) < INVITE_MATCH && v.guest.sid != sid { return }
+    v.guest = {sid, ep, time.tick_now()}
+    // Opens the NAT for the search that comes next.
+    _, _ = net.send_udp(s.network.outside.socket, []byte{'E', 'C', 'O'}, ep)
 }
 
-// Asks the coordinator from the socket that then pairs, so that the other NAT knows its address.
-// hub is where the coordinator answered, which passes the pairing on too.
-find_wan_invite :: proc(udp: ^tp.Udp, fd: c.int, lan: net.Endpoint, own: tp.Key_Pair, sid: u64, code: Invite_Code) -> (found_at: net.Endpoint, key: [32]byte, hub_at: net.Endpoint) {
+// Asks the coordinator from the socket that then searches and pairs, so that the other NAT knows its address.
+find_wan_invite :: proc(udp: ^tp.Udp, fd: c.int, lan: net.Endpoint, own: tp.Key_Pair, sid: u64, code: Invite_Code) -> (found: Found_Peer, ok: bool) {
     if !load_relay_settings() { return }
-    cfg, ok := relay_for_endpoint(lan)
-    if !ok || cfg.address.kind == .None { return }
+    cfg, valid := relay_for_endpoint(lan)
+    if !valid || cfg.address.kind == .None { return }
+    tag := invite_tag(code, cfg.key) or_return
     e := new(tp.Endpoint)
     defer free(e)
-    if !tp.endpoint_init(e, {transport = tp.udp_transport(udp), protocol = PROTOCOL, identity = own}) { return }
+    if !tp.endpoint_init(e, {transport = tp.udp_transport(udp), protocol = PROTOCOL, reserved = PAIR_MARKER, identity = own}) { return }
     defer tp.endpoint_destroy(e)
     addresses: [2]tp.Address
     hub, _ := tp.endpoint_connect(e, {peer = cfg.key, addresses = relay_addresses(cfg, &addresses)})
-    lookup: [17]byte
-    code := code
+    lookup: [LOOKUP_BYTES]byte
     lookup[0] = byte(Hub_Message.Lookup)
-    copy(lookup[1:], code[:])
-    put_u64(lookup[9:], sid)
+    copy(lookup[1:], tag[:])
+    put_u64(lookup[PUBLISH_BYTES:], sid)
     connected := false
     asked: time.Tick
     for start := time.tick_now(); time.tick_since(start) < 6*time.Second && eco_stopping() == 0; {
@@ -278,11 +339,13 @@ find_wan_invite :: proc(udp: ^tp.Udp, fd: c.int, lan: net.Endpoint, own: tp.Key_
             case .Connected: connected = true
             case .Disconnected: return
             case .Message:
-                found, session, peer, ep, valid := read_match(event.data)
-                if !valid || found != code || session != sid { continue }
+                named, session, ep, valid := read_match(event.data)
+                if !valid || named != tag || session != sid { continue }
                 stats, _ := tp.connection_stats(e, hub)
-                hub_at, _ = tp.address_to_endpoint(stats.address)
-                return ep, peer, hub_at
+                hub_at, _ := tp.address_to_endpoint(stats.address)
+                found, ok = search(udp.socket, fd, {ep, hub_at}, hub_at, sid, code, PAIR_HANDSHAKE)
+                found.at = ep // whichever way the answer came
+                return
             }
         }
         if connected && time.tick_since(asked) >= 300*time.Millisecond {

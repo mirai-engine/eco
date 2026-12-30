@@ -151,16 +151,18 @@ idle for two minutes and check the route again.
 
 ## Trust and limits
 
-The coordinator uses separate Noise IK control sessions. It sees public identities, addresses,
+The coordinator uses separate control sessions of its own. It sees public identities, addresses,
 the timing of introductions, and how much it relays when. It keeps none of it on disk. The one that Eco comes with sees this of every computer
 that uses it. It tells a device where a listener is only when that listener agrees,
 which it does for the devices in its own trust store. Both endpoints still enforce pairing and grants.
 Address-based pairing is disabled on the WAN
-socket. While a pairing code is open, the listener tells it to the coordinator over the
-authenticated connection. The coordinator can see this code and introduces who asks for
-it. It also passes the packets of that pairing on, in case nothing else gets through. The listener accepts an invitation handshake only for a matching live invitation,
-endpoint and session. One code allows a single verification request within five minutes.
-The coordinator cannot approve it. The owner still compares the digits and confirms.
+socket. While a pairing code is open, the listener tells the coordinator a name for it over the
+authenticated connection, and the coordinator introduces who asks for that name. The name is made of the code and the
+coordinator's key with Argon2id, 64 MiB for each. To try all the codes would take a processor core thousands of years, and
+one is good for five minutes, so in practice the coordinator does not learn the code. It also passes the packets of that pairing on, in case
+nothing else gets through. The two computers prove the code to each other, so neither the coordinator nor anybody on the
+way can stand between them. The listener accepts one only from who the coordinator named, for the session that it named.
+One code allows a single request within five minutes, which the owner confirms.
 
 ## Local verification
 

@@ -56,6 +56,7 @@ matches_pending :: proc(p: ^Pairing, value: string) -> bool {
         if value[i+1:] != pair_ticket(p) { return false }
         code = value[:i]
     }
+    if p.invited { return code == PAIR_KNOWN && value != code }
     return code == string(p.code[:]) ||
            (len(code) == 8 && code[:4] == string(p.code[:4]) && code[4:] == string(p.code[5:]))
 }
@@ -78,7 +79,7 @@ control_action :: proc(s: ^Server, request: string) -> string {
             fmt.sbprintf(&b, "invite\t%s\t%d\n", invite_text(s.invite.code), int(left))
         }
         if request != "sessions" && pair_pending(p) {
-            fmt.sbprintf(&b, "pending\t%s\t%s\t%s\t%s\t%s\n", string(p.code[:]), hex_key(p.client),
+            fmt.sbprintf(&b, "pending\t%s\t%s\t%s\t%s\t%s\n", string(p.code[:]) if !p.invited else PAIR_KNOWN, hex_key(p.client),
                          string(p.label[:p.label_len]), net.endpoint_to_string(p.address, context.temp_allocator),
                          pair_ticket(p))
         }

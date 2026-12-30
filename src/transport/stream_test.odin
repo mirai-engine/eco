@@ -142,13 +142,13 @@ a_writer_is_told_when_there_is_room :: proc(t: ^testing.T) {
     testing.expect_value(t, n, 1000)
     for _ in 0..<100 { world_step(&w); testing.expect(t, len(e.events) == 0, "it all fit") }
     n, _ = stream_write(e, s, data[:])
-    testing.expect_value(t, n, 16 << 10)
+    testing.expect_value(t, n, (16 << 10-MESSAGE_HEAD)/(PIECE+MESSAGE_HEAD)*PIECE)
     n, _ = stream_write(e, s, data[:])
     testing.expect_value(t, n, 0)
     event, found := world_wait(&w, 1, .Stream)
     testing.expect(t, found && event.stream == s, "there is room")
     n, _ = stream_write(e, s, data[:])
-    testing.expect(t, n >= 4 << 10, "for a quarter at least")
+    testing.expect(t, n >= 4 << 10/(PIECE+MESSAGE_HEAD)*PIECE, "for a quarter at least")
 }
 
 @(test)
@@ -195,7 +195,7 @@ messages_on_a_stream_keep_their_bounds_and_its_end :: proc(t: ^testing.T) {
     s, _ := stream_open(e, a)
     data: [8 << 10]u8
     testing.expect_value(t, stream_send_message(e, s, data[:]), Error.Too_Large)
-    sizes := []int{0, 1, 1200, 5000, 0, 8188, 3}
+    sizes := []int{0, 1, 1200, 5000, 0, 8 << 10-2*MESSAGE_HEAD, 3}
     sent, got := 0, 0
     ended := false
     buffer: [8 << 10]u8
@@ -233,7 +233,8 @@ a_message_never_waits_for_credit :: proc(t: ^testing.T) {
     defer world_destroy(&w)
     a, b, _ := world_connect(t, &w)
     // Around nothing, a quarter of the window and all of it.
-    sizes := [?]int{0, 1, WINDOW/4-4, WINDOW/4-3, WINDOW/2, WINDOW-4}
+    MOST :: WINDOW-2*MESSAGE_HEAD
+    sizes := [?]int{0, 1, WINDOW/4-MESSAGE_HEAD, WINDOW/4-MESSAGE_HEAD+1, WINDOW/2, MOST-1, MOST}
     data, buffer: [WINDOW]u8
     for first in sizes {
         for second in sizes {
@@ -267,23 +268,27 @@ a_message_never_waits_for_credit :: proc(t: ^testing.T) {
 @(test)
 frames_against_the_rules_end_the_connection :: proc(t: ^testing.T) {
     Case :: struct { name: string, write: proc(w: ^Writer) }
-    chunk :: proc(w: ^Writer, id, offset: u64, size: int, end := false) {
-        put_u8(w, u8(Frame.Chunk_End if end else Frame.Chunk))
-        put_number(w, id)
-        put_number(w, offset)
-        put_u16(w, u16(size))
-        w.used += size
+    chunk :: proc(w: ^Writer, id, start: u64, size, from, count: int, frame := Frame.Chunk) {
+        put_u8(w, u8(frame))
+        for value in ([]u64{id, start, u64(size), u64(from), u64(count)}) { put_number(w, value) }
+        w.used += count
     }
+    // The other end may start a message up to place 4032, and send up to there.
     for c in ([]Case{
-        {"a chunk past the window", proc(w: ^Writer) { chunk(w, 0, 4090, 7) }},
-        {"an offset that wraps", proc(w: ^Writer) { chunk(w, 0, max(u64)-3, 7) }},
-        {"a stream past the limit", proc(w: ^Writer) { chunk(w, 8, 0, 1) }},
-        {"a stream this end would open", proc(w: ^Writer) { chunk(w, 1, 0, 1) }},
-        {"an end before what came", proc(w: ^Writer) { chunk(w, 0, 0, 9); chunk(w, 0, 0, 5, true) }},
-        {"two ends", proc(w: ^Writer) { chunk(w, 0, 0, 9, true); chunk(w, 0, 9, 3, true) }},
-        {"bytes past the end", proc(w: ^Writer) { chunk(w, 0, 0, 9, true); chunk(w, 0, 9, 3) }},
+        {"a chunk past the window", proc(w: ^Writer) { chunk(w, 0, 0, 4000, 3960, 9) }},
+        {"a message that starts past the window", proc(w: ^Writer) { chunk(w, 0, 4033, 0, 0, 0) }},
+        {"a place that wraps", proc(w: ^Writer) { chunk(w, 0, max(u64)>>1-3, 9, 0, 9) }},
+        {"a chunk past its message", proc(w: ^Writer) { chunk(w, 0, 0, 9, 3, 7) }},
+        {"a message of two sizes", proc(w: ^Writer) { chunk(w, 0, 0, 90, 0, 7); chunk(w, 0, 0, 91, 7, 7) }},
+        {"a stream past the limit", proc(w: ^Writer) { chunk(w, 8, 0, 1, 0, 1) }},
+        {"a stream this end would open", proc(w: ^Writer) { chunk(w, 1, 0, 1, 0, 1) }},
+        {"an end before what came", proc(w: ^Writer) { chunk(w, 0, 73, 9, 0, 9); chunk(w, 0, 0, 9, 0, 9, .Last) }},
+        {"two ends", proc(w: ^Writer) { chunk(w, 0, 0, 9, 0, 9, .Last); chunk(w, 0, 73, 0, 0, 0, .End) }},
+        {"a message past the end", proc(w: ^Writer) { chunk(w, 0, 0, 9, 0, 9, .Last); chunk(w, 0, 73, 9, 0, 9) }},
+        {"an end with bytes", proc(w: ^Writer) { chunk(w, 0, 0, 1, 0, 1, .End) }},
         {"a frame that is not one", proc(w: ^Writer) { put_u8(w, 200) }},
         {"a chunk cut short", proc(w: ^Writer) { put_u8(w, u8(Frame.Chunk)); put_number(w, 0) }},
+        {"a number that does not end", proc(w: ^Writer) { put_u8(w, u8(Frame.Streams)); for _ in 0..<12 { put_u8(w, 0x80) } }},
     }) {
         w: World
         world_init(&w, 2, {max_streams = 4, stream_bytes = 4096})
@@ -354,7 +359,7 @@ a_late_acknowledgement_counts :: proc(t: ^testing.T) {
     // The same with bytes before them that are still missing.
     stream_write(client, s, data[:])
     state := p.streams[s.id]
-    second := Record{kind = .Chunk, stream = s.id, offset = 1200, size = 600}
+    second := Record{kind = .Chunk, stream = s.id, offset = 900+500+3*MESSAGE_HEAD, size = 400+MESSAGE_HEAD}
     stream_resolve(client, p, second, true)
     stream_resolve(client, p, second, false)
     testing.expect(t, len(state.resend) == 0 && len(state.acked) == 1)
@@ -377,5 +382,43 @@ ranges_add_and_remove :: proc(t: ^testing.T) {
             if !testing.expect_value(t, inside, int(there)) { return }
         }
         for r, i in ranges { if !testing.expect(t, r.from < r.to && (i == 0 || ranges[i-1].to < r.from)) { return } }
+    }
+}
+
+// A message that does not fit in the window is announced, and the other end makes room for all of it before more than
+// the window goes. One for which there is no room ends its stream, and says why.
+@(test)
+a_message_larger_than_the_window_asks_for_room :: proc(t: ^testing.T) {
+    for large in ([2]bool{true, false}) {
+        w: World
+        world_init(&w, 2)
+        defer world_destroy(&w)
+        endpoint_destroy(w.endpoints[0])
+        small := Endpoint_Desc{stream_bytes = 8 << 10}
+        world_endpoint(&w, 0, small if large else without_growth(small))
+        a, _, _ := world_connect(t, &w)
+        client, server := w.endpoints[1], w.endpoints[0]
+        s, _ := stream_open(client, a)
+        data, buffer: [32 << 10]u8
+        for &b, i in data { b = pattern(0, i) }
+        SIZE :: 30_000
+        testing.expect_value(t, stream_send_message(client, s, data[:100]), Error.None)
+        testing.expect_value(t, stream_send_message(client, s, data[:SIZE], true), Error.None)
+        got, ended, reset := 0, false, false
+        for _ in 0..<2000 {
+            world_step(&w)
+            for event in server.events {
+                if event.kind != .Stream { continue }
+                for {
+                    message, ok, end, _ := stream_read_message(server, event.stream, buffer[:])
+                    ended ||= end
+                    if !ok { break }
+                    testing.expect(t, string(message) == string(data[:100 if got == 0 else SIZE]))
+                    got += 1
+                }
+            }
+            if event, found := event_find(client, .Reset); found { reset = true; testing.expect_value(t, event.code, CUT_TOO_LARGE) }
+        }
+        testing.expect(t, ended == large && reset != large && got == (2 if large else 1))
     }
 }

@@ -35,8 +35,6 @@ a_coordinator_opens_the_way_between_two_nats :: proc(t: ^testing.T) {
         testing.expect(t, found && event.peer == w.keys[2].public && w.sim.now-start < 1, "the peers connect")
         stats, _ := connection_stats(client, c)
         testing.expect_value(t, stats.address, address_memory(nats[0].mappings[0].public))
-        stats, _ = connection_stats(client, b)
-        testing.expect_value(t, stats.observed, address_memory(nats[1].mappings[0].public))
     }
 }
 
@@ -91,7 +89,7 @@ only_a_chosen_coordinator_introduces :: proc(t: ^testing.T) {
         put_bytes(&datagram, w.keys[2].public[:])
         put_address(&datagram, address_memory(2))
         put_u8(&datagram, 0)
-        put_bytes(&datagram, make([]u8, 12, context.temp_allocator)) // no relay
+        put_bytes(&datagram, make([]u8, 9, context.temp_allocator)) // no relay
         datagram_send(p, &datagram, false)
         spent := Spent{to = address_memory(2)}
         tap: Tap
@@ -107,15 +105,15 @@ only_a_chosen_coordinator_introduces :: proc(t: ^testing.T) {
         put_bytes(&datagram, w.keys[2].public[:])
         put_address(&datagram, address_memory(2))
         put_u8(&datagram, 0)
-        put_bytes(&datagram, make([]u8, 12, context.temp_allocator)) // no relay
+        put_bytes(&datagram, make([]u8, 9, context.temp_allocator)) // no relay
         datagram_send(p, &datagram, false)
         for _ in 0..<5 { world_step(&w) }
-        testing.expect_value(t, spent.there, 1)
+        testing.expect_value(t, spent.there, HEADER_BYTES)
         target.desc.transport = was
     }
     // Endpoint 0 is not a coordinator: it introduces nobody.
     world_connect(t, &w, 2, 0)
-    testing.expect_value(t, try_connect(&w, {peer = w.keys[2].public, coordinator = a, addresses = {address_memory(0)}}, 1), Disconnect_Reason.Connect_Timeout)
+    testing.expect_value(t, try_connect(&w, {peer = w.keys[2].public, coordinator = a, addresses = {address_memory(0)}}, 1), Disconnect_Reason.Absent)
 }
 
 // What a peer asks of a coordinator again and again makes it send once in a while, and nobody is found who
@@ -176,7 +174,7 @@ a_coordinator_sends_little_for_who_asks_much :: proc(t: ^testing.T) {
         put_bytes(&writer, attempt.key[:])
         put_address(&writer, address_memory(99))
         put_addresses(&writer, &list)
-        writer.used += 12 // no relay
+        writer.used += 9 // no relay
         r := Reader{rest = buffer[:writer.used]}
         testing.expect(t, introduced(p, &r))
         h := attempt.handshake
@@ -184,7 +182,7 @@ a_coordinator_sends_little_for_who_asks_much :: proc(t: ^testing.T) {
         testing.expect_value(t, h.next, w.endpoints[2].now if round == 0 else turn)
         h.next = turn
         testing.expect_value(t, h.candidate_count, 2+ADDRESSES)
-        testing.expect(t, h.candidates[0] == address_memory(90) && h.candidates[2] == list.items[0])
+        testing.expect(t, h.candidates[0].address == address_memory(90) && h.candidates[2].address == list.items[0])
     }
 }
 

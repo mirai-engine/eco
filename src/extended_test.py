@@ -273,7 +273,7 @@ class Fault_Proxy:
                         out, address = self.front, self.client
                     else:
                         continue
-                    if packet[:1] == b"\x06":  # Data
+                    if packet[8:9] == b"\x04":  # Data, after the ConnID
                         self.count += 1
                         if self.count % 29 == 0:
                             self.dropped += 1
@@ -321,7 +321,7 @@ def test_faults(base, server_port, client_secret, server_key, env):
 
             def interrupt_download(packet):
                 nonlocal replies
-                if packet[0] != 6:
+                if packet[8] != 4:
                     return True
                 replies += 1
                 if replies > 4:

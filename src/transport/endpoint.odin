@@ -19,20 +19,16 @@ Error :: enum u8 {
 
 Disconnect_Reason :: enum u8 {
     None,
-    Closed,          // both ends closed: every byte that either accepted arrived
-    // Failures. Event.delivered says whether all this end accepted was acknowledged before.
-    Timeout,         // the other end stopped answering
-    Forgotten,       // the other end is there and does not know the connection: it restarted
-    Incomplete,      // while closing, what one end had accepted found no reader for too long
-    Aborted,         // the other end gave up the connection with endpoint_abort or endpoint_destroy
-    Protocol_Error,  // the other end sent what cannot be parsed
-    // Of an attempt to connect:
-    Connect_Timeout, // nobody answered, which is all that a wrong key or secret gets
-    Unauthorized,    // the other end refused the key or claim of this one
-    Protocol,        // it is another version of the application or of this package
-    Full,
-    Absent,          // the coordinator knows nobody with that key
-    No_Path,         // the coordinator introduced the peer, and nothing gets through to it
+    Closed,          // one end left, with its code
+    // Failures. Event.delivered says whether all this end had accepted was acknowledged before, as it does of Closed.
+    Timeout,         // the other end stopped answering, or it restarted and does not know the connection
+    Incomplete,      // while closing, what this end had accepted found no reader for too long
+    Protocol_Error,  // the other end sent what cannot be parsed or breaks the rules
+    // Of an attempt to connect. Who is refused hears nothing, as does who has a wrong key, speaks another protocol or
+    // finds the other end full.
+    Connect_Timeout, // nobody answered
+    Absent,          // nor did the coordinator say where the peer is: it is not there, or does not want to be found
+    No_Path,         // the coordinator introduced the peer, and nothing gets through to it, or it refused
 }
 
 Event_Kind :: enum u8 {
@@ -56,39 +52,27 @@ Event :: struct {
     data: []u8, // until the next update
 }
 
-// What an application adds to the datagrams of a connection by itself: the state of a game, which is
-// written again when it is lost, not sent again. It runs inside endpoint_update.
-Extension :: struct {
-    data: rawptr,
-    // Puts bytes in the datagram of this number and returns how many. It is called for datagram
-    // after datagram from extension_send until it returns 0.
-    write: proc(data: rawptr, c: Connection, number: u64, out: []u8) -> int,
-    // In the order sent; one that a newer one overtook is lost. False ends the connection.
-    read: proc(data: rawptr, c: Connection, number: u64, bytes: []u8) -> bool,
-    resolved: proc(data: rawptr, c: Connection, number: u64, received: bool),
-}
-
 Endpoint_Desc :: struct {
     transport: Transport,
-    protocol: string,     // the application and its version: both ends must have the same
+    protocol: string,     // the application and its version, at most PROTOCOL_BYTES: both ends must have the same
+    reserved: string,     // what datagrams of the application on the same socket start with, which none for this end does
     identity: Key_Pair,   // needed to accept, and to connect without an invitation
     authorize: Authorize, // who may connect; without it nobody
     coordinator: bool,    // introduces the peers connected to it to each other
     relay: Relay_Desc,    // and carries what they send when nothing gets through between them
-    extension: Extension,
     max_connections: int, // 64
     max_per_key: int,     // of those, how many who connects may have with the same key; 8
     max_per_address: int, // and with the same IP address, or IPv6 network; no limit
     max_streams: int,     // that each end of a connection may have open; 32
-    // What a stream may always hold each way, whatever others do, and so the largest message with the
-    // four bytes of its size. A power of two from 4 KiB; 32 KiB.
+    // What a stream may always hold each way, whatever others do, and so the largest message with two times
+    // MESSAGE_HEAD. A power of two from 4 KiB; 32 KiB.
     stream_bytes: int,
     // The most that one peer can make this end hold, all told. Streams that are read as fast as the path
     // brings them grow into what the others are not promised; 20 MiB, with which one alone reaches 8.
     peer_bytes: int,
     timeout: f64,         // seconds without an answer, or closing without progress, that end a connection; 12
     connect_timeout: f64, // 5
-    keepalive: f64,       // seconds of silence after which a connection without streams asks for an answer; 20
+    keepalive: f64,       // seconds of silence after which a connection without streams asks for an answer; 10
     allocator: runtime.Allocator, // that of the context; when it has no memory the process ends
 }
 
@@ -101,7 +85,7 @@ Endpoint_Stats :: struct {
 }
 
 Connection_Stats :: struct {
-    address, observed: Address, // the other end's, or the coordinator's when relayed; this one's as the other saw it when it connected
+    address: Address, // the other end's, or the coordinator's when relayed
     relayed: bool, // it goes by way of the coordinator, slowly, until a direct path is found
     rtt: f64,  // seconds
     rate: f64, // bytes per second the connection may send
@@ -109,6 +93,8 @@ Connection_Stats :: struct {
     bytes_sent, bytes_received, bytes_resent: u64,
     packets_sent, packets_received, packets_lost, packets_repeated: u64,
 }
+
+PROTOCOL_BYTES :: 64
 
 @(private) BATCH :: 64
 @(private) RECEIVE_LIMIT :: 256 // datagrams an update takes before it sends
@@ -132,7 +118,8 @@ Endpoint :: struct {
     memory, allocator: runtime.Allocator, // that of desc, and the one that ends the process without it
     now: f64,
     updates: u64,
-    protocol: u64,
+    ids: map[u64]^Peer, // by the ConnID at this end
+    partials: [PARTIALS]^Partial,
     invitation: Invitation,
     guard: Guard,
     relays: []Relay_Pair,
@@ -160,15 +147,14 @@ endpoint_init :: proc(e: ^Endpoint, desc: Endpoint_Desc) -> bool {
     if d.peer_bytes == 0 { d.peer_bytes = 20 << 20 }
     if d.timeout == 0 { d.timeout = 12 }
     if d.connect_timeout == 0 { d.connect_timeout = 5 }
-    if d.keepalive == 0 { d.keepalive = 20 }
-    if d.transport.send == nil || d.max_connections < 0 || d.max_connections > 1 << 16 || d.max_per_key < 0 || d.max_per_address < 0 ||
+    if d.keepalive == 0 { d.keepalive = 10 }
+    if d.transport.send == nil || len(d.protocol) > PROTOCOL_BYTES || d.max_connections < 0 || d.max_connections > 1 << 16 || d.max_per_key < 0 || d.max_per_address < 0 ||
        d.max_streams < 0 || d.max_streams > 1 << 16 || d.stream_bytes < 4 << 10 || d.stream_bytes > 1 << 28 ||
        !math.is_power_of_two(d.stream_bytes) || peer_pool(d) < 0 ||
        !(d.timeout > 0) || !(d.connect_timeout > 0) || !(d.keepalive > 0) ||
        d.authorize.check != nil && d.identity == {} || !relay_init(e) { return false }
     e.memory = d.allocator if d.allocator.procedure != nil else context.allocator
     e.allocator = {ending_allocator, &e.memory}
-    e.protocol = protocol_hash(d.protocol)
     crypto.rand_bytes(e.guard.secret[:])
     e.guard.mac = mac_key(d.identity.public)
     e.guard.tokens = HANDSHAKE_BURST
@@ -176,7 +162,7 @@ endpoint_init :: proc(e: ^Endpoint, desc: Endpoint_Desc) -> bool {
     if d.relay.enabled { e.relays = make([]Relay_Pair, max(RELAY_PAIRS, d.max_connections/4), e.allocator) }
     e.incoming = make([][DATAGRAM_BYTES]u8, RECEIVE_LIMIT, e.allocator)
     e.outgoing = make([][DATAGRAM_BYTES]u8, BATCH, e.allocator)
-    e.events.allocator, e.claims.allocator = e.allocator, e.allocator
+    e.events.allocator, e.claims.allocator, e.ids.allocator = e.allocator, e.allocator, e.allocator
     return true
 }
 
@@ -190,16 +176,18 @@ ending_allocator :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, align
     return bytes, err
 }
 
-// Gives up every connection at once: the other ends hear Aborted. To end in order, disconnect them and
+// Gives up every connection at once: the other ends hear Closed. To end in order, disconnect them and
 // update until their Disconnected events.
 endpoint_destroy :: proc(e: ^Endpoint) {
     for slot in e.slots {
         if slot.peer == nil { continue }
-        if slot.peer.state == .Connected || slot.peer.state == .Closing { abort_send(slot.peer, .Aborted, 0) }
+        if slot.peer.state == .Connected || slot.peer.state == .Closing || slot.peer.close_due { close_send(slot.peer) }
         peer_free(slot.peer)
     }
     transport_flush(e)
     events_clear(e)
+    for partial in e.partials { if partial != nil { partial_free(e, partial) } }
+    delete(e.ids)
     delete(e.events)
     delete(e.claims)
     delete(e.slots, e.allocator)
@@ -261,6 +249,7 @@ endpoint_update :: proc(e: ^Endpoint, now: f64) -> []Event {
     }
     e.received = received
     e.stats.connections = 0
+    partials_expire(e)
     for slot in e.slots {
         if slot.peer == nil || !peer_service(slot.peer) { continue }
         if slot.peer.state == .Connected || slot.peer.state == .Closing { e.stats.connections += 1 }
@@ -287,16 +276,16 @@ endpoint_network_changed :: proc(e: ^Endpoint, mapping: ^Port_Mapping = nil) {
     if mapping != nil { mapping_restart(mapping) }
     for slot in e.slots {
         p := slot.peer
-        if p == nil || p.state != .Connected && p.state != .Closing || p.deaf { continue }
+        if p == nil || p.state != .Connected && p.state != .Closing { continue }
         p.ping, p.quiet, p.probes = true, QUIET, 0
         p.addresses_due ||= p.introduces
         reconnect_ask(p)
     }
 }
 
-// Closes a connection in order. No more can be written from now on; what was still goes, and so does
-// what the other end had accepted, which can be read as before. A Disconnected event brings the outcome.
-// Reset the streams that nobody will read: what arrives on them has to go somewhere.
+// Closes a connection in order. No more can be written from now on; what was still goes, and once it is all
+// acknowledged the other end hears of it. What that one has not sent by then is lost, so an application that wants
+// it finishes its streams first. A Disconnected event brings the outcome.
 endpoint_disconnect :: proc(e: ^Endpoint, c: Connection, code: u32 = 0) -> Error {
     p := peer_from(e, c)
     if p == nil || p.state != .Connected { return .Gone }
@@ -310,16 +299,15 @@ endpoint_disconnect :: proc(e: ^Endpoint, c: Connection, code: u32 = 0) -> Error
 endpoint_abort :: proc(e: ^Endpoint, c: Connection, code: u32 = 0) -> Error {
     p := peer_from(e, c)
     if p == nil { return .Gone }
-    if p.state == .Connected || p.state == .Closing { abort_send(p, .Aborted, code) }
-    if p.lingers { for _, s in p.streams { s.reset = true } } else { peer_free(p) }
-    return nil
-}
-
-// Asks the extension to write from the next update on.
-extension_send :: proc(e: ^Endpoint, c: Connection) -> Error {
-    p := peer_from(e, c)
-    if p == nil || p.state != .Connected { return .Gone }
-    p.extension_due = e.desc.extension.write != nil
+    if p.state == .Connected || p.state == .Closing {
+        p.code = code
+        peer_close(p)
+        peer_end(p)
+    }
+    if !p.lingers { peer_free(p); return nil }
+    // It stays to say so until the other end acknowledges it.
+    p.void = true
+    streams_drop(p)
     return nil
 }
 
@@ -327,7 +315,7 @@ connection_stats :: proc(e: ^Endpoint, c: Connection) -> (stats: Connection_Stat
     p := peer_from(e, c)
     if p == nil { return }
     stats = p.stats
-    stats.address, stats.observed, stats.rtt, stats.rate = p.address, p.observed, p.rtt, pace(p)
+    stats.address, stats.rtt, stats.rate = p.address, p.rtt, pace(p)
     stats.relayed = p.address.kind == .Relay
     if stats.relayed { c := relay_coordinator(e, p.address); stats.address = c.address if c != nil else {} }
     for _, s in p.streams { stats.unacknowledged += int(s.out.to-s.out.from) }
@@ -345,11 +333,11 @@ peer_from :: proc(e: ^Endpoint, c: Connection) -> ^Peer {
     index := int(u32(c))
     if index >= len(e.slots) { return nil }
     p := e.slots[index].peer
-    return p if p != nil && peer_handle(p) == c && (p.state != .Confirming || p.opened) else nil
+    return p if p != nil && peer_handle(p) == c && p.state != .Confirming && !p.void else nil
 }
 
 // A peer with a handshake in a free slot. When none is free, one gives way that has ended with nothing
-// left to read, or else the oldest that waits to be confirmed: copies of old Initiates must not keep
+// left to read, or else the oldest that waits to be confirmed: copies of old Hellos must not keep
 // the slots.
 @(private)
 peer_make :: proc(e: ^Endpoint) -> ^Peer {
@@ -357,7 +345,7 @@ peer_make :: proc(e: ^Endpoint) -> ^Peer {
     if !free {
         for slot, i in e.slots {
             if slot.peer.state == .Ended && !peer_unread(slot.peer) { index, free = i, true; break }
-            if slot.peer.state != .Confirming || slot.peer.handshake.agreed { continue }
+            if slot.peer.state != .Confirming { continue }
             if !free || slot.peer.handshake.started < e.slots[index].peer.handshake.started { index, free = i, true }
         }
         if !free { return nil }
@@ -370,21 +358,36 @@ peer_make :: proc(e: ^Endpoint) -> ^Peer {
     p.endpoint, p.index, p.generation = e, u32(index), slot.generation
     p.late_oldest, p.late_next = NOTHING, NOTHING
     p.records.data.allocator, p.messages.allocator, p.ready.allocator, p.streams.allocator = e.allocator, e.allocator, e.allocator, e.allocator
+    p.id, p.proven = id_make(e), true
+    e.ids[p.id] = p
     p.handshake = new(Handshake, e.allocator)
     p.handshake.started = -1
     p.pool = peer_pool(&e.desc)
     return p
 }
 
+// A ConnID for this end to receive: a positive number of 64 bits that is not in use.
+@(private)
+id_make :: proc(e: ^Endpoint) -> u64 {
+    for {
+        bytes: [8]u8
+        crypto.rand_bytes(bytes[:])
+        bytes[7] &= 0x7f
+        id := transmute(u64)bytes
+        reserved := e.desc.reserved[:min(len(e.desc.reserved), len(bytes))]
+        if id != 0 && id not_in e.ids && (reserved == "" || string(bytes[:len(reserved)]) != reserved) { return id }
+    }
+}
+
 @(private)
 packet_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
-    if len(bytes) == 0 { return }
-    if len(bytes) > PACKET_BYTES && Packet(bytes[0]) != .Relay { e.stats.invalid += 1; return }
-    switch packet := Packet(bytes[0]); packet {
+    packet := Packet(bytes[8]) if len(bytes) >= HEADER_BYTES else Packet(0)
+    if len(bytes) > PACKET_BYTES && packet != .Relay { e.stats.invalid += 1; return }
+    switch packet {
     case .Data: data_receive(e, bytes, from)
-    case .Initiate, .Invited, .Response, .Retry, .Denied: handshake_receive(e, packet, bytes, from)
-    case .Check, .Unknown: check_receive(e, packet, bytes, from)
-    case .Kem: kem_receive(e, bytes, from)
+    case .Hello: hello_receive(e, bytes, from)
+    case .Retry: retry_receive(e, bytes, from)
+    case .Welcome: welcome_receive(e, bytes, from)
     case .Relay: relay_receive(e, bytes, from)
     case .Punch:
     case: e.stats.invalid += 1

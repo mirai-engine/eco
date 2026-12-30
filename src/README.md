@@ -1,12 +1,15 @@
 # ECO over Noise/UDP
 
-ECO runs on the [transport library](transport/README.md) in this repository: UDP with a
-`Noise_IK_25519_ChaChaPoly_SHA256` handshake against preconfigured X25519 public keys, and then mixes an
-ML-KEM-768 secret into the session keys. The local CLI
+ECO runs on the [transport library](transport/README.md) in this repository, which speaks NX-WAN over UDP, as Nexus OS
+does: a handshake of one round trip with X25519 and ML-KEM-768 against a public key that is known beforehand, and then
+AEGIS-128L. The local CLI
 talks to a small daemon over an owner-only Unix socket. The daemon shares one authenticated connection
 across independent command, terminal, file and tunnel streams, one for each call. File transfers use
-BLAKE3. The protocol is named `eco 4`; a change that breaks the format changes the name, and computers
-with different ones do not connect and say so.
+BLAKE3. The protocol is named `eco 5`; a change that breaks the format changes the name. Computers
+with different ones do not connect, and find nobody there.
+
+A computer that refuses another says nothing at all, so that a stranger does not learn that it is there. What does not
+connect may be off, on another version, or not allow this device or this folder.
 
 ## Build and pair
 
@@ -63,6 +66,9 @@ Any machine that reaches the port can raise a request, so approve only one you e
 code matches. The server handles one request at a time and, after five denied or expired requests
 in a row, ignores new ones for ten minutes. A client that does not open its commitment counts as a
 denial. The code has 8 digits.
+
+This is for a computer that is paired by its address. With [an invitation code](#devices) the two prove to each other
+that they know it, and there are no digits to compare.
 
 ### Trust stores
 
@@ -280,15 +286,16 @@ transport, current endpoint and elapsed microseconds for the ping, including ret
 connection setup is excluded. `whoami` continues to report the configured address.
 
 For a named private IPv4 target, Eco tries the saved endpoint first. If it stays silent, Eco
-sends the encrypted Noise handshake to the limited broadcast address on the same UDP port
-after about 400 ms while there is no answer. Only a response authenticated with the pinned
-server key can establish the session. The client daemon remembers the working endpoint in
+sends the encrypted handshake to the limited broadcast address on the same UDP port
+after about 400 ms while there is no answer. A computer that answers from a private address with that port is asked
+directly, and only one that proves the pinned server key can establish the session. The client daemon remembers the working endpoint in
 memory. The alias, saved pin and permissions stay unchanged. LAN observers can see the presence,
 timing and size of these datagrams.
 
 An established connection that gets no answer sends its datagrams to the broadcast address too, and
-follows the other computer to the address that proves itself there. After a server restart, a
-ping or stat that was waiting is asked once more on a new connection. Eco never starts a command again
+follows the other computer to the address that proves itself there. A server that restarted
+does not say so: when a call brings nothing for three seconds Eco tries a second connection beside it, and changes to it
+if it answers. A ping or stat that was waiting is asked once more there. Eco never starts a command again
 to recover a connection. Use detached jobs for work that must survive a lost session.
 
 This requires a broadcast-capable LAN and a server listening on the unchanged port on all
@@ -486,8 +493,9 @@ the three levels do not cover are set with `eco access grant` and stay until you
 A request opens a small window over the others, at the top right of the screen where the mouse is. It never takes the
 keyboard, and its buttons ignore clicks for the first 0.7 seconds, so neither what you were typing nor a click meant for
 something else answers it. The name is the one that you gave the device. Choose **Allow once**, **Always allow** or **Deny**.
-When a device asks for a folder that you do not share, **Choose folder** picks one. To pair, compare the eight digits with
-those on the other screen. Each decision includes the displayed code and handshake ticket.
+When a device asks for a folder that you do not share, **Choose folder** picks one. A computer that has the code you
+made needs one press of **Pair**. One that pairs by address shows eight digits: compare them with those on its screen.
+Each decision includes the handshake ticket.
 
 ### Who is using the screen
 
@@ -534,7 +542,7 @@ coordinator of its own, is asked before changing. With the coordinator off the c
 Whoever has the code can use it, so treat it as a password. Eco keeps only a BLAKE3 digest of its
 128-bit secret in `ECO_HOME/invites.conf`, next to what it gives and until when. The secret goes
 inside the encrypted handshake, which also proves the keys of both computers. A wrong, used, expired or
-withdrawn code gets the same answer, and an address that keeps trying has to wait.
+withdrawn code gets no answer, and an address that keeps trying has to wait.
 A device that was removed gets none of its old permissions back with an invite.
 
 ```sh
@@ -552,11 +560,18 @@ The secret in an argument of `eco invite join CODE` is visible to the other prog
 ### Devices
 
 On the first computer, choose **Pair → Create code**. On the second, open **Pair**,
-type the eight characters from the first computer and select **Pair**. The same code works on the
-same network, which is tried first with a local IPv4 broadcast on the listener port, and over the
-internet. Compare the separate
-verification digits on both screens and select **Pair** on the first computer
-only if they match. A code is single use and expires in five minutes including approval.
+type the eight characters from the first computer, in any case and with or without spaces and hyphens, and select
+**Pair**. Then select **Pair** on the first computer. There is nothing to compare: the request that it shows
+comes from who has the code. A code is single use and expires in five minutes including approval.
+
+The same code works on the same network, which is tried first, and over the internet. The search goes to
+255.255.255.255 and to the broadcast address of each IPv4 network of this computer, on the listener port and on 47000,
+where Nexus OS listens.
+
+The two run CPace (draft-irtf-cfrg-cpace, X25519 with Elligator2 and BLAKE3) with the code, and its key goes into the
+Noise XX handshake that pairs them. Who hears it all learns nothing to try codes on later. Each guess takes
+an exchange with the computer that made the code, which has one every two seconds, so in five minutes somebody without
+it gets 150 of a million million right by chance. `src/pace_test.odin` has the vectors of Nexus OS.
 
 The CLI equivalents use the running managed listeners and their server identities.
 Run `eco invite` for a code. Use `eco join` on
@@ -564,7 +579,7 @@ the other computer and enter the code at the prompt. `eco join NAME LAN_PORT` ov
 the default name and destination port. Approve the matching request in Eco Control.
 Use `eco invite cancel` to withdraw the invitation. `ECO_LAN=0` disables LAN discovery.
 
-To pair by address, enter a reachable numeric IP:port in place of the code, and a name. Compare the digits and choose **Pair**. Each PC uses its server identity
+To pair by address, enter a reachable numeric IP:port in place of the code, and a name. Compare the eight digits on both screens and choose **Pair**. Each PC uses its server identity
 in both directions and saves the new peer as a guest. The return address uses the observed
 IP and advertised listening port. Both addresses must be reachable for direct access.
 
@@ -629,7 +644,8 @@ eco control reload
 ```
 
 Compare the eight digits on both machines before approval. The server accepts the displayed
-code with or without the hyphen, only for the current unexpired pending request. Choose `guest`
+code with or without the hyphen, only for the current unexpired pending request. One that came with an invitation code
+has `known` in place of the digits, and is answered with `known@TICKET`. Choose `guest`
 for explicit grants or `full` for full access under the server mode. A denial, timeout or
 completed decision invalidates that request. Reload validates policy and schedules immediate
 session revalidation.
@@ -638,7 +654,7 @@ For local UI clients, send one frame per connection. A two-byte little-endian le
 opcode byte 23 followed by the command and tab-separated arguments, without a newline. The reply
 has a two-byte length and UTF-8 text without an opcode. Mutations return `ok` or an `error` row.
 Status includes the running mode and a row per active session with key, share, rights, expiry
-and remote endpoint. A pending row contains `pending`, code, peer key, label, address and a
+and remote endpoint. A pending row contains `pending`, the digits or `known`, peer key, label, address and a
 handshake ticket. A `screen` row is a live session of the screen, with peer key, device label, `watch` or
 `control`, and `once` or `always`. UI clients should send `approve CODE@TICKET guest` or `deny CODE@TICKET` using
 the ticket captured when displaying the request. This protects delayed actions even if another

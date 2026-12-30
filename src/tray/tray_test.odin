@@ -63,6 +63,10 @@ control_pairing_and_sessions :: proc(t: ^testing.T) {
     testing.expect(t, len(status.screens) == 1 && status.screens[0] == {KEY, "mac", true, true})
     watch, control := screen_devices(&App{status = status})
     testing.expect(t, watch && control)
+    // One that has the code made here has no digits, and one press answers it.
+    known, understood := parse_status("running\tRun\npending\tknown\t"+KEY+"\tboth:8443:mac\t127.0.0.1:23\t"+TICKET+"\n")
+    testing.expect(t, understood && known.pending.code == eco.PAIR_KNOWN)
+    testing.expect_value(t, answer_command(&known, TICKET, .Always, 0), "approve\tknown@"+TICKET+"\tboth")
     for bad in ([]string{"", "running\tBad\n", row, text[:len(text)-1], "running\tRun\n"+row+row, "running\tRead\npending\t123\n",
                           "running\tRun\nscreen\t"+KEY+"\tmac\tfull\tonce\n", "running\tRun\nscreen\t"+KEY+"\tmac\twatch\tsoon\n"}) {
         _, valid := parse_status(bad)
@@ -114,6 +118,7 @@ invite_display :: proc(t: ^testing.T) {
     }
     testing.expect(t, verification_digits("mac   verification code 1234-5678 from guest") == "1234-5678")
     testing.expect(t, verification_digits("verification code 1234-") == "")
+    testing.expect(t, verification_digits(eco.PAIR_WAITS + "casa") == "")
     testing.expect_value(t, time_left(4), "1 min")
     testing.expect_value(t, time_left(86400), "24 hours")
     testing.expect_value(t, time_left(604800), "7 days")

@@ -38,9 +38,8 @@ persistent_input :: proc(t: ^testing.T) {
 viewer_reasons :: proc(t: ^testing.T) {
     for entry in ([]struct{reason: string, shown: bool, heading: string}{
         {RELAY_SCREEN, false, "No direct connection to pc"},
-        {connect_failure(.Protocol), false, "pc has another version of Eco"},
         {connect_failure(.Absent), false, "Cannot reach pc"},
-        {connect_failure(.Unauthorized), false, "pc does not allow this computer"},
+        {connect_failure(.Connect_Timeout), false, "Cannot reach pc"},
         {"desktop requires Run mode and permission to watch the screen", false, "pc does not allow this computer"},
         {"desktop requires Run mode and permission to watch the screen", true, "pc ended the session"},
         {"connection lost: no answer from the other computer; remote outcome may be unknown", true, "Lost the connection to pc"},

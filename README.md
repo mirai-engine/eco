@@ -24,7 +24,8 @@ for setup and [Devices](src/README.md#devices) for the difference between viewin
   CLI at `app\eco.exe`.
 - On Linux, see the release notes for the shared libraries required by the binaries.
 
-Upgrade both computers together and restart Eco.
+Upgrade both computers together and restart Eco: one with Eco 5 does not find one with an older version, nor does it
+say why. A coordinator of your own has to be upgraded too.
 
 ## Get started
 

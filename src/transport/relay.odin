@@ -4,7 +4,7 @@ import "core:crypto"
 import "core:encoding/endian"
 
 // Two peers that a coordinator introduced, and between whom nothing gets through, send to each other by way
-// of it: each datagram as it is, behind a type and the token of the pair. The coordinator passes on what
+// of it: each datagram as it is, behind a header with the token of the pair. The coordinator passes on what
 // comes from the address of one to that of the other. It has no key of theirs and sees what anybody on the
 // path would see.
 //
@@ -15,12 +15,12 @@ import "core:encoding/endian"
 //   - An attempt uses it when the direct ones had RELAY_AFTER, and a connection with its third unanswered probe.
 //   - While it is used, the opener asks for the other end again each RELAY_UPGRADE, and both try to get through.
 //   - A direct address that was proven takes its place, also when the relay has brought newer datagrams, and
-//     for RELAY_HOLD nothing that still comes by the relay leads back to it.
+//     as long as something came by it in the last RELAY_HOLD nothing that still comes by the relay leads back.
 //
 // The coordinator allows each pair so many bytes per second each way, and all of them together so many. The
 // two ends hear the rate with the introduction and send a little less, so that nothing waits or is dropped.
 
-RELAY_HEADER :: 1+8 // type, token
+RELAY_HEADER :: HEADER_BYTES // with the token in the place of the ConnID
 // The largest datagram there is: one of PACKET_BYTES by way of a coordinator, still under the IPv6 minimum MTU.
 DATAGRAM_BYTES :: PACKET_BYTES+RELAY_HEADER
 #assert(DATAGRAM_BYTES <= 1280-40-8)
@@ -121,7 +121,7 @@ relay_pair :: proc(e: ^Endpoint, p, q: ^Peer) -> u64 {
     full := Bucket{f64(e.desc.relay.burst), e.now}
     free^ = {ends = ends, used = e.now, ways = {full, full}}
     crypto.rand_bytes(([^]u8)(&free.token)[:8])
-    free.token = free.token &~ 0xffff | u64(index)
+    free.token = free.token &~ (0xffff | 1 << 63) | 1 << 62 | u64(index) // positive, and never zero
     return free.token
 }
 
@@ -151,8 +151,10 @@ relay_forward :: proc(e: ^Endpoint, bytes: []u8, token: u64, from: Address) -> b
 
 @(private)
 relay_receive :: proc(e: ^Endpoint, bytes: []u8, from: Address) {
-    if len(bytes) > RELAY_HEADER && from.kind != .Relay {
-        token := endian.unchecked_get_u64le(bytes[1:])
+    // One in another is nobody's.
+    if len(bytes) >= RELAY_HEADER+HEADER_BYTES && len(bytes) <= DATAGRAM_BYTES && from.kind != .Relay &&
+       endian.unchecked_get_u64le(bytes[8:]) == u64(Packet.Relay) && Packet(bytes[RELAY_HEADER+8]) != .Relay {
+        token := endian.unchecked_get_u64le(bytes)
         if relay_forward(e, bytes, token, from) { return }
         for slot in e.slots {
             c := slot.peer
@@ -186,15 +188,8 @@ relay_wrap :: proc(e: ^Endpoint, to: Address, size: int) -> (Address, int) {
     if c == nil { return {}, 0 }
     ip, out := to.ip, outgoing(e)
     copy(out[RELAY_HEADER:], out[:size])
-    out[0] = u8(Packet.Relay)
-    copy(out[1:RELAY_HEADER], ip[:])
+    header_write(out, endian.unchecked_get_u64le(ip[:]), .Relay)
     return c.address, size+RELAY_HEADER
-}
-
-// What comes by the relay says nothing for a moment after a direct path was found: the other end finds it next.
-@(private)
-relay_held :: proc(p: ^Peer, from: Address) -> bool {
-    return from.kind == .Relay && p.address.kind != .Relay && p.endpoint.now-p.moved_at < RELAY_HOLD
 }
 
 // Bytes per second that the connection may send now.

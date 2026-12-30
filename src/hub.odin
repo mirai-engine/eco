@@ -24,7 +24,7 @@ HUB_DAY :: 1024         // MiB that it relays in a day when it serves everybody
 Hub_Peer :: struct {
     id: tp.Connection,
     key: [32]byte,
-    published: Invite_Code,
+    published: Invite_Tag,
     published_at: time.Tick,
     tag: [32]byte, // of the invite it came with
     lookups: int,
@@ -116,15 +116,15 @@ hub_receive :: proc(data: rawptr, batch: []tp.Datagram) -> int {
     return kept
 }
 
-// Passes a packet of a pairing on to the other of the two, as it is. They check each other, by the number that
-// both show, and this end can no more stand between them than anybody on the path.
+// Passes a packet of a pairing on to the other of the two, as it is. They check each other, by the code, which this
+// end does not know, and it can no more stand between them than anybody on the path.
 hub_pairing :: proc(hub: ^Relay_Hub, datagram: tp.Datagram) {
     header, ok := parse_header(datagram.bytes)
-    if !ok || header.kind != .Code_Pair && header.kind != .Pair_Reply || len(datagram.bytes) > max(PAIR_REPLY_MAX, PAIR_FINAL_MAX) { return }
+    if !ok || header.kind == .Pair || len(datagram.bytes) > max(PAIR_REPLY_MAX, PAIR_FINAL_MAX) { return }
     from, _ := tp.address_to_endpoint(datagram.address)
     for &m in hub.matches {
         if m.sid != header.id || time.tick_since(m.began) >= MATCH_LIFE { continue }
-        way := 0 if header.kind == .Pair_Reply else 1 // from the host, or from who has the code
+        way := 0 if header.kind == .Pair_Reply || header.kind == .Found_Code else 1 // from the host, or from who has the code
         if !same_endpoint(from, m.ends[way]) || m.packets >= MATCH_PACKETS { continue }
         m.packets += 1
         copied := [1]tp.Datagram{{tp.address_from_endpoint(m.ends[1-way]), datagram.bytes}}
@@ -235,26 +235,26 @@ hub_announce :: proc(hub: ^Relay_Hub, guest: ^Hub_Peer) {
 }
 
 hub_message :: proc(hub: ^Relay_Hub, peer: ^Hub_Peer, message: []byte) {
-    code: Invite_Code
+    tag: Invite_Tag
     if len(message) > 0 && message[0] == byte(Hub_Message.Admit) { hub_admit(hub, peer, message[1:]); return }
     // With only an invite it can be introduced to whose it is, and nothing else.
-    if len(message) < 9 || !hub_admits(hub, peer.key, nil) { return }
-    copy(code[:], message[1:])
+    if len(message) < PUBLISH_BYTES || !hub_admits(hub, peer.key, nil) { return }
+    copy(tag[:], message[1:])
     switch Hub_Message(message[0]) {
     case .Publish:
-        if len(message) == 9 && (code == {} || valid_code(code)) { peer.published, peer.published_at = code, time.tick_now() }
+        if len(message) == PUBLISH_BYTES { peer.published, peer.published_at = tag, time.tick_now() }
     case .Lookup:
         peer.lookups += 1
-        if len(message) == 17 && peer.lookups <= HUB_LOOKUPS && valid_code(code) { introduce_invitation(hub, peer, code, get_u64(message[9:])) }
+        if len(message) == LOOKUP_BYTES && peer.lookups <= HUB_LOOKUPS && tag != {} { introduce_invitation(hub, peer, tag, get_u64(message[PUBLISH_BYTES:])) }
     case .Match, .Admit, .Guest:
     }
 }
 
 // Reject ambiguous codes and never introduce a peer to itself.
-introduce_invitation :: proc(hub: ^Relay_Hub, joiner: ^Hub_Peer, code: Invite_Code, sid: u64) {
+introduce_invitation :: proc(hub: ^Relay_Hub, joiner: ^Hub_Peer, tag: Invite_Tag, sid: u64) {
     host: ^Hub_Peer
     for &peer in hub.peers {
-        if peer.id == 0 || peer.published != code || time.tick_since(peer.published_at) >= 4*time.Second { continue }
+        if peer.id == 0 || peer.published != tag || time.tick_since(peer.published_at) >= 4*time.Second { continue }
         if host != nil || peer.key == joiner.key { return }
         host = &peer
     }
@@ -268,14 +268,12 @@ introduce_invitation :: proc(hub: ^Relay_Hub, joiner: ^Hub_Peer, code: Invite_Co
     }
     hub_match(hub, {sid = sid, host = host.key, ends = ends, began = time.tick_now()})
     for peer, i in ([2]^Hub_Peer{host, joiner}) {
-        other := joiner if i == 0 else host
-        message: [55]byte
+        message: [MATCH_BYTES]byte
         message[0] = byte(Hub_Message.Match)
-        code := code
-        copy(message[1:], code[:])
-        put_u64(message[9:], sid)
-        copy(message[17:], other.key[:])
-        relay_address(message[49:], ends[1-i])
+        tag := tag
+        copy(message[1:], tag[:])
+        put_u64(message[PUBLISH_BYTES:], sid)
+        relay_address(message[LOOKUP_BYTES:], ends[1-i])
         _ = tp.message_send(e, peer.id, 0, message[:])
     }
 }

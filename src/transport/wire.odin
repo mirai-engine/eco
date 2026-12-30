@@ -4,41 +4,46 @@ import "base:intrinsics"
 import "core:encoding/endian"
 import "core:encoding/varint"
 
-// Every datagram starts with its type in one byte. The handshake is in secure.odin. A Data datagram
-// carries the low 16 bits of its counter and the slot of the connection at the receiver, then a
-// sealed body: an acknowledgement and frames up to its end.
+// NX-WAN, version 1, which Nexus OS speaks too: docs/nxwan-wire-spec.md in its sources is the specification, and
+// golden.txt here has its vectors. Every number of a fixed size goes with the lowest byte first.
 //
-// The acknowledgement has the newest counter received, the one that arrived last and how long ago,
-// and which of those before the newest arrived, back to the oldest the other end may still wait
-// for. That goes as the lengths of the runs of arrived and missing ones in turn, so a long transfer
-// with few losses costs a few bytes.
-Packet :: enum u8 { Initiate = 1, Invited, Response, Retry, Denied, Data, Punch, Check, Unknown, Kem, Relay }
+// Every datagram starts with sixteen bytes in clear: the ConnID, which the end that receives it chose at random
+// and is all that says of which connection it is, the type in one byte, and a number in seven. Of a Data that is
+// the number of the datagram, which counts from 1. After them it has frames up to its end, sealed.
+Packet :: enum u8 { Hello = 1, Retry, Welcome, Data, Relay, Punch }
 
+// All but Ack ask for an acknowledgement. Numbers are LEB128 unless something else is said.
 @(private)
 Frame :: enum u8 {
-    Ping = 1,
-    Chunk, Chunk_End, // stream, offset, size, bytes; the end closes the stream after them
-    Window,           // stream, the offset it may send up to
+    Ack = 1,          // the newest datagram, microseconds it waited, how many runs, the runs
+    Chunk, Last, End, // stream, where the message starts, its size, from where of it, how many bytes; the bytes.
+                      // Last is the last message of that end, and End none: it has no more
+    Grant,            // stream, the place up to which it may send
     Streams,          // how many streams the other end may have opened in all
-    Reset,            // stream, code
-    Message, Sequenced, // channel, size, bytes
-    Extension,        // size, bytes
+    Cut,              // stream, code
+    Challenge, Echo,  // eight bytes, and the same ones back
+    Close,            // code
+    Ping,
+    Unreliable, Sequenced, // channel in a byte, size, bytes
     Addresses,        // this end's own addresses, for a coordinator
-    Introduce,        // key: asks a coordinator to introduce the peer of that key
-    Introduced,       // key, its addresses, none when it is not there or not yet; the token of a relay to it and the rate
+    Introduce,        // key: where is the peer that has it
+    Introduced,       // key, its address, others that it told, the token of a relay in eight bytes and its rate
     Agree,            // key: a coordinator may tell the peer of that key where this end is
-    Reconnect,        // key: as Introduce, for a connection there is with that peer and that went silent
-    Challenge,        // a stamp and a cookie, for an address that may be the other end's; whether it is another host
-    Echo,             // the same, from the other end; the first frame of its datagram
-    Close,            // code: all that this end accepted has arrived, and it accepts no more
-    Abort,            // reason, code: the connection failed or was given up
 }
 
-@(private) DATA_HEADER :: 5
+@(private) HEADER_BYTES :: 16
+@(private) NUMBER_MOST :: u64(1) << 56-1
 @(private) SENT_WINDOW :: 4096 // datagrams in flight: 100 Mbit/s over 250 ms, a little less with losses
-@(private) ACK_WINDOW :: SENT_WINDOW-1
-@(private) ACK_HEADER :: 8
-@(private) ACK_BYTES :: 900 // the most the runs of an acknowledgement take
+@(private) ACK_WINDOW :: 8127 // how far behind the newest datagram one is still told from a repeated one
+@(private) RUNS_MOST :: 127
+@(private) ACK_BYTES :: 300 // the most an acknowledgement takes: two bytes for nearly all of its runs
+
+// The number is of a Data, or what the type says.
+@(private)
+header_write :: proc(out: []u8, id: u64, packet: Packet, number: u64 = 0) {
+    endian.unchecked_put_u64le(out, id)
+    endian.unchecked_put_u64le(out[8:], u64(packet) | number << 8)
+}
 
 @(private)
 Writer :: struct {
@@ -124,8 +129,8 @@ take_u64 :: proc(r: ^Reader) -> u64 {
 
 @(private)
 take_number :: proc(r: ^Reader) -> u64 {
-    value, size, err := varint.decode_uleb128(r.rest[:min(len(r.rest), 10)])
-    if err != nil || value > u128(max(u64)) { r.failed, r.rest = true, nil; return 0 }
+    value, size, err := varint.decode_uleb128(r.rest[:min(len(r.rest), 9)])
+    if err != nil { r.failed, r.rest = true, nil; return 0 }
     r.rest = r.rest[size:]
     return u64(value)
 }
@@ -146,15 +151,16 @@ take_address :: proc(r: ^Reader) -> Address {
     ip: [16]u8
     copy(ip[:], take_bytes(r, 16))
     port := take_u16(r)
-    if kind > u8(max(Address_Kind)) { r.failed = true; return {} }
-    if Address_Kind(kind) == .Relay { return {} } // it means something only where it was made
-    if Address_Kind(kind) == .Memory { return address_memory(int(port)) }
-    return address_normalize(address_unmap(ip, port))
+    switch kind {
+    case u8(Address_Kind.IP4), u8(Address_Kind.IP6): return address_normalize(address_unmap(ip, port))
+    case u8(Address_Kind.Memory): return address_memory(int(port))
+    }
+    return {} // one that this end does not know how to use
 }
 
 // Bit i: the datagram i+1 before the newest one arrived.
 @(private)
-Arrivals :: [SENT_WINDOW/64]u64
+Arrivals :: [(ACK_WINDOW+1)/64]u64
 
 @(private)
 arrived :: #force_inline proc "contextless" (bits: ^Arrivals, behind: u64) -> bool {
@@ -194,45 +200,46 @@ arrivals_run :: proc "contextless" (bits: ^Arrivals, at, count: int, set: bool) 
     return min(i, count)-at
 }
 
-// The size of what follows, whether the first run arrived, and the runs. Those that do not fit in
-// budget bytes are left out: the other end takes those datagrams as lost.
+// How many runs there are, and the runs from the newest datagram back, of those that arrived and of those that did
+// not in turn. The first and the last are of those that did. Those that do not fit in budget bytes are left out:
+// the other end takes those datagrams as lost. count: how many before the newest one it is about.
 @(private)
-runs_write :: proc(w: ^Writer, bits: ^Arrivals, count, budget: int) -> (covered: int) {
-    start := w.used
-    end := start+min(budget, room(w))
-    put_u16(w, 0)
-    if count == 0 { return }
-    set := arrived(bits, 1)
-    put_u8(w, u8(set))
-    for covered < count {
-        run := arrivals_run(bits, covered, count, set)
-        if w.used+number_size(u64(run)) > end { break }
-        put_number(w, u64(run))
-        covered += run
-        set = !set
+runs_write :: proc(w: ^Writer, bits: ^Arrivals, count, budget: int) {
+    runs: [RUNS_MOST]int
+    size, used, at := min(budget, room(w))-1, 0, 0
+    for used < RUNS_MOST && (used == 0 || at < count) {
+        run := arrivals_run(bits, at, count, used & 1 == 0)
+        at += run
+        if used == 0 { run += 1 }
+        size -= number_size(u64(run))
+        if size < 0 { break }
+        runs[used] = run
+        used += 1
     }
-    endian.unchecked_put_u16le(w.buffer[start:][:2], u16(w.used-start-2))
-    return
+    if used & 1 == 0 { used -= 1 }
+    put_number(w, u64(used))
+    for run in runs[:used] { put_number(w, u64(run)) }
 }
 
-// Not ok: a run that is empty or goes past the window.
+// Which of the count datagrams before the newest one arrived. Not ok: runs that are empty, end with one of those that
+// did not arrive or go back past the first datagram.
 @(private)
-runs_read :: proc(r: ^Reader) -> (bits: Arrivals, count: u64, ok: bool) {
-    runs := Reader{rest = take_bytes(r, int(take_u16(r)))}
-    if r.failed { return }
-    if len(runs.rest) == 0 { return bits, 0, true }
-    set := take_u8(&runs) != 0
-    for len(runs.rest) > 0 {
-        run := take_number(&runs)
-        if run == 0 || run > ACK_WINDOW-count { return }
-        for i := count; set && i < count+run; {
+runs_read :: proc(r: ^Reader, newest: u64) -> (bits: Arrivals, count: u64, ok: bool) {
+    runs := take_number(r)
+    if r.failed || newest == 0 || runs > RUNS_MOST || runs & 1 == 0 { return }
+    total: u64
+    for n in 0..<runs {
+        run := take_number(r)
+        if run == 0 || run > newest-total { return }
+        // From here the bits are those of behind, which starts at one.
+        from, to := max(total, 1)-1, min(total+run-1, ACK_WINDOW)
+        for i := from; n & 1 == 0 && i < to; {
             offset := i%64
-            take := min(64-offset, count+run-i)
+            take := min(64-offset, to-i)
             bits[i/64] |= (max(u64) >> (64-take)) << offset
             i += take
         }
-        count += run
-        set = !set
+        total += run
     }
-    return bits, count, !runs.failed
+    return bits, min(total-1, ACK_WINDOW), !r.failed
 }

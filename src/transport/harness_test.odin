@@ -117,6 +117,34 @@ world_connect :: proc(t: ^testing.T, w: ^World, from := 1, to := 0) -> (opener, 
     return
 }
 
+// Bytes on a stream, for what is tested with a flow and not with messages: a message for each of so many. Takes what fits.
+@(private) PIECE :: 500
+
+@(private)
+stream_write :: proc(e: ^Endpoint, stream: Stream, bytes: []u8) -> (count: int, err: Error) {
+    if p, s := stream_find(e, stream); s == nil || s.finished || p.state != .Connected { return 0, .Gone }
+    for count < len(bytes) {
+        size := min(PIECE, len(bytes)-count)
+        err = stream_send_message(e, stream, bytes[count:][:size])
+        if err != nil { return count, nil if err == .Full else err }
+        count += size
+    }
+    return
+}
+
+@(private)
+stream_read :: proc(e: ^Endpoint, stream: Stream, buffer: []u8) -> (count: int, end: bool, err: Error) {
+    for {
+        message: []u8
+        ok: bool
+        message, ok, end, err = stream_read_message(e, stream, buffer[count:])
+        if err == .Too_Large { err = nil }
+        if !ok { return }
+        count += len(message)
+    }
+    return
+}
+
 // Moves time straight to the next thing that happens, as an event loop does: a datagram arrives or
 // an update is due. Only the endpoints it concerns are updated.
 @(private)

@@ -86,11 +86,10 @@ abrí Eco e iniciá los dos servidores. Usá la misma versión en los dos equipo
    Escribí los ocho caracteres que ves en la Mac y pulsá **Pair**. Podés omitir el
    guion y usar minúsculas. El código se usa una sola vez y
    vence a los cinco minutos de crearlo, incluso si te queda pendiente la aprobación.
-3. **Compará los ocho dígitos de verificación** que ahora aparecen en las dos pantallas.
-   Solo tenés que mirarlos. Si coinciden y reconocés la PC, aceptá en la Mac con
-   **Pair**. Si difieren o la solicitud es inesperada, elegí **Deny**.
+3. **Aceptá en la Mac** con **Pair** si reconocés la PC. No hay nada que comparar: la solicitud sólo
+   puede venir de quien tiene el código. Si es inesperada, elegí **Deny**.
 
-Podés dictar el código por teléfono y comparar los dígitos en la misma llamada. No hace
+Podés dictar el código por teléfono. No hace
 falta pegar un enlace ni abrir WhatsApp Web. Alguien con acceso a la otra pantalla debe
 poder leerla y operar Eco durante esos minutos.
 El emparejamiento agrega los equipos nuevos sin acceso. Los permisos para usar
@@ -101,7 +100,8 @@ PCs, y los datos viajan directamente entre ellas. Si los routers no dejan pasar 
 van comandos, agentes y archivos chicos, cifrados de punta a punta, y no la pantalla ni archivos grandes.
 Una vez vinculadas, `eco --host casa --pc route` en la Mac dice `udp` o `relay`.
 
-También podés escribir una dirección IP:puerto en lugar del código, con un nombre.
+También podés escribir una dirección IP:puerto en lugar del código, con un nombre. Ahí sí compará los ocho dígitos
+que muestran las dos pantallas.
 
 ## 3. Pedí los agentes desde tu Mac para una carpeta
 

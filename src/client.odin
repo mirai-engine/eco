@@ -53,6 +53,7 @@ Bridge :: struct {
     direct, introduced, hub: tp.Connection,
     coordinated, hub_ready: bool,
     dialed, hub_tried: time.Tick,
+    second: time.Tick, // when direct connected beside a link that is silent
     failure: tp.Disconnect_Reason,
     received: u64, // datagrams
     heard: time.Tick,
@@ -123,7 +124,7 @@ detach_local_stream :: proc(call: ^Local_Call) {
 dial :: proc(b: ^Bridge) {
     if b.dialed != {} { return }
     b.dialed, b.failure = time.tick_now(), .None
-    b.direct, _ = tp.endpoint_connect(&b.net.endpoint, {peer = b.peer, claim = b.claim, addresses = {b.address, b.last}})
+    b.direct, _ = tp.endpoint_connect(&b.net.endpoint, {peer = b.peer, claim = b.claim, addresses = {b.address, b.last}, nearby = b.net.lan_port})
 }
 
 dial_hub :: proc(b: ^Bridge) {
@@ -144,48 +145,67 @@ drop_hub :: proc(b: ^Bridge) {
     b.hub, b.hub_ready, b.coordinated = 0, false, false
 }
 
-// Of two attempts, the reason that says most: a refusal comes from the peer itself.
+// Of two attempts, the reason that says most.
 failure_rank :: proc(reason: tp.Disconnect_Reason) -> int {
     #partial switch reason {
-    case .Unauthorized, .Protocol, .Full: return 3
     case .No_Path: return 2
     case .Absent: return 1
     }
     return 0
 }
 
+// Who is refused hears nothing, like who asks where nobody is.
 connect_failure :: proc(reason: tp.Disconnect_Reason) -> string {
-    detail := "no authenticated direct path. The computer may be off, unreachable or not running Eco, or its key changed"
+    detail := "The computer may be off, unreachable, or not running this version of Eco, its key may have changed, or it does not allow this device or not this folder"
     #partial switch reason {
-    case .Unauthorized: detail = "that computer does not allow this device, or not this folder"
-    case .Protocol: detail = "that computer runs another version of Eco. Update both"
-    case .Full: detail = "that computer has too many connections"
-    case .No_Path: detail = "no authenticated direct path. The coordinator reached that computer, and nothing gets through between the two networks"
-    case .Absent: detail = "no authenticated direct path. That computer does not answer at its address, and at the coordinator it is not there or does not know this device"
+    case .No_Path: detail = "The coordinator reached that computer, and nothing gets through between the two networks, or it does not allow this folder"
+    case .Absent: detail = "That computer does not answer at its address, and at the coordinator it is not there or does not know this device"
     }
-    return fmt.tprintf("cannot establish Noise session: %s", detail)
+    return fmt.tprintf("cannot establish Noise session: no authenticated direct path. %s", detail)
+}
+
+SILENCE :: 3*time.Second // on a link with an open stream, which brings something every two seconds
+
+// A computer that restarted does not say that it forgot the link. When the link is silent a second one is tried
+// beside it: once that has been there for a while and the first still says nothing, it takes its place.
+tick_silence :: proc(b: ^Bridge, now: time.Tick) {
+    e := &b.net.endpoint
+    if time.tick_diff(b.heard, now) < SILENCE {
+        if b.direct != 0 { _ = tp.endpoint_abort(e, b.direct); b.direct, b.second = 0, {} }
+        return
+    }
+    if b.direct == 0 {
+        b.direct, _ = tp.endpoint_connect(e, {peer = b.peer, claim = b.claim, addresses = {b.address, tp.address_from_endpoint(link_remote(&b.link))},
+                                          nearby = b.net.lan_port})
+        b.second = {}
+    } else if b.second != {} && time.tick_diff(b.second, now) >= time.Second {
+        next := b.direct
+        b.direct, b.second = 0, {}
+        lose_link(b, .Closed)
+        b.link = {net = &b.net, id = next}
+        b.received, b.heard = 0, now
+    }
 }
 
 tick_dial :: proc(b: ^Bridge, now: time.Tick) {
     e := &b.net.endpoint
     if b.link.id != 0 {
-        // An open stream brings something every two seconds. After that the peer, or the way to it, has moved,
-        // and the coordinator says where it is.
+        // After a silence the peer, or the way to it, has moved, and the coordinator says where it is.
         stats, _ := tp.connection_stats(e, b.link.id)
         if stats.packets_received != b.received || !bridge_busy(b) {
             b.received, b.heard = stats.packets_received, now
         }
-        b.coordinated ||= time.tick_diff(b.heard, now) >= 3*time.Second
+        b.coordinated ||= time.tick_diff(b.heard, now) >= SILENCE
         if b.relay.address.kind != .None && b.coordinated && b.hub == 0 && time.tick_diff(b.hub_tried, now) >= time.Second {
             dial_hub(b)
             _ = tp.connection_coordinator(e, b.link.id, b.hub)
         }
         if b.hub_ready && mapping_external(&b.mapping) != b.mapping.told { mapping_advertise(&b.mapping, e, b.hub, true) }
+        tick_silence(b, now)
         return
     }
     if b.dialed == {} { return }
-    refused := failure_rank(b.failure) == 3
-    if b.relay.address.kind != .None && b.introduced == 0 && b.hub == 0 && !refused {
+    if b.relay.address.kind != .None && b.introduced == 0 && b.hub == 0 {
         if time.tick_diff(b.dialed, now) < 500*time.Millisecond && b.direct != 0 { return }
         if time.tick_diff(b.dialed, now) < CONNECT_SECONDS*time.Second {
             dial_hub(b)
@@ -193,7 +213,7 @@ tick_dial :: proc(b: ^Bridge, now: time.Tick) {
             return
         }
     }
-    if refused || b.direct == 0 && b.introduced == 0 {
+    if b.direct == 0 && b.introduced == 0 {
         text := connect_failure(b.failure)
         end_dial(b)
         for call in b.calls { if call != nil && call.waiting > 0 { call.waiting = 0; local_failure(call, text) } }
@@ -216,6 +236,7 @@ bridge_event :: proc(b: ^Bridge, event: tp.Event) {
             return
         }
         if event.connection != b.direct && event.connection != b.introduced { return }
+        if b.link.id != 0 { b.second = time.tick_now(); return }
         b.coordinated = event.connection == b.introduced
         if b.coordinated { b.introduced = 0 } else { b.direct = 0 }
         b.link = {net = &b.net, id = event.connection}
@@ -254,6 +275,8 @@ lose_link :: proc(b: ^Bridge, reason: tp.Disconnect_Reason) {
     }
     b.last = {} if link_relayed(&b.link) else tp.address_from_endpoint(link_remote(&b.link))
     b.link = {}
+    _ = tp.endpoint_abort(&b.net.endpoint, b.direct)
+    b.direct, b.second = 0, {}
     drop_hub(b)
 }
 

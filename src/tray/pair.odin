@@ -82,8 +82,12 @@ is_address :: proc(input: string) -> bool { return !eco.is_unattended(input) && 
 // While the other computer answers.
 pairing :: proc(a: ^App, y: int) -> int {
     fill(a, {M, y, a.width-2*M, CODE_H}, card, CARD_R)
-    digits := verification_digits(a.result)
-    text(a, {M, y+(12 if digits != "" else 40), a.width-2*M, 20}, "Press Pair on the other computer if it shows this number" if digits != "" else "Looking for the other computer…", muted, center = true)
+    // By address the two compare a number. With a code there is nothing to compare.
+    digits, found := verification_digits(a.result), strings.contains(a.result, eco.PAIR_WAITS)
+    said := "Looking for the other computer…"
+    if digits != "" { said = "Press Pair on the other computer if it shows this number" }
+    else if found { said = "Press Pair on the other computer" }
+    text(a, {M, y+(12 if digits != "" else 40), a.width-2*M, 20}, said, muted, center = true)
     text(a, {M, y+36, a.width-2*M, 26}, digits, accent, .Title, true)
     right := a.width-X+6
     button_left(a, &right, y+CODE_H-21, "Cancel", {kind = .CancelTask}, .Quiet)

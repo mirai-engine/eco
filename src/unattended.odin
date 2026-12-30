@@ -775,7 +775,7 @@ use_unattended :: proc(n: ^Net, v: ^Unattended_Code) -> (row: string, remote: ne
                 switch event.connection {
                 case link.id: return "", {}, true, "the other computer stopped answering. Try the same invite again within a minute"
                 case hub:
-                    hub, refused = 0, event.reason == .Unauthorized
+                    hub, refused = 0, event.reason == .Connect_Timeout
                     if refused { _ = tp.endpoint_abort(e, introduced); introduced = 0 }
                 case direct, introduced:
                     if event.connection == direct { direct = 0 } else { introduced = 0 }
@@ -785,13 +785,12 @@ use_unattended :: proc(n: ^Net, v: ^Unattended_Code) -> (row: string, remote: ne
             }
         }
         if link.id == 0 {
-            if failure_rank(failure) == 3 { return "", {}, false, UNATTENDED_GONE if failure == .Unauthorized else connect_failure(failure) }
-            if refused && direct == 0 { return "", {}, true, "the coordinator does not know this invite. It was used, expired or was withdrawn, or that computer is off" }
+            if refused && direct == 0 { return "", {}, false, "the coordinator does not know this invite, or does not answer. It was already used, expired or was withdrawn, or that computer is off" }
             if v.relay.port != 0 && introduced == 0 && hub == 0 && failure == .None && !refused && (direct == 0 || time.tick_since(began) >= 500*time.Millisecond) {
                 hub, _ = tp.endpoint_connect(e, {peer = v.relay_key, claim = pass[:], addresses = relay_addresses({address = tp.address_from_endpoint(v.relay), key = v.relay_key}, &known)})
                 introduced, _ = tp.endpoint_connect(e, {peer = v.host, claim = claim[:], coordinator = hub})
             } else if direct == 0 && introduced == 0 {
-                return "", {}, true, "that computer does not answer. It may be off, or on another network without a coordinator"
+                return "", {}, failure_rank(failure) > 0, "that computer does not answer. It may be off, or on another network without a coordinator, or the invite was already used, expired or was withdrawn"
             }
         } else {
             if stream == nil && time.tick_since(ask) >= 200*time.Millisecond {

@@ -241,7 +241,7 @@ def main():
                 for _ in range(8):
                     route(stack.enter_context(client(address)), "udp", address)
                 with client(address) as env:
-                    assert b"too many connections" in rejected(env, *HOST, "route")
+                    assert b"no authenticated direct path" in rejected(env, *HOST, "route")
                 with client(address, "server_only") as env:
                     route(env, "udp", address)
 

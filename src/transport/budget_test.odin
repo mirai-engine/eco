@@ -56,8 +56,10 @@ one_peer_cannot_make_us_hold_more_than_its_budget :: proc(t: ^testing.T) {
                 for _ in 0..<CHUNKS_MOST {
                     put_u8(&w, u8(Frame.Chunk))
                     put_number(&w, u64(rand.int_max(32)*2))
-                    put_number(&w, u64(rand.int_max(GAPS_MOST/32-1)*256))
-                    put_u16(&w, 1)
+                    put_number(&w, 0)
+                    put_number(&w, 32_000)
+                    put_number(&w, u64(rand.int_max(GAPS_MOST/32-2)*124))
+                    put_number(&w, 1)
                     put_u8(&w, 7)
                 }
                 datagram_send(p, &w, false)
@@ -81,7 +83,7 @@ one_peer_cannot_make_us_hold_more_than_its_budget :: proc(t: ^testing.T) {
     }
 }
 
-// Strangers leave nothing behind: neither noise, nor handshakes for another key, nor those of a key that
+// Strangers leave nothing behind: neither noise, nor a Hello without a cookie, nor that of a key that
 // is refused. A copy of the handshake of one that is admitted costs a few KiB until it is dropped.
 @(test)
 who_has_not_proved_itself_costs_next_to_nothing :: proc(t: ^testing.T) {
@@ -90,42 +92,49 @@ who_has_not_proved_itself_costs_next_to_nothing :: proc(t: ^testing.T) {
     counted_init(&w, 3, &memory, {max_connections = 200})
     defer counted_destroy(&w, &memory)
     w.admitted = false
-    buffer: [PACKET_BYTES]u8
-    send :: proc(w: ^World, bytes: []u8) {
-        batch := [1]Datagram{{address_memory(0), bytes}}
-        sim_send(&w.sim.endpoints[2], batch[:])
+    send :: proc(w: ^World, hello: ^Recorded) {
+        for &part in hello.parts[:hello.count] {
+            batch := [1]Datagram{{address_memory(0), part.bytes[:part.size]}}
+            sim_send(&w.sim.endpoints[2], batch[:])
+        }
         w.endpoints[0].guard.failed = {} // as from many addresses
         world_step(w, 0.02)
         ensure(len(w.endpoints[0].events) == 0, "the application hears nothing")
     }
-    send(&w, initiate_of(&w, buffer[:], {}))
+    first := hello_of(&w, {})
+    send(&w, &first)
     before := memory.current_memory_allocated
     allocations := memory.total_allocation_count
     for i in 0..<600 {
+        hello := hello_of(&w, {})
         switch i%3 {
         case 0:
-            crypto.rand_bytes(buffer[:])
-            buffer[0] = u8(1+rand.int_max(int(max(Packet))))
-            send(&w, buffer[:])
-        case 1: send(&w, initiate_of(&w, buffer[:], {}))
-        case 2:
-            initiate := initiate_of(&w, buffer[:], {})
-            initiate[len(initiate)-1] ~= 1
-            send(&w, initiate)
+            crypto.rand_bytes(hello.parts[0].bytes[:])
+            hello.parts[0].bytes[8] = u8(1+rand.int_max(int(max(Packet))))
+        case 1:
+        case 2: hello.parts[0].bytes[hello.parts[0].size-1] ~= 1
         }
+        send(&w, &hello)
     }
-    testing.expect(t, w.asked > 150, "keys were refused")
+    testing.expect_value(t, w.asked, 0)
     testing.expect_value(t, memory.current_memory_allocated, before)
     testing.expect_value(t, memory.total_allocation_count, allocations)
 
+    // With the cookie of its address and a key that is refused, only for as long as it takes to say so.
+    for _ in 0..<100 { hello := hello_of(&w, {}); prove(w.endpoints[0], &hello, address_memory(2)); send(&w, &hello) }
+    testing.expect_value(t, w.asked, 100)
+    testing.expect_value(t, memory.current_memory_allocated, before)
+
     w.admitted = true
     COPIES :: 100
-    for _ in 0..<COPIES { send(&w, initiate_of(&w, buffer[:], {})) }
+    for _ in 0..<COPIES { hello := hello_of(&w, {}); prove(w.endpoints[0], &hello, address_memory(2)); send(&w, &hello) }
     each := int(memory.current_memory_allocated-before)/COPIES
     fmt.printfln("a copied handshake holds %d bytes", each)
     testing.expect(t, each < 12 << 10)
     for _ in 0..<600 { world_step(&w, 0.02); testing.expect_value(t, len(w.endpoints[0].events), 0) }
-    testing.expect_value(t, memory.current_memory_allocated, before)
+    // The map of the ConnIDs keeps its size.
+    delete_kept := int(memory.current_memory_allocated-before)
+    testing.expectf(t, delete_kept < 32 << 10 && len(w.endpoints[0].ids) == 0, "%d", delete_kept)
 }
 
 // One stream that grew and is then not read leaves room for another to grow, though it wanted more than

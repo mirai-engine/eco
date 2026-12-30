@@ -116,8 +116,8 @@ a_waiting_sequenced_message_gives_way_and_a_full_queue_says_so :: proc(t: ^testi
     testing.expect(t, full)
 }
 
-// The opener's datagrams start coming from another address: its connection goes on from there, and
-// once the opener answered there, so do the acceptor's. A datagram replayed from a third moves nothing.
+// The opener's datagrams start coming from another address: its connection goes on from there, and so do the
+// acceptor's at once. A datagram replayed from a third moves nothing.
 @(test)
 a_connection_follows_its_other_end_and_a_replay_moves_nothing :: proc(t: ^testing.T) {
     w: World
@@ -148,10 +148,10 @@ a_connection_follows_its_other_end_and_a_replay_moves_nothing :: proc(t: ^testin
     message_send(client, a, 0, []u8{2})
     _, found = world_wait(&w, 0, .Message)
     stats, _ := connection_stats(server, b)
-    testing.expect(t, found && stats.address == address_memory(1), "it is not proven yet")
+    q := peer_from(server, b)
+    testing.expect(t, found && stats.address == address_memory(2) && !q.proven, "it moved, and that is not proven yet")
     for _ in 0..<25 { world_step(&w) }
-    stats, _ = connection_stats(server, b)
-    testing.expect(t, stats.address == address_memory(2), "a round trip later it moved")
+    testing.expect(t, q.proven && q.address == address_memory(2), "a round trip later it is")
     message_send(server, b, 0, []u8{3})
     _, found = world_wait(&w, 1, .Message)
     testing.expect(t, found, "the answers follow")
@@ -208,9 +208,10 @@ both_ends_hear_how_a_connection_ends :: proc(t: ^testing.T) {
     event, found := world_wait(&w, 0, .Disconnected, 0.1)
     testing.expect(t, found && event.connection == b && event.reason == .Closed && event.code == 42 && event.delivered)
     event, found = world_wait(&w, 1, .Disconnected, 0.1)
-    testing.expect(t, found && event.connection == a && event.reason == .Closed && event.code == 0 && event.delivered)
+    testing.expect(t, found && event.connection == a && event.reason == .Closed && event.code == 42 && event.delivered)
 
-    // The slot is taken again: the old handle does not name the new connection.
+    // The slot is taken again, once nobody can ask about the old one: its handle does not name the new connection.
+    for _ in 0..<3100 { world_step(&w) }
     a2, b2, _ := world_connect(t, &w)
     testing.expect(t, a2 != a && b2 != b && u32(b2) == u32(b))
     testing.expect_value(t, message_send(w.endpoints[0], b, 0, nil), Error.Gone)
@@ -245,7 +246,7 @@ an_idle_connection_costs_little_and_stays :: proc(t: ^testing.T) {
     before := count(&w, a)
     start, updates := w.sim.now, 0
     for w.sim.now-start < 60 { world_next(&w, 60) }
-    testing.expectf(t, count(&w, a)-before <= 10, "%d datagrams in the first minute", count(&w, a)-before)
+    testing.expectf(t, count(&w, a)-before <= 18, "%d datagrams in the first minute", count(&w, a)-before)
     before = count(&w, a)
     start = w.sim.now
     for w.sim.now-start < 3600 {
@@ -253,8 +254,8 @@ an_idle_connection_costs_little_and_stays :: proc(t: ^testing.T) {
         for e in w.endpoints { testing.expect(t, len(e.events) == 0, "nothing happens") }
     }
     datagrams := count(&w, a)-before
-    testing.expectf(t, datagrams <= 2*(3600/20+2), "%d datagrams in an hour", datagrams)
-    testing.expectf(t, updates <= 8*(3600/20+2), "%d updates in an hour", updates)
+    testing.expectf(t, datagrams <= 2*(3600/10+2), "%d datagrams in an hour", datagrams)
+    testing.expectf(t, updates <= 8*(3600/10+2), "%d updates in an hour", updates)
     message_send(w.endpoints[1], a, 0, []u8{1})
     start = w.sim.now
     for w.sim.now-start < 1 && len(w.endpoints[0].events) == 0 { world_next(&w, 60) }
@@ -311,94 +312,34 @@ the_time_an_update_is_due_is_never_late :: proc(t: ^testing.T) {
     testing.expectf(t, found && w.sim.now-start < 0.3, "it arrives %.0f ms later", (w.sim.now-start)*1e3)
 }
 
-// State that goes in the datagrams by itself: each write is resolved once, as what it was, one that
-// a newer one overtook is not read, and a bulk stream does not hold it back.
-@(test)
-an_extension_adds_to_datagrams_and_hears_their_fate :: proc(t: ^testing.T) {
-    State :: struct {
-        left, written: int,
-        fate: map[u64]bool,
-        read: map[u64]bool,
-        newest: u64,
-        ordered: bool,
-    }
-    states: [2]State
-    states[0].ordered = true
-    defer for s in states { delete(s.fate); delete(s.read) }
-    w: World
-    world_init(&w, 2)
-    defer world_destroy(&w)
-    for e, i in w.endpoints {
-        e.desc.extension = {&states[i],
-            proc(data: rawptr, c: Connection, number: u64, out: []u8) -> int {
-                s := (^State)(data)
-                if s.left == 0 { return 0 }
-                s.left -= 1
-                s.written += 1
-                for &b in out[:200] { b = u8(number) }
-                return 200
-            },
-            proc(data: rawptr, c: Connection, number: u64, bytes: []u8) -> bool {
-                s := (^State)(data)
-                s.ordered &&= number > s.newest
-                s.newest = number
-                s.read[number] = true
-                return len(bytes) == 200 && bytes[0] == u8(number)
-            },
-            proc(data: rawptr, c: Connection, number: u64, received: bool) {
-                s := (^State)(data)
-                ensure(number not_in s.fate, "a datagram is resolved once")
-                s.fate[number] = received
-            }}
-    }
-    a, _, _ := world_connect(t, &w)
-    world_conditions(&w, {latency = 0.02, loss = 0.05, jitter = 0.003, bandwidth = 2.5e6})
-    bulk, _ := stream_open(w.endpoints[1], a)
-    data: [64 << 10]u8
-    for step in 0..<6000 {
-        if step < 5000 {
-            stream_write(w.endpoints[1], bulk, data[:])
-            if step%16 == 0 { states[1].left += 1; extension_send(w.endpoints[1], a) }
-        }
-        world_step(&w)
-        for event in w.endpoints[0].events { if event.kind == .Stream { for { n, _ := stream_read(w.endpoints[0], event.stream, data[:]) or_break; if n == 0 { break } } } }
-        for event in w.endpoints[1].events { testing.expectf(t, event.kind != .Disconnected, "%v", event) }
-    }
-    s := &states[1]
-    testing.expect_value(t, s.written, 313)
-    testing.expect_value(t, len(s.fate), s.written)
-    testing.expect(t, states[0].ordered && len(states[0].read) > 280, "most are read, in order")
-    received := 0
-    for number, arrived in s.fate {
-        if arrived { received += 1; testing.expect(t, number in states[0].read, "what is said to have arrived was read") }
-    }
-    testing.expect(t, received > 280)
-}
-
 @(test)
 runs_of_arrivals_read_back_and_refuse_what_does_not_add_up :: proc(t: ^testing.T) {
     buffer: [2000]u8
     for loss in ([]int{0, 2, 50, 100}) {
         for count in ([]int{0, 1, 63, 64, 65, 700, ACK_WINDOW}) {
-            for budget in ([]int{3, 100, len(buffer)}) {
+            for budget in ([]int{4, 100, len(buffer)}) {
                 bits: Arrivals
                 for i in 0..<ACK_WINDOW { if rand.int_max(100) >= loss { arrivals_mark(&bits, u64(i+1)) } }
                 w := Writer{buffer = buffer[:]}
-                covered := runs_write(&w, &bits, count, budget)
-                testing.expect(t, w.used <= budget && covered <= count)
-                testing.expect(t, covered == count || budget < len(buffer) || loss == 50 && count == ACK_WINDOW, "all of them fit")
+                runs_write(&w, &bits, count, budget)
+                testing.expect(t, w.used <= budget)
                 r := Reader{rest = buffer[:w.used]}
-                got, got_count, ok := runs_read(&r)
-                testing.expect(t, ok && int(got_count) == covered && len(r.rest) == 0)
+                got, covered, ok := runs_read(&r, u64(count)+1)
+                testing.expect(t, ok && int(covered) <= count && len(r.rest) == 0)
+                // What is left out at the end did not arrive, unless there was no room for it.
+                last := count
+                for last > 0 && !arrived(&bits, u64(last)) { last -= 1 }
+                testing.expect(t, int(covered) == last || budget < len(buffer) || loss == 50 && count >= 100 || loss == 2 && count == ACK_WINDOW, "all of them fit")
                 for i in 1..=ACK_WINDOW {
-                    if arrived(&got, u64(i)) != (i <= covered && arrived(&bits, u64(i))) { testing.fail_now(t, "each bit reads back") }
+                    if arrived(&got, u64(i)) != (i <= int(covered) && arrived(&bits, u64(i))) { testing.fail_now(t, "each bit reads back") }
                 }
             }
         }
     }
-    for bytes in ([][]u8{{3, 0, 1, 0, 5}, {4, 0, 1, 255, 255, 1}, {3, 0, 1, 5}, {2, 0, 1, 128}, {5, 0, 0, 255, 31, 1, 0}}) {
+    // None, an even number, too many, one that is empty, one past the first datagram, and one that is cut short.
+    for bytes in ([][]u8{{0}, {2, 1, 1}, {129, 1, 1}, {3, 1, 0, 1}, {1, 101}, {3, 90, 5, 6}, {3, 1, 1}}) {
         r := Reader{rest = bytes}
-        _, _, ok := runs_read(&r)
+        _, _, ok := runs_read(&r, 100)
         testing.expectf(t, !ok, "%v is refused", bytes)
     }
 }
@@ -416,8 +357,8 @@ hostile_bytes_end_a_connection_at_worst :: proc(t: ^testing.T) {
     for _ in 0..<3000 {
         size := 1+rand.int_max(PACKET_BYTES)
         for &byte in buffer[:size] { byte = u8(rand.uint32()) }
-        buffer[0] = u8(rand.int_max(int(max(Packet))+2))
-        if rand.int_max(2) == 0 { buffer[3], buffer[4] = 0, 0 }
+        id := (peer_from(w.endpoints[1], a) if rand.int_max(2) == 0 else peer_from(w.endpoints[0], b)).id
+        if rand.int_max(2) == 0 { header_write(buffer[:], id, Packet(rand.int_max(int(max(Packet))+2)), u64(rand.int_max(300))) }
         batch := [1]Datagram{{address_memory(rand.int_max(2)), buffer[:size]}}
         stranger.send(stranger.data, batch[:])
         world_step(&w)
@@ -425,7 +366,7 @@ hostile_bytes_end_a_connection_at_worst :: proc(t: ^testing.T) {
     }
     testing.expect(t, peer_from(w.endpoints[1], a) != nil && peer_from(w.endpoints[0], b) != nil, "the connection holds")
 
-    // Some of them are an Abort, after which the receiver stays for three seconds to answer copies: it has
+    // Some of them are a Close, after which the receiver stays for three seconds to answer copies: it has
     // ended for the application, and what is left is given up for the next connection.
     ended := 0
     for _ in 0..<2000 {
@@ -440,7 +381,6 @@ hostile_bytes_end_a_connection_at_worst :: proc(t: ^testing.T) {
             p = peer_from(w.endpoints[1], a)
         }
         datagram := datagram_begin(p)
-        if rand.int_max(4) == 0 { datagram.used = 0 }
         size := rand.int_max(60)
         for &byte in datagram.buffer[datagram.used:][:size] { byte = u8(rand.int_max(16)) }
         datagram.used += size
@@ -450,67 +390,27 @@ hostile_bytes_end_a_connection_at_worst :: proc(t: ^testing.T) {
     testing.expectf(t, ended > 500, "%d ended", ended)
 }
 
-// The accepting end crashes and comes back. An end that only waits for a stream learns it in little
-// more than a second, and one that comes back later, soon after, also while its application goes on
-// sending. A stranger that asks hears nothing.
+// The accepting end crashes and comes back. It does not say that it forgot, so the opener finds out as of a path that
+// is gone. A new connection is there at once.
 @(test)
-an_end_that_restarted_is_noticed :: proc(t: ^testing.T) {
-    for run in 0..<4 {
-        away, talks := f64(run%2)*6, run >= 2
-        w: World
-        world_init(&w, 3)
-        defer world_destroy(&w)
-        world_conditions(&w, {latency = 0.02, loss = 0.05})
-        a, _, _ := world_connect(t, &w)
-        s, _ := stream_open(w.endpoints[1], a)
-        stream_write(w.endpoints[1], s, []u8{1})
-        _, found := world_wait(&w, 0, .Stream)
-        testing.expect(t, found)
-        // It says no goodbye.
-        w.endpoints[0].desc.transport.send = proc(data: rawptr, batch: []Datagram) {}
-        for start := w.sim.now; w.sim.now-start < away; { if talks { message_send(w.endpoints[1], a, 0, []u8{1}) }; world_step(&w) }
-        endpoint_destroy(w.endpoints[0])
-        world_endpoint(&w, 0)
-        start := w.sim.now
-        event: Event
-        for found = false; !found && w.sim.now-start < 10; {
-            if talks { message_send(w.endpoints[1], a, 0, []u8{1}) }
-            world_step(&w)
-            event, found = event_find(w.endpoints[1], .Disconnected)
-        }
-        testing.expectf(t, found && event.connection == a && event.reason == .Forgotten && w.sim.now-start < 2.5,
-            "%v after %.1f s", event.reason, w.sim.now-start)
-        testing.expect_value(t, try_connect(&w, {peer = w.keys[0].public}), Disconnect_Reason.None)
-
-        sent := w.sim.endpoints[0].line.stats.sent
-        check_send(w.endpoints[2], address_memory(0), .Check, 77, 1, mac_key(w.keys[2].public))
-        for _ in 0..<100 { world_step(&w) }
-        testing.expect_value(t, w.sim.endpoints[0].line.stats.sent, sent)
-    }
-}
-
-// Somebody on the path, who sees the nonce of a Check, says that a connection is forgotten which answers.
-@(test)
-a_forged_unknown_ends_nothing_that_answers :: proc(t: ^testing.T) {
+an_end_that_restarted_is_a_path_that_is_gone :: proc(t: ^testing.T) {
     w: World
-    world_init(&w, 3)
+    world_init(&w, 2)
     defer world_destroy(&w)
-    world_conditions(&w, {latency = 0.05})
-    a, b, _ := world_connect(t, &w)
-    p := peer_from(w.endpoints[1], a)
-    for _ in 0..<20 {
-        p.probes, p.check = CHECK_PROBES, 5
-        bytes: [UNKNOWN_BYTES]u8
-        writer := Writer{buffer = bytes[:]}
-        put_u8(&writer, u8(Packet.Unknown))
-        put_u64(&writer, p.salt)
-        put_u64(&writer, p.check)
-        remac(w.endpoints[0], bytes[:])
-        forge(w.endpoints[1], bytes[:], address_memory(0))
-        testing.expect_value(t, p.forgotten, w.endpoints[1].now)
-        for _ in 0..<300 { world_step(&w) }
-    }
-    testing.expect(t, peer_from(w.endpoints[1], a) != nil && peer_from(w.endpoints[0], b) != nil)
+    world_conditions(&w, {latency = 0.02, loss = 0.05})
+    a, _, _ := world_connect(t, &w)
+    s, _ := stream_open(w.endpoints[1], a)
+    stream_write(w.endpoints[1], s, []u8{1})
+    _, found := world_wait(&w, 0, .Stream)
+    testing.expect(t, found)
+    // It says no goodbye.
+    w.endpoints[0].desc.transport.send = proc(data: rawptr, batch: []Datagram) {}
+    endpoint_destroy(w.endpoints[0])
+    world_endpoint(&w, 0)
+    testing.expect_value(t, try_connect(&w, {peer = w.keys[0].public}), Disconnect_Reason.None)
+    event: Event
+    event, found = world_wait(&w, 1, .Disconnected, 16)
+    testing.expect(t, found && event.connection == a && event.reason == .Timeout)
 }
 
 // The path goes for good while one end waits for a stream and the other has nothing to say.

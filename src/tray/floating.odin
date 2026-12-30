@@ -239,7 +239,8 @@ draw_popup :: proc(a: ^App, now: u64) {
     title := request_text(a)
     height := EDGE+paragraph(p, 0, 0, POPUP_W-2*EDGE, title, draw = false)
     body := height+8
-    if pair { height += 56 }
+    digits := pair && a.status.pending.code != eco.PAIR_KNOWN
+    if pair { height += 56 if digits else 27 }
     if agents { height += 60 }
     note := a.message if !a.visible else ""
     if note != "" { height += 8+paragraph(p, 0, 0, POPUP_W-2*EDGE, note, draw = false, size = .Small) }
@@ -247,10 +248,13 @@ draw_popup :: proc(a: ^App, now: u64) {
     popup_place(p, height)
     if !begin_float(p, POPUP_BG, CARD_R) { return }
     y := EDGE+paragraph(p, EDGE, EDGE, POPUP_W-2*EDGE, title, ink)
-    if pair {
+    if digits {
         text(p, {EDGE, body, 200, 26}, a.status.pending.code, accent, .Title)
         text(p, {EDGE, body+29, POPUP_W-2*EDGE, 18}, "Pair only if the other screen shows this number.", 0xc3d6d3, .Small)
         y += 56
+    } else if pair {
+        text(p, {EDGE, body, POPUP_W-2*EDGE, 18}, "It has the code that you made here.", 0xc3d6d3, .Small)
+        y += 27
     }
     if agents {
         provider_chips(p, EDGE, body+12, a.agent_mask, {kind = .AskedProvider})
