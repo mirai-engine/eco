@@ -113,8 +113,8 @@ request for up to five minutes. A newer request of the device, for agents, a fol
 screen, replaces it.
 
 On the **agent computer** a window asks by itself. Select Codex, Claude Code or Antigravity in any combination and
-choose **Allow once**, **Always allow** or **Deny**. Subscription statistics are not included unless you turn on
-**Share my usage limits** there or on the page of the device. With the CLI choose `usage` or `no-usage`. Sending prompts can spend quota either way.
+choose **Allow once**, **Always allow** or **Deny**. Sending prompts spends the quota of those accounts, so the other computer also sees
+their usage limits.
 An approval covers the selected agents for that device and folder. It adds no file,
 desktop or shell permissions on either computer.
 
@@ -132,19 +132,18 @@ the owner can use the same approval flow from the CLI. Copy the ticket from the
 
 ```sh
 eco control pending
-eco control allow-agents "$TICKET" always codex,claude,agy usage
+eco control allow-agents "$TICKET" always codex,claude,agy
 ```
 
-It lasts `once` or `always`. Use `no-usage` to withhold
-limits. To decline, run `eco control reject-agents "$TICKET"`. To end a one-connection
+It lasts `once` or `always`. To decline, run `eco control reject-agents "$TICKET"`. To end a one-connection
 grant, run `eco control end-agents "$MAC_PUB"` with the requesting device's public key.
 
 ### Preauthorize an unattended agent computer
 
 On the agent computer, **mac → Use my AI accounts** allows
-all three CLIs and usage reporting on any of its folders, and the choices under it change that.
-For one folder use `eco --host mac --share mirai agents allow --no-usage codex claude`.
-Omitting `--no-usage` enables limits. Each manual grant replaces the
+all three CLIs on any of its folders, and the choices under it change that.
+For one folder use `eco --host mac --share mirai agents allow codex claude`.
+Each manual grant replaces the
 previous policy for this guest. An empty folder or omitted `--share` lets it use the agents on
 **any** of its folders. An interactive request always specifies a folder.
 `eco access list` shows saved
@@ -170,7 +169,7 @@ With a named folder, open that one as the project in T3 Code.
 - Eco changes only the entries it added. Your names, colors and on/off choices survive **Update
   T3 Code**. The previous file is kept as `ECO_HOME/t3-settings.backup.json`.
 - A settings file with comments or errors is left unchanged. Use the manual steps below.
-- With the limits approved, Eco also adds the usage source. Eco Control serves it while open.
+- Eco also adds the source of the usage limits. Eco Control serves it while open.
 - Choose **Update T3 Code** after moving Eco or approving other agents or another folder.
 - **Remove from T3 Code** or `eco --host casa t3 remove` works while casa is off. It does not end
   casa's folder grant or your approval there.
@@ -229,7 +228,7 @@ and keeps up to 100 per device. **Revoking the agents or removing the device del
 
 ## Subscription limits
 
-Enable **Share limits** at approval. **Add to T3 Code** sets up the source and refreshes it every
+Whoever may use the agents also sees their limits. **Add to T3 Code** sets up the source and refreshes it every
 five minutes for all added computers while Eco Control is open. Without the tray, run
 `eco --host casa usage --serve 9843` in the foreground. Add
 `http://127.0.0.1:9843/usage` under **Settings → Providers → Usage providers → Add HTTP
@@ -246,6 +245,9 @@ the actual instance IDs assigned by T3 with the foreground command.
 ```sh
 eco --host casa usage --serve 9843 --instance codex=my-codex --instance claude=my-claude --instance agy=my-agy
 ```
+
+Before Eco 0.16 the owner chose whether to share the limits. An approval saved without them includes
+them once that computer is updated, and T3 Code then shows them without adding it again.
 
 The response contains only labels, optional instance IDs and reported quota windows.
 Unavailable windows are omitted. This does not import token history, costs, reset credits

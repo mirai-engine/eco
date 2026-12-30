@@ -124,10 +124,9 @@ control_action :: proc(s: ^Server, request: string) -> string {
                              "once" if l.binding.once & CAP_VIEW != 0 else "always")
             }
             if a := &l.binding.agent_once; a.host[0] != 0 && request == "status" {
-                fmt.sbprintf(&b, "agents-once\t%s\t%s\t%s\t%s\n", hex_key(l.client_key),
+                fmt.sbprintf(&b, "agents-once\t%s\t%s\t%s\n", hex_key(l.client_key),
                              strings.trim_right(string(a.share[:]), "\x00"),
-                             strings.trim_right(string(a.providers[:]), "\x00"),
-                             "no-usage" if a.no_usage else "usage")
+                             strings.trim_right(string(a.providers[:]), "\x00"))
             }
         }
         result := strings.to_string(b)

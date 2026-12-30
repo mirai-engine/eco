@@ -240,14 +240,12 @@ agent_record :: proc(t: ^testing.T) {
     p, ok := parse_policy(record)
     testing.expect(t, ok)
     if !ok { return }
-    testing.expect_value(t,policy_text(&p),record)
+    // Before 0.16 the owner could keep the limits. They go with the agents now.
+    testing.expect_value(t,policy_text(&p),fmt.tprintf("%s\tmirai\tusage\n", start))
     g := p.peers[0].agents
-    testing.expect(t,g.no_usage && g.share == "mirai")
+    testing.expect(t,g.share == "mirai")
     previous := agent_fingerprint(g)
     g.share = "other"
-    testing.expect(t,agent_fingerprint(g) != previous)
-    g = p.peers[0].agents
-    g.no_usage = false
     testing.expect(t,agent_fingerprint(g) != previous)
     for bad in ([]string{"","\t--pc\tusage","\twork\tshare","\twork","\twork\tusage\textra","\twork\t"}) {
         _, parsed := parse_policy(fmt.tprintf("%s%s\n",start,bad))

@@ -241,7 +241,7 @@ draw_popup :: proc(a: ^App, now: u64) {
     body := height+8
     digits := pair && a.status.pending.code != eco.PAIR_KNOWN
     if pair { height += 56 if digits else 27 }
-    if agents { height += 60 }
+    if agents { height += 32 }
     note := a.message if !a.visible else ""
     if note != "" { height += 8+paragraph(p, 0, 0, POPUP_W-2*EDGE, note, draw = false, size = .Small) }
     height += GAP+H+EDGE
@@ -258,8 +258,7 @@ draw_popup :: proc(a: ^App, now: u64) {
     }
     if agents {
         provider_chips(p, EDGE, body+12, a.agent_mask, {kind = .AskedProvider})
-        _ = chip(p, EDGE, body+40, LIMITS_LABEL, a.agent_mask & LIMITS != 0, {kind = .AskedProvider, index = 3})
-        y += 60
+        y += 32
     }
     if note != "" { y += 8+paragraph(p, EDGE, y+8, POPUP_W-2*EDGE, note, warn, .Small) }
     p.dim = a.popup_since != 0

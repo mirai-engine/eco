@@ -89,8 +89,7 @@ request_agents :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, name: st
     call.request.return_len = copy(call.request.return_host[:], host)
 }
 
-// Only the private controller of the agent computer chooses the providers,
-// how long and whether subscription statistics are visible.
+// Only the private controller of the agent computer chooses the providers and how long.
 agent_decision :: proc(s: ^Server, args: []string) -> string {
     stream, call := pending_access(s)
     if call == nil || call.op != .Request_Agents || len(args) < 2 ||
@@ -99,9 +98,8 @@ agent_decision :: proc(s: ^Server, args: []string) -> string {
         fail_call(stream, call, "agent request declined")
         return "ok\n"
     }
-    if args[0] != "allow-agents" || len(args) != 5 || !valid_providers(args[3]) ||
-       (args[4] != "usage" && args[4] != "no-usage") {
-        return "error\texpected once or always, providers and usage or no-usage\n"
+    if args[0] != "allow-agents" || len(args) != 4 || !valid_providers(args[3]) {
+        return "error\texpected once or always and providers\n"
     }
     once := args[2] == "once"
     if !once && args[2] != "always" { return "error\texpected once or always\n" }
@@ -124,19 +122,17 @@ agent_decision :: proc(s: ^Server, args: []string) -> string {
     if eco_check_private_dir(strings.clone_to_cstring(eco_home(), context.temp_allocator)) != 1 {
         return "error\tECO_HOME must be private\n"
     }
-    g := Agent_Grant{host = host, identity = identity, providers = args[3],
-                     share = string(q.name[:q.length]), no_usage = args[4] == "no-usage"}
+    g := Agent_Grant{host = host, identity = identity, providers = args[3], share = string(q.name[:q.length])}
     if once {
         a := &link.binding.agent_once
         copy(a.host[:], host)
         copy(a.providers[:], g.providers)
         copy(a.share[:], g.share)
-        a.no_usage = g.no_usage
     } else {
         p.peers[i].agents = g
         if !save_policy(s.policy_file, &p) { return "error\tcannot save agent access\n" }
     }
-    receipt := fmt.tprintf("Approved %s for %s (%s, %s)\n", g.providers, g.share, args[2], args[4])
+    receipt := fmt.tprintf("Approved %s for %s (%s)\n", g.providers, g.share, args[2])
     reply(stream, .Stdout, transmute([]byte)receipt)
     finish_call(stream, call, 0)
     return "ok\n"

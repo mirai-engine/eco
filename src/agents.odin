@@ -15,7 +15,6 @@ import "core:time"
 AGENT_PROVIDERS :: "codex,claude,agy"
 Agent_Grant :: struct {
     host, identity, providers, share: string,
-    no_usage: bool,
 }
 
 // A one-connection approval must never be serialized. Keep copies on the
@@ -23,12 +22,12 @@ Agent_Grant :: struct {
 Agent_Once :: struct {
     host, share: [NAME_MAX]byte,
     providers: [len(AGENT_PROVIDERS)]byte,
-    no_usage: bool,
 }
 
-usage_flag :: proc(g: Agent_Grant) -> string {
-    return "no-usage" if g.no_usage else "usage"
-}
+// Who uses the agents also sees their usage limits. Until Eco 0.15 that was a choice, with a field of
+// its own in the files and invites. It is still written, so that an earlier Eco can read them.
+AGENT_USAGE :: "usage"
+valid_usage :: proc(field: string) -> bool { return field == AGENT_USAGE || field == "no-usage" }
 
 valid_providers :: proc(value: string) -> bool {
     names := strings.split_n(value, ",", 4, context.temp_allocator)
@@ -41,8 +40,7 @@ valid_providers :: proc(value: string) -> bool {
 }
 
 agent_fingerprint :: proc(g: Agent_Grant) -> [32]byte {
-    return scope_key(fmt.tprintf("%s\t%s\t%s\t%s\t%s",
-                                g.host, g.identity, g.providers, g.share, usage_flag(g)))
+    return scope_key(fmt.tprintf("%s\t%s\t%s\t%s", g.host, g.identity, g.providers, g.share))
 }
 
 // A permission of its own. Changing full access or screen viewing keeps it, forgetting
@@ -141,10 +139,6 @@ agent_admin :: proc(host: string, args: []string, expected_peer := "", share := 
     if args[0] != "allow" { return error_exit(USAGE) }
     g := Agent_Grant{host = host, identity = target.identity, providers = AGENT_PROVIDERS, share = share}
     rest := args[1:]
-    if len(rest) > 0 && rest[0] == "--no-usage" {
-        g.no_usage = true
-        rest = rest[1:]
-    }
     if len(rest) > 0 {
         g.providers = strings.join(rest, ",", context.temp_allocator)
         if !valid_providers(g.providers) { return error_exit("expected codex, claude or agy once each") }
@@ -155,8 +149,8 @@ agent_admin :: proc(host: string, args: []string, expected_peer := "", share := 
     if !save_agent_grant(key, g) {
         return error_exit("cannot save grant; pair this device first")
     }
-    fmt.printfln("Allowed %s (%s) to use %s on %s (%s)", host, target.pin, g.providers,
-                 fmt.tprintf("its folder %s", g.share) if g.share != "" else "any of its folders", usage_flag(g))
+    fmt.printfln("Allowed %s (%s) to use %s on %s", host, target.pin, g.providers,
+                 fmt.tprintf("its folder %s", g.share) if g.share != "" else "any of its folders")
     return 0
 }
 
@@ -225,7 +219,7 @@ active_agents :: proc(s: ^Server, link: ^Link, p: ^Sharing) -> (g: Agent_Grant, 
         once = true
         g = Agent_Grant{host = strings.trim_right(string(a.host[:]), "\x00"), identity = hex_key(own),
                         providers = strings.trim_right(string(a.providers[:]), "\x00"),
-                        share = strings.trim_right(string(a.share[:]), "\x00"), no_usage = a.no_usage}
+                        share = strings.trim_right(string(a.share[:]), "\x00")}
     }
     return g, once, g.host != "" && g.identity == hex_key(own)
 }
@@ -268,7 +262,7 @@ open_agent :: proc(s: ^Server, stream: ^Stream, call: ^Server_Call, body: []byte
     argv := make([dynamic]string, context.temp_allocator)
     append(&argv, ..prefix)
     append(&argv, "worker", g.host, g.identity, hex_key(link.client_key), g.providers,
-           g.share if g.share != "" else "*", usage_flag(g))
+           g.share if g.share != "" else "*")
     words := make([]cstring, len(argv)+1, context.temp_allocator)
     for arg, j in argv { words[j] = strings.clone_to_cstring(arg, context.temp_allocator) }
     call.pid = eco_spawn(raw_data(words), raw_data(call.output[:]), dir, &call.input, -1, 0, 0, 0)

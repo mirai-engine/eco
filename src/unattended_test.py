@@ -161,8 +161,7 @@ class Unattended(unittest.TestCase):
     def test_by_the_relay_when_nothing_else_gets_through(self):
         lab = self.lab(nat=True)
         friend = lab.new("mac")
-        self.assertEqual(lab.join(friend, lab.invite("--agents", "claude", "--no-usage"))[1],
-                         ["agents", "claude", "no-usage"])
+        self.assertEqual(lab.join(friend, lab.invite("--agents", "claude"))[1], ["agents", "claude", "usage"])
         self.assertEqual(lab.nats.stats()["direct"], 0)
         self.assertIn("casa\t192.0.2.", output(friend, "host", "list"))
         lab.daemon(friend, "casa")

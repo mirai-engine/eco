@@ -13,14 +13,14 @@ import eco ".."
 
 @(test)
 offers :: proc(t: ^testing.T) {
-    o := Offer{agents = 7 | LIMITS, life = 1}
+    o := Offer{agents = 7, life = 1}
     g, ok := offer_grant(&o)
     testing.expect(t, ok && g == {kind = .Agents, what = "codex,claude,agy"})
     o.agents = 1<<1
     g, ok = offer_grant(&o)
-    testing.expect(t, ok && g == {kind = .Agents, what = "claude", no_usage = true})
+    testing.expect(t, ok && g == {kind = .Agents, what = "claude"})
     testing.expect_value(t, invite_summary(g), "Claude Code")
-    o.agents = LIMITS
+    o.agents = 0
     _, ok = offer_grant(&o)
     testing.expect(t, !ok, "no agent")
     o.kind = .Share
@@ -259,7 +259,7 @@ a_friend_joins_with_one_paste :: proc(t_: ^testing.T) {
     key := strings.clone(owner.app.devices[0].key, context.temp_allocator)
     testing.expect_value(t_, owner.app.devices[0].name, "tomas")
     grant := device_access(owner.app, key).agents
-    testing.expect(t_, grant.providers == "codex,claude" && grant.share == "" && grant.no_usage)
+    testing.expect(t_, grant.providers == "codex,claude" && grant.share == "")
 
     // The accounts are one switch, and each provider a choice under it.
     press(&owner, .Device, key = key)
@@ -269,7 +269,6 @@ a_friend_joins_with_one_paste :: proc(t_: ^testing.T) {
     testing.expect(t_, device_access(owner.app, key).agents == {} && !shown(owner.app, .Provider))
     press(&owner, .Accounts, 1)
     testing.expect_value(t_, device_access(owner.app, key).agents.providers, eco.AGENT_PROVIDERS)
-    testing.expect(t_, device_access(owner.app, key).agents.no_usage, "the limits are shared only when the owner says so")
 
     // An empty folder of its own. It goes with its files.
     press(&owner, .Page)

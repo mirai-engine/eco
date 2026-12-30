@@ -135,7 +135,7 @@ def returns(host, identity, peer):
         return False
 
 
-def serve(host, identity, peer, providers, share, usage):
+def serve(host, identity, peer, providers, share):
     req = read(sys.stdin.buffer)
     if req.get("version") != PROTOCOL:
         raise Error("Install the same version of Eco on both computers")
@@ -143,8 +143,6 @@ def serve(host, identity, peer, providers, share, usage):
         raise Error("Device identities changed. Pair the computers again")
     allowed = providers.split(",")
     op = req.get("op")
-    if op == "usage" and usage != "usage":
-        raise Error("Subscription statistics are not shared by this computer")
     if op == "acp" and share != "*" and req.get("share") != share:
         raise Error("Agent access was granted for a different folder. Use --share " + share)
     # Only the tools of a shared folder come back through a connection of this computer.
@@ -153,7 +151,7 @@ def serve(host, identity, peer, providers, share, usage):
     if op in ("agents", "usage"):
         with ThreadPoolExecutor(max_workers=3) as pool:
             records = list(pool.map(lambda p: inspect_agent(p, op == "usage"), allowed))
-        send({"type": op, "agents": records, "share": share, "usage": usage == "usage"})
+        send({"type": op, "agents": records, "share": share, "usage": True})
     elif op == "acp":
         try:
             run_session(req, host, identity, peer, allowed)

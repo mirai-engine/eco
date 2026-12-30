@@ -84,10 +84,10 @@ answers :: proc(t: ^testing.T) {
     // A folder that this computer does not share has nothing to allow yet.
     status, ok = parse_status("running\tRun\nrequest\t"+TICKET+"\t"+KEY+"\tmac\tdocs\t\t\n")
     testing.expect(t, ok && answer_command(&status, TICKET, .Once, 0) == "")
-    status, ok = parse_status("running\tRead\nagents-request\t"+TICKET+"\t"+KEY+"\tmac\tmirai\nagents-once\t"+KEY+"\tmirai\tcodex,agy\tno-usage\n")
-    testing.expect(t, ok && status.access.agents && status.agent_once[KEY].no_usage)
-    testing.expect_value(t, answer_command(&status, TICKET, .Once, 5), "allow-agents\t"+TICKET+"\tonce\tcodex,agy\tno-usage")
-    testing.expect_value(t, answer_command(&status, TICKET, .Always, 5|LIMITS), "allow-agents\t"+TICKET+"\talways\tcodex,agy\tusage")
+    status, ok = parse_status("running\tRead\nagents-request\t"+TICKET+"\t"+KEY+"\tmac\tmirai\nagents-once\t"+KEY+"\tmirai\tcodex,agy\n")
+    testing.expect(t, ok && status.access.agents && status.agent_once[KEY].providers == "codex,agy")
+    testing.expect_value(t, answer_command(&status, TICKET, .Once, 5), "allow-agents\t"+TICKET+"\tonce\tcodex,agy")
+    testing.expect_value(t, answer_command(&status, TICKET, .Always, 5), "allow-agents\t"+TICKET+"\talways\tcodex,agy")
     testing.expect_value(t, answer_command(&status, TICKET, .Once, 0), "")
     testing.expect_value(t, answer_command(&status, TICKET, .Deny, 0), "reject-agents\t"+TICKET)
 }
@@ -220,8 +220,8 @@ t3_computers :: proc(t: ^testing.T) {
     text := "casa\tmirai\tusage\tcodex=eco-casa-codex,agy=eco-casa-agy\nbad line\noffice\twork\tno-usage\tagy=eco-office-agy\nlab\t\tusage\tcodex=eco-lab-codex\n"
     testing.expect(t, eco.save_private(path, transmute([]byte)text))
     entries := load_t3(dir)
-    testing.expect(t, len(entries) == 3 && entries[0] == {"casa", "mirai", true, "codex,agy"} && entries[1] == {"office", "work", false, "agy"} &&
-                      entries[2] == {"lab", "", true, "codex"})
+    testing.expect(t, len(entries) == 3 && entries[0] == {"casa", "mirai", "codex,agy"} && entries[1] == {"office", "work", "agy"} &&
+                      entries[2] == {"lab", "", "codex"})
 }
 
 @(test)

@@ -42,7 +42,6 @@ Invite_Kind :: enum u8 { Agents, Workspace, Share, Full }
 Invite_Grant :: struct {
     kind: Invite_Kind,
     what: string,   // the agents, or the folder. That of a workspace is made when the invite is used
-    no_usage: bool, // of the agents
     mask: u8,       // on the folder
 }
 
@@ -169,7 +168,7 @@ invite_grant_text :: proc(g: Invite_Grant) -> string {
     kinds := invite_kinds
     how := ""
     #partial switch g.kind {
-    case .Agents: how = "no-usage" if g.no_usage else "usage"
+    case .Agents: how = AGENT_USAGE
     case .Workspace, .Share: how = rights_text(g.mask)
     }
     return fmt.tprintf("%s\t%s\t%s", kinds[g.kind], g.what, how)
@@ -180,8 +179,8 @@ parse_invite_grant :: proc(f: []string) -> (g: Invite_Grant, ok: bool) {
     g.what = f[1]
     switch f[0] {
     case "agents":
-        g.kind, g.no_usage = .Agents, f[2] == "no-usage"
-        return g, valid_providers(g.what) && (g.no_usage || f[2] == "usage")
+        g.kind = .Agents
+        return g, valid_providers(g.what) && valid_usage(f[2])
     case "share", "workspace":
         g.kind, g.mask = .Share if f[0] == "share" else .Workspace, parse_rights(f[2])
         folder := Share{workspace = g.kind == .Workspace}
@@ -387,7 +386,6 @@ create_cli :: proc(args: []string) -> int {
     life, name, address, chosen := u64(24*3600), "", "", 0
     for i := 0; i < len(args); i += 1 {
         switch args[i] {
-        case "--no-usage": grant.no_usage = true; continue
         case "--full": grant.kind, grant.what = .Full, ""; chosen += 1; continue
         case "--workspace":
             grant.kind, grant.what, grant.mask = .Workspace, "", WORKSPACE_RIGHTS
@@ -412,7 +410,7 @@ create_cli :: proc(args: []string) -> int {
         if !valid { return error_exit("invalid duration", value) }
         i += 1
     }
-    if chosen > 1 || grant.no_usage && grant.kind != .Agents { return error_exit("choose one of --agents, --workspace, --share or --full") }
+    if chosen > 1 { return error_exit("choose one of --agents, --workspace, --share or --full") }
     addresses := make([dynamic]net.Endpoint, context.temp_allocator)
     if address != "" {
         ep, valid := net.parse_endpoint(address)
@@ -469,7 +467,7 @@ apply_invite :: proc(s: ^Server, p: ^Sharing, key: [32]byte, label: string, g: I
     peer := &p.peers[peer_index(p, key)]
     switch g.kind {
     case .Agents:
-        peer.agents = {host = hex_key(key), identity = hex_key(s.identity.public), providers = g.what, no_usage = g.no_usage}
+        peer.agents = {host = hex_key(key), identity = hex_key(s.identity.public), providers = g.what}
     case .Workspace, .Share:
         if g.kind == .Workspace {
             share := new_share(g.what, workspace_path(g.what))

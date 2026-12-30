@@ -6,7 +6,6 @@ import "core:strings"
 import eco ".."
 
 FULL_LABEL :: "Full access: screen, files and terminal"
-LIMITS_LABEL :: "Share my usage limits"
 CHOOSE :: "Choose from "+THIS
 
 screen_labels :: [?]string{"None", "Watch", "Control"}
@@ -283,10 +282,8 @@ access_card :: proc(a: ^App, y0: int, d: ^Device) -> int {
                "Once" if r.agents_once else in_folder, r.full)
     y += ROW
     if accounts {
-        mask := provider_mask(r.agents)
         a.dim = r.agents_once
-        x := provider_chips(a, L, y+H/2, mask, {kind = .Provider, key = d.key})
-        chip(a, x+6, y+H/2, LIMITS_LABEL, !r.agents.no_usage, {kind = .Provider, key = d.key, index = 3})
+        _ = provider_chips(a, L, y+H/2, provider_mask(r.agents), {kind = .Provider, key = d.key})
         a.dim = false
         y += SUB
     }

@@ -77,9 +77,8 @@ parse_status :: proc(text: string) -> (s: Status, ok: bool) {
                !eco.valid_name(f[3]) || !eco.valid_name(f[4]) { return {}, false }
             s.access = {ticket = f[1], key = f[2], label = f[3], name = f[4], agents = true}
         case "agents-once":
-            if len(f) != 5 || !hex_id(f[1],64) || !eco.valid_name(f[2]) ||
-               !eco.valid_providers(f[3]) || (f[4] != "usage" && f[4] != "no-usage") { return {}, false }
-            s.agent_once[f[1]] = {share = f[2], providers = f[3], no_usage = f[4] == "no-usage"}
+            if len(f) != 4 || !hex_id(f[1],64) || !eco.valid_name(f[2]) || !eco.valid_providers(f[3]) { return {}, false }
+            s.agent_once[f[1]] = {share = f[2], providers = f[3]}
         case "once":
             if len(f)!=3 || !hex_id(f[1],64) || !eco.valid_request(f[2]) { return {},false }
             if f[1] not_in s.once { s.once[f[1]] = make([dynamic]string, context.temp_allocator) }
@@ -105,8 +104,6 @@ chosen_agents :: proc(mask: u8) -> (providers: string) {
     return
 }
 
-LIMITS :: u8(1)<<3 // next to the bits of chosen_agents: also share the usage limits
-
 Answer :: enum {Deny, Once, Always}
 
 // What to tell the server about the request on the screen. Empty when there is nothing to say.
@@ -121,8 +118,7 @@ answer_command :: proc(s: ^Status, ticket: string, answer: Answer, agents: u8) -
     case s.access.agents:
         if answer == .Deny { return fmt.tprintf("reject-agents\t%s", ticket) }
         if chosen_agents(agents) == "" { return "" }
-        return fmt.tprintf("allow-agents\t%s\t%s\t%s\t%s", ticket, lives[answer], chosen_agents(agents),
-                           "usage" if agents & LIMITS != 0 else "no-usage")
+        return fmt.tprintf("allow-agents\t%s\t%s\t%s", ticket, lives[answer], chosen_agents(agents))
     case answer == .Deny: return fmt.tprintf("reject-share\t%s", ticket)
     case s.access.mask == 0: return ""
     }

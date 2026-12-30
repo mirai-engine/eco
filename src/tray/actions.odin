@@ -79,7 +79,7 @@ widens :: proc(a: ^App, i: Intent) -> bool {
         for row in a.status.screens { if row.key == i.key && !r.full { r.screen = max(r.screen, eco.Screen.Control if row.control else .Watch) } }
         return i.index > int(r.screen) && !r.full
     case .Full, .Accounts: return i.index == 1
-    case .Provider: return i.index == 3 && r.agents.no_usage || i.index < 3 && provider_mask(r.agents) & (1<<uint(i.index)) == 0
+    case .Provider: return provider_mask(r.agents) & (1<<uint(i.index)) == 0
     case .Folder:
         for f in r.folders { if f.name == i.value { return f.once || level_mask(i.index, f.mask) &~ f.mask != 0 } }
         return true
@@ -210,7 +210,7 @@ dispatch :: proc(a: ^App, i: Intent) {
     case .Accounts:
         if i.index == 1 {
             d := find_device(a, i.key)
-            if d == nil || eco.agent_admin(d.host if d.host != "" else d.key, {"allow", "--no-usage"}, d.key) != 0 { failed(a) }
+            if d == nil || eco.agent_admin(d.host if d.host != "" else d.key, {"allow"}, d.key) != 0 { failed(a) }
         } else {
             if pub, valid := eco.parse_peer(i.key); !valid || !eco.save_agent_grant(pub, {}) { failed(a) }
             if device_access(a, i.key).agents_once { send(a, fmt.tprintf("end-agents\t%s", i.key)) }
@@ -219,11 +219,8 @@ dispatch :: proc(a: ^App, i: Intent) {
     case .Provider:
         pub, valid := eco.parse_peer(i.key)
         grant := device_access(a, i.key).agents
-        if i.index == 3 { grant.no_usage = !grant.no_usage }
-        else {
-            grant.providers = chosen_agents(provider_mask(grant) ~ (1<<uint(i.index)))
-            if grant.providers == "" { grant = {} }
-        }
+        grant.providers = chosen_agents(provider_mask(grant) ~ (1<<uint(i.index)))
+        if grant.providers == "" { grant = {} }
         if !valid || !eco.save_agent_grant(pub, grant) { failed(a) }
         a.refresh = 0
     case .Forget:
@@ -269,7 +266,7 @@ dispatch :: proc(a: ^App, i: Intent) {
         if q := a.status.pending; i.key == q.ticket && i.index != int(Answer.Deny) && a.page == .Pair { replace(&a.accepted, q.key) }
         send(a, command)
     case .AskedProvider:
-        if mask := a.agent_mask ~ (1<<uint(i.index)); mask & 7 != 0 { a.agent_mask = mask }
+        if mask := a.agent_mask ~ (1<<uint(i.index)); mask != 0 { a.agent_mask = mask }
     case .MacAllow:
         when ODIN_OS == .Darwin {
             // The first request adds Eco to the list and shows the macOS dialog. It appears once.

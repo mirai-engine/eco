@@ -23,6 +23,7 @@ from shares_test import selection, output, rejected, wait_for
 from smoke import BINARY, background, cli
 
 sys.path.insert(0, str(Path(__file__).parent / "agents"))
+import client
 from common import Child, Error
 from agy import Agy
 from sessions import Session
@@ -229,11 +230,11 @@ class Pair:
             return ticket
         return p, wait_for(pending, 10)
 
-    def approve(self, duration, providers="codex,claude,agy", usage="usage"):
+    def approve(self, duration, providers="codex,claude,agy"):
         p, ticket = self.request()
-        output(self.host, "control", "allow-agents", ticket, duration, providers, usage)
+        output(self.host, "control", "allow-agents", ticket, duration, providers)
         result, err = p.communicate(timeout=5)
-        assert p.returncode == 0 and providers in result and duration in result and usage in result, (result, err)
+        assert p.returncode == 0 and providers in result and duration in result, (result, err)
         return ticket
 
 
@@ -602,9 +603,9 @@ class Tests(Case):
         request, ticket = p.request()
         rejected(p.host, "control", "allow-share", ticket, "always")
         rejected(p.host, "control", "reject-share", ticket)
-        rejected(p.host, "control", "allow-agents", ticket, "12h", "codex", "usage")
-        rejected(p.host, "control", "allow-agents", ticket, "always", "agy,agy", "usage")
-        rejected(p.host, "control", "allow-agents", ticket, "always", "codex", "yes")
+        rejected(p.host, "control", "allow-agents", ticket, "12h", "codex")
+        rejected(p.host, "control", "allow-agents", ticket, "always", "agy,agy")
+        rejected(p.host, "control", "allow-agents", ticket, "always", "codex", "no-usage")
         # Another one takes its place, and the owner answers that one.
         newer = subprocess.Popen([BINARY, *p.flags, "--share", "mirai", "agents", "request"], env=p.client,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -617,23 +618,23 @@ class Tests(Case):
         self.assertIn("declined", newer.communicate(timeout=5)[1])
         request, other = p.request()
         self.assertNotEqual(ticket, other)
-        rejected(p.host, "control", "allow-agents", ticket, "always", "agy", "usage")
+        rejected(p.host, "control", "allow-agents", ticket, "always", "agy")
         request.kill()
         request.wait(timeout=5)
         wait_for(lambda: output(p.host, "control", "pending") == "none\n")
-        rejected(p.host, "control", "allow-agents", other, "always", "agy", "usage")
+        rejected(p.host, "control", "allow-agents", other, "always", "agy")
         rejected(p.client, *p.flags, "agents")
         self.assertNotIn("agents\t", output(p.host, "access", "list"))
 
     def test_once(self):
         p = self.pair
-        p.approve("once", "claude,agy", "no-usage")
+        p.approve("once", "claude,agy")
         self.assertNotIn("agents\t", output(p.host, "access", "list"))
-        self.assertIn("agents-once\t" + p.clientkey + "\tmirai\tclaude,agy\tno-usage",
+        self.assertIn("agents-once\t" + p.clientkey + "\tmirai\tclaude,agy\n",
                       output(p.host, "control", "status"))
         self.assertEqual([r["id"] for r in json.loads(output(p.client, *p.flags, "agents", "--json"))],
                          ["claude", "agy"])
-        self.assertIn(b"not shared", rejected(p.client, *p.flags, "usage"))
+        self.assertEqual(len(json.loads(output(p.client, *p.flags, "usage"))["accounts"]), 2)
         self.prompt(self.session("claude"), "go")
         p.reconnect()
         rejected(p.client, *p.flags, "agents")
@@ -648,7 +649,7 @@ class Tests(Case):
         p = self.pair
         request, ticket = p.request()
         output(p.host, "host", "remove", "mac")
-        rejected(p.host, "control", "allow-agents", ticket, "always", "codex", "usage")
+        rejected(p.host, "control", "allow-agents", ticket, "always", "codex")
         self.assertIn("changed", request.communicate(timeout=5)[1])
         self.assertNotIn("agents\t", output(p.host, "access", "list"))
         rejected(p.client, *p.flags, "--share", "mirai", "agents", "request")
@@ -657,17 +658,17 @@ class Tests(Case):
         p = self.pair
         request, ticket = p.request()
         rejected(p.host, "--host", "mac", "agents", "allow", "--for", "12h")
-        p.allow("--no-usage", "claude")
-        rejected(p.host, "control", "allow-agents", ticket, "always", "agy", "usage")
+        rejected(p.host, "--host", "mac", "agents", "allow", "--no-usage", "claude")
+        p.allow("claude")
+        rejected(p.host, "control", "allow-agents", ticket, "always", "agy")
         self.assertIn("changed", request.communicate(timeout=5)[1])
         self.assertIn("claude", output(p.client, *p.flags, "agents", "--json"))
-        self.assertIn(b"not shared", rejected(p.client, *p.flags, "usage"))
 
     def test_preauthorize_one_folder(self):
         p = self.pair
         rejected(p.host, "--host", "mac", "--pc", "agents", "allow")
         rejected(p.host, "--host", "mac", "--share", "mirai", "agents", "revoke")
-        output(p.host, "--host", "mac", "--share", "mirai", "agents", "allow", "--no-usage", "codex")
+        output(p.host, "--host", "mac", "--share", "mirai", "agents", "allow", "codex")
         self.assertIn("\tcodex\tmirai\t", output(p.host, "access", "list"))
         self.prompt(self.session(), "go")
         output(p.client, "share", "add", "other", p.base / "mac/private")
@@ -682,7 +683,7 @@ class Tests(Case):
         ticket = p.approve("always", "codex")
         row = next(r for r in output(p.host, "access", "list").splitlines() if r.startswith("agents\t"))
         self.assertEqual(row.split("\t"), ["agents", p.clientkey, "mac", p.hostkey, "codex", "mirai", "usage"])
-        rejected(p.host, "control", "allow-agents", ticket, "always", "agy", "usage")
+        rejected(p.host, "control", "allow-agents", ticket, "always", "agy")
         rejected(p.client, *p.flags, "--share", "mirai", "agents", "request")
         self.assertIn(row, output(p.host, "access", "list"))
         p.reconnect()
@@ -730,13 +731,27 @@ class Tests(Case):
         entry["displayName"], entry["enabled"] = "My Codex", False
         settings.write_text(json.dumps(data))
         p.revoke()
-        output(p.host, "--host", "mac", "--share", "mirai", "agents", "allow", "--no-usage", "codex")
+        output(p.host, "--host", "mac", "--share", "mirai", "agents", "allow", "codex")
         rejected(env, *p.flags, "--share", "other", "t3", "add")
         eco("add")
         data = json.loads(settings.read_text())
         self.assertEqual(set(data["providerInstances"]), {"codex", "eco-casa-codex"})
         self.assertEqual(data["providerInstances"]["eco-casa-codex"], entry)
-        self.assertNotIn("usageLimitSources", data)
+        self.assertIn("eco", data["usageLimitSources"])
+        # An Eco before 0.16 may have kept its limits. Once it is updated they appear by themselves.
+        conf = Path(env["ECO_HOME"]) / "t3.conf"
+        current = conf.read_text()
+        conf.write_text(current.replace("\tusage\t", "\tno-usage\t"))
+        del data["usageLimitSources"]
+        settings.write_text(json.dumps(data))
+        with unittest.mock.patch.dict(os.environ, env):
+            with unittest.mock.patch("client.quotas", side_effect=Error("not shared")):
+                self.assertEqual(client.t3_quotas()["accounts"], [])
+            self.assertNotIn("usageLimitSources", json.loads(settings.read_text()))
+            with unittest.mock.patch("client.quotas", return_value={"accounts": [{"id": "casa-codex"}]}):
+                self.assertEqual(client.t3_quotas()["accounts"], [{"id": "casa-codex"}])
+        self.assertIn("eco", json.loads(settings.read_text())["usageLimitSources"])
+        self.assertEqual(conf.read_text(), current)
         # Removing works with the other computer unreachable and leaves the rest alone.
         p.revoke()
         eco("remove")

@@ -31,6 +31,7 @@ def replace(path, data, mode=0o600):
 
 
 # One line per computer: name, folder or nothing for any, usage or no-usage, agent=instance pairs.
+# Before Eco 0.16 a computer could keep its limits to itself, and then the line says no-usage.
 # Eco only ever changes or removes the T3 entries recorded here.
 def load():
     try:
@@ -174,6 +175,15 @@ def add(host, chosen, reply):
     for agent in agents:
         if agent.get("authenticated") is False:
             print(f"{LABELS[agent['id']]} is signed out on {host}.")
+
+
+def shares_limits(host):
+    """That computer was updated since its agents were added here."""
+    state = load()
+    if host in state and not state[host]["usage"]:
+        state[host]["usage"] = True
+        edit(lambda data: sources(data, state))
+        save(state)
 
 
 def sources(data, state):

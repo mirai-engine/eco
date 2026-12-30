@@ -479,7 +479,7 @@ as `eco kill`. Open a device to change what it may do:
 | --- | --- |
 | Screen | **None**, **Watch** or **Control**. It applies at once, also to a session that is open. |
 | Folders | **Add folder** offers the folders already shared and any other of this computer. Each one is **Read**, **Edit** or **Run**, and each level includes the ones before it. A folder that got `rx` from the command line shows a gap in **Edit**. **Network** appears with **Run**. Turn it on to let those programs [connect to other computers](#network-of-scoped-commands). |
-| Use my AI accounts | Codex, Claude Code and Antigravity, on any folder of that device. It does not see your limits until you turn on **Share my usage limits**. |
+| Use my AI accounts | Codex, Claude Code and Antigravity, on any folder of that device. It also sees their usage limits. |
 | Full access: screen, files and terminal | Everything that your user can do. The rows of the screen and the folders go away, and come back with their values when you turn it off. |
 
 An amber **Once** marks what ends with the connection. Changing the level of such a folder saves it. The cross next to a
@@ -534,7 +534,7 @@ coordinator of its own, is asked before changing. With the coordinator off the c
 | Uses | One computer, once. That computer can repeat it for a minute, in case the answer got lost, and gets nothing more. |
 | Withdraw | **Revoke**, on the first page, until it is used. Later, the device, as any other. |
 | Gives | What you chose, from the moment it is used. The other computer can connect here and not the other way around. |
-| My AI accounts | On any folder of the other computer, with the agents you picked, and your limits only with **Share my usage limits**. No access to files, screen or commands here. |
+| My AI accounts | On any folder of the other computer, with the agents you picked. It also sees their usage limits. No access to files, screen or commands here. |
 | A new empty folder | Read, write and run in [a folder](#sandbox-workspaces) that Eco makes, without your files. **Network** is off until you turn it on. |
 | One of my folders | Read, edit, or also run, on one shared folder. With run, the network as above. |
 | Full access | As **Full access** for a device, after a second click. |
@@ -818,7 +818,7 @@ session. The owner of the agent computer allows it with `eco --host DEVICE agent
 `eco --host casa t3 add` adds the agents to T3 Code. With `--share`, the tools go through a named
 share instead. After granting the device access to a local folder, choose **Devices → computer → Ask to
 use agents** or use `eco --host casa --share mirai agents request`. The agent computer chooses
-the providers, whether to share subscription limits, and once or always. The local folder grant remains independent.
+the providers, and once or always. Their usage limits are shared with them. The local folder grant remains independent.
 The adapter includes an optional loopback source for subscription limits. See the
 [Spanish quick start](agentes.md) for setup with Eco Control.
 

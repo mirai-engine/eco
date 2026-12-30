@@ -39,7 +39,7 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   control screen CLIENT_PUB none|watch|control
                                      as access screen, at once on the sessions it has now
   control allow-share TICKET once|always | reject-share TICKET | end-once CLIENT_PUB [SHARE]
-  control allow-agents TICKET once|always PROVIDERS usage|no-usage
+  control allow-agents TICKET once|always PROVIDERS
   control reject-agents TICKET | end-agents CLIENT_PUB
   keygen KEY                         create a 0600 X25519 key and print its public key
   serve UDP KEY CLIENTS ROOT [read|write|run|tunnel] [ISSUER_PUBLIC_KEY]
@@ -48,7 +48,7 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   identity                           print the local managed server public key
   invite [cancel]                    create or cancel a five-minute pairing code
   join [NAME [LAN_PORT]]             enter the other computer's code on stdin
-  invite create [--agents codex,claude,agy [--no-usage] | --workspace [RIGHTS] | --share NAME RIGHTS | --full]
+  invite create [--agents codex,claude,agy | --workspace [RIGHTS] | --share NAME RIGHTS | --full]
                 [--expires 1h|24h|7d|SECONDS] [--name NAME] [--address IP:PORT]
                                      print a code that pairs one computer by itself, once. --workspace makes
                                      an empty folder for it, RIGHTS rwx, that nobody has to share before
@@ -67,7 +67,7 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   --map                              request temporary UDP mapping via PCP or NAT-PMP
   agents [--json]                    discover allowed agents on --host NAME
   agents request                     ask --host NAME to share agents for --share LOCAL_FOLDER
-  agents allow [--no-usage] [codex] [claude] [agy] | agents revoke
+  agents allow [codex] [claude] [agy] | agents revoke
                                      let the paired device --host NAME use the agents of THIS computer
                                      on any of its folders, or only on --share NAME
   acp codex|claude|agy               serve ACP with the agents of --host NAME. The tools run here, in the

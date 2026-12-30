@@ -74,10 +74,11 @@ def t3_quotas():
     """Limits from every computer added to T3 Code. One that is off does not hide the rest."""
     accounts, failed = [], None
     for host, item in t3.load().items():
-        if item["usage"]:
-            try:
-                accounts += quotas(host, item["ids"])["accounts"]
-            except (Error, KeyError, TypeError, ValueError, OSError) as exc:
+        try:
+            accounts += quotas(host, item["ids"])["accounts"]
+            t3.shares_limits(host)
+        except (Error, KeyError, TypeError, ValueError, OSError) as exc:
+            if item["usage"]:
                 failed = exc
     if failed and not accounts:
         raise Error("No computer reported limits") from failed

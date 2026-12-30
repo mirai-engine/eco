@@ -86,7 +86,7 @@ invites_file :: proc(t: ^testing.T) {
     p.open = make([dynamic]Unattended, context.temp_allocator)
     p.guests = make([dynamic][32]byte, context.temp_allocator)
     append(&p.open,
-           Unattended{proof = 1, tag = 2, created = 3, expires = 4, name = "ana", grant = {kind = .Agents, what = "claude,agy", no_usage = true}},
+           Unattended{proof = 1, tag = 2, created = 3, expires = 4, name = "ana", grant = {kind = .Agents, what = "claude,agy"}},
            Unattended{proof = 5, tag = 6, created = 7, expires = 8, used = 7, guest = 9, grant = {kind = .Share, what = "docs", mask = CAP_READ|CAP_RUN}},
            Unattended{proof = 10, tag = 11, created = 7, expires = 8, grant = {kind = .Full}})
     append(&p.guests, [32]byte{0 = 9})
@@ -95,12 +95,16 @@ invites_file :: proc(t: ^testing.T) {
     testing.expect(t, ok && len(got.open) == 3 && len(got.guests) == 1 && got.guests[0] == p.guests[0])
     for v, i in got.open { testing.expect_value(t, v, p.open[i]) }
     line := strings.split(text, "\n", context.temp_allocator)[1]
-    for change in ([][2]string{{"claude,agy", "bash"}, {"claude,agy", ""}, {"no-usage", "maybe"}, {"ana", "a/b"},
+    for change in ([][2]string{{"claude,agy", "bash"}, {"claude,agy", ""}, {"\tusage", "\tmaybe"}, {"ana", "a/b"},
                                {"invite\t", "invites\t"}, {"agents", "shell"}, {"\t\t0", "\t\t7"}, {"\t\t0", "\t0"}}) {
         bad, _ := strings.replace(line, change[0], change[1], 1, context.temp_allocator)
         _, valid := parse_invites(fmt.tprintf("%s%s\n", INVITES_HEADER, bad))
         testing.expectf(t, !valid, "%v", change)
     }
+    // One made by an earlier Eco, when the owner could keep the limits.
+    older, _ := strings.replace(line, "\tusage", "\tno-usage", 1, context.temp_allocator)
+    old, understood := parse_invites(fmt.tprintf("%s%s\n", INVITES_HEADER, older))
+    testing.expect(t, older != line && understood && old.open[0] == p.open[0])
     for bad in ([]string{"", "eco-invites-v1\n", text[:len(text)-1], fmt.tprintf("%sguest\tzz\n", INVITES_HEADER)}) {
         _, valid := parse_invites(bad)
         testing.expect(t, !valid)

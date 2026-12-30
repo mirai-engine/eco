@@ -112,8 +112,8 @@ Este paso no hace falta si el dueño de la otra PC ya usó `agents allow` sin `-
 2. **En la Mac**, la carpeta queda arriba en **Read**, que alcanza para probar. Elegí **Run** para que editen y
    corran tests. También podés ejecutar `eco --host casa --share mirai agents request`. La cruz cancela la espera.
 3. **En la otra PC** aparece sola una ventana. Elegí **Codex**, **Claude Code** o **Antigravity** en cualquier
-   combinación y después **Allow once**, **Always allow** o **Deny**. Las cuotas no se comparten, salvo que
-   actives **Share my usage limits** ahí o en la página del equipo. Si nadie responde en cinco minutos, la solicitud vence y tenés que
+   combinación y después **Allow once**, **Always allow** o **Deny**. La Mac también ve
+   los límites de uso de esas cuentas. Si nadie responde en cinco minutos, la solicitud vence y tenés que
    enviarla otra vez.
 4. **En la Mac**, `eco --host casa agents` muestra las sesiones y los modelos disponibles. T3 solo hace falta en esta
    máquina.
@@ -124,9 +124,9 @@ hasta que revoques el permiso. La carpeta tiene su propio permiso. Si se lo sac�
 pierden el acceso al proyecto aunque sigan visibles.
 
 **Si va a quedar sola la otra PC**, podés habilitar el acceso de antemano en
-**mac → Use my AI accounts**, y elegir abajo qué cuentas y si compartís las cuotas.
+**mac → Use my AI accounts**, y elegir abajo qué cuentas.
 Para limitarlo a una carpeta usá
-`eco --host mac --share mirai agents allow --no-usage codex claude`. La
+`eco --host mac --share mirai agents allow codex claude`. La
 activación manual reemplaza el permiso anterior. Desde Eco, o si omitís
 `--share`, podés usar los agentes en cualquier carpeta de tu Mac, sin compartirla.
 
@@ -171,7 +171,7 @@ Con `--share`, si el hilo usa otro directorio o un worktree aparte, Eco bloquea 
 
 ## 5. Mostrá las cuotas
 
-Si compartiste las cuotas, **Add to T3 Code** ya configuró la fuente. Consultá
+**Add to T3 Code** ya configuró la fuente. Consultá
 **Usage → Limits** en T3. La primera lectura puede tardar unos segundos y después se actualiza
 cada cinco minutos mientras Eco Control esté abierto.
 

@@ -202,7 +202,7 @@ when ODIN_OS == .Darwin {
     }
 }
 
-T3_Entry :: struct {host, share: string, usage: bool, providers: string}
+T3_Entry :: struct {host, share, providers: string}
 
 // Written by "eco t3 add". Lists the computers whose agents Eco added to T3 Code here.
 load_t3 :: proc(home: string) -> []T3_Entry {
@@ -217,7 +217,7 @@ load_t3 :: proc(home: string) -> []T3_Entry {
         for entry in strings.split_iterator(&f[3], ",") {
             for name, i in ([?]string{"codex", "claude", "agy"}) { if strings.has_prefix(entry, fmt.tprintf("%s=", name)) { providers |= 1<<uint(i) } }
         }
-        append(&entries, T3_Entry{f[0], f[1], f[2] == "usage", chosen_agents(providers)})
+        append(&entries, T3_Entry{f[0], f[1], chosen_agents(providers)})
     }
     return entries[:]
 }
@@ -236,10 +236,8 @@ t3_installed :: proc() -> bool {
 // T3 Code reads the limits from this process while Eco Control is open.
 // Launch the interpreter directly so the tray owns the listener on Windows too.
 sync_quotas :: proc(a: ^App) {
-    wanted := false
-    for entry in a.t3 { wanted ||= entry.usage }
     task := &a.quotas
-    if !wanted { stop(&task.process); return }
+    if len(a.t3) == 0 { stop(&task.process); return }
     if task.process != nil { return }
     prefix, ok := eco.agent_command(eco.sibling("eco"))
     if !ok { quotas_failed(a); return }

@@ -8,7 +8,7 @@ import eco ".."
 // The invite that the owner is making.
 Offer :: struct {
     kind: eco.Invite_Kind,
-    agents: u8,   // of agent_names, and LIMITS
+    agents: u8,   // of chosen_agents
     share: string,
     network: bool, // for what runs in the folder
     rights, life: int,
@@ -25,7 +25,7 @@ offer_grant :: proc(o: ^Offer) -> (g: eco.Invite_Grant, ok: bool) {
     g.kind = o.kind
     switch o.kind {
     case .Agents:
-        g.what, g.no_usage = chosen_agents(o.agents), o.agents & LIMITS == 0
+        g.what = chosen_agents(o.agents)
         return g, g.what != ""
     case .Workspace:
         g.mask = eco.WORKSPACE_RIGHTS | network
@@ -120,11 +120,6 @@ invite_page :: proc(a: ^App, y0: int) -> int {
     runs := o.rights == 2
     lines := 2
     if o.kind == .Agents || o.kind == .Workspace { lines += 1 }
-    // The last chip goes under the others when it does not fit.
-    chips := COLUMN+chip_width(a, LIMITS_LABEL)+6
-    for name in provider_labels { chips += chip_width(a, name)+5 }
-    under := o.kind == .Agents && chips > w-X
-    lines += int(under)
     if o.kind == .Share { lines += max(1, len(a.policy.shares))+1 }
     fill(a, {M, y, w-2*M, lines*SUB+12}, card, CARD_R)
     y += 6
@@ -132,9 +127,7 @@ invite_page :: proc(a: ^App, y0: int) -> int {
     switch o.kind {
     case .Agents:
         label(a, y, "Accounts")
-        x = provider_chips(a, COLUMN, y+SUB/2, o.agents, {kind = .OfferAgent})
-        if under { x = COLUMN-6; y += SUB }
-        _ = chip(a, x+6, y+SUB/2, LIMITS_LABEL, o.agents & LIMITS != 0, {kind = .OfferAgent, index = 3})
+        _ = provider_chips(a, COLUMN, y+SUB/2, o.agents, {kind = .OfferAgent})
         y += SUB
     case .Workspace:
         label(a, y, "They can")

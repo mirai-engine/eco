@@ -196,8 +196,8 @@ parse_policy :: proc(text: string) -> (p: Sharing, ok: bool) {
             _, identity := parse_peer(f[3])
             i := peer_index(&p, key)
             if !valid || !identity || i < 0 || p.peers[i].agents != {} || !valid_name(f[2]) || !valid_providers(f[4]) ||
-               (f[5] != "" && !valid_name(f[5])) || (f[6] != "usage" && f[6] != "no-usage") { return {}, false }
-            p.peers[i].agents = {host = f[2], identity = f[3], providers = f[4], share = f[5], no_usage = f[6] == "no-usage"}
+               (f[5] != "" && !valid_name(f[5])) || !valid_usage(f[6]) { return {}, false }
+            p.peers[i].agents = {host = f[2], identity = f[3], providers = f[4], share = f[5]}
         case "grant":
             if len(f) != 4 { return {}, false }
             key, valid := parse_peer(f[1])
@@ -260,7 +260,7 @@ policy_text :: proc(p: ^Sharing, filter := "", section := "") -> string {
                 names := screen_names
                 fmt.sbprintf(&b, "peer\t%s\t%s\t%s\n", key, "full" if peer.full else "guest", names[peer.screen])
                 if g := peer.agents; g != {} {
-                    fmt.sbprintf(&b, "agents\t%s\t%s\t%s\t%s\t%s\t%s\n", key, g.host, g.identity, g.providers, g.share, usage_flag(g))
+                    fmt.sbprintf(&b, "agents\t%s\t%s\t%s\t%s\t%s\t%s\n", key, g.host, g.identity, g.providers, g.share, AGENT_USAGE)
                 }
             }
         }
