@@ -1,11 +1,12 @@
 # The FFmpeg that Eco for Windows is built against and ships with, checked by its digest.
+# FFmpeg-Builds deletes a daily build after two weeks and keeps the last one of each month for two years.
 [CmdletBinding()]
 param([Parameter(Mandatory)] [string] $Directory)
 
 $ErrorActionPreference = 'Stop'
-$Build = 'autobuild-2026-12-13-12-49'
-$Name = 'ffmpeg-n8.1.4-18-g22b33bc196-win64-lgpl-shared-8.1'
-$Sha256 = '592f2e69cfe0ba612b2f2335cb6dbc01b08894271ad71fcef000d44d088e8786'
+$Build = 'autobuild-2026-12-30-12-43'
+$Name = 'ffmpeg-n8.1.4-54-gc9f829d653-win64-lgpl-shared-8.1'
+$Sha256 = '49bb8e697667f0373ece75c10996d8ee6702017eda3c00d30167641a59c8efcc'
 $Temp = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 $null = New-Item -ItemType Directory -Path $Temp
 try {
