@@ -13,6 +13,10 @@ import t3
 from common import Child, ECO, Error, PROTOCOL, PROVIDERS, eco_env, name, target
 
 
+NOT_OPEN = ("The other computer did not open its agents. It may be off, or your access may have ended. "
+            "Choose Ask to use agents in Eco Control.")
+
+
 class Channel(Child):
     def __init__(self, host, op, **params):
         self.keys = target(host)
@@ -20,6 +24,9 @@ class Channel(Child):
         try:
             self.write({"version": PROTOCOL, "op": op, "identity": self.keys[0],
                         "peer": self.keys[1], **params})
+        except Error:  # The refusal came before this was written.
+            self.close()
+            raise Error(NOT_OPEN) from None
         except BaseException:
             self.close()
             raise
@@ -28,8 +35,7 @@ class Channel(Child):
         try:
             msg = self.next(timeout)
         except Error:
-            raise Error("The other computer did not open its agents. It may be off, or your access may have ended. "
-                        "Choose Ask to use agents in Eco Control.") from None
+            raise Error(NOT_OPEN) from None
         if msg.get("type") == "error":
             raise Error(str(msg.get("message", "Agent failed"))[:350])
         return msg
