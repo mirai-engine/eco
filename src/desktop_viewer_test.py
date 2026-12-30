@@ -68,7 +68,7 @@ class HelperCall(StreamRequestHandler):
                     if name.startswith("error "):
                         self.reply(name[6:].encode(), False)
                         continue
-                    if kind == "die" and sent == 20:
+                    if kind == "die" and sent >= 20:
                         return
                     recording = server.recordings[name]
                     # A request for a keyframe comes first, and the recording has one every twenty frames.
