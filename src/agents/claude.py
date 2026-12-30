@@ -13,6 +13,18 @@ from tools import INSTRUCTIONS, TOOLS
 WAIT = str(65 * 60 * 1000)
 
 
+def label(model, models):
+    """The name with its version. Without nonessential traffic the CLI says "Opus" and leaves
+    "Opus 5.6" to the start of the description."""
+    if model["value"] == "default":
+        same = [m for m in models if m.get("value") not in (None, "default") and m.get("resolvedModel")
+                and m["resolvedModel"] == model.get("resolvedModel")]
+        return f"Default ({label(same[0], models)})" if same else model.get("displayName") or "default"
+    name = model.get("displayName") or model["value"]
+    detail = (model.get("description") or "").partition(" · ")[0].strip()
+    return detail if detail.startswith(name + " ") else name
+
+
 class Claude(Child):
     def __init__(self, exe, cwd, tools=(), keep=("--no-session-persistence",)):
         env = provider_env()
@@ -108,7 +120,7 @@ class Claude(Child):
 
     def models(self):
         models = self.info.get("models", [])
-        rows = [(m["value"], m.get("displayName") or m["value"], m.get("supportedEffortLevels") or [])
+        rows = [(m["value"], label(m, models), m.get("supportedEffortLevels") or [])
                 for m in models if m.get("value")]
         if rows and not any(k == "default" for k, _, _ in rows):
             rows.append(("default", "", rows[0][2]))

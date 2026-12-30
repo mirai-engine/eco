@@ -170,8 +170,13 @@ def mock_claude():
             req = row["request"]
             if req["subtype"] == "initialize":
                 assert req["sdkMcpServers"] == ["eco"]
-                info = {"models": [{"value": "sonnet-test", "supportsEffort": True, "supportedEffortLevels": [
-                    "low", "medium", "high", "xhigh", "max"]}]}
+                common = {"resolvedModel": "claude-sonnet-9", "supportsEffort": True, "supportedEffortLevels": [
+                    "low", "medium", "high", "xhigh", "max"]}
+                info = {"models": [
+                    {"value": "default", "displayName": "Default (recommended)",
+                     "description": "Sonnet 9 · Org default", **common},
+                    {"value": "sonnet-test", "displayName": "Sonnet",
+                     "description": "Sonnet 9 · Most efficient for simpler tasks", **common}]}
             elif req["subtype"] == "get_usage":
                 info = {"rate_limits_available": True, "rate_limits": {"seven_day": {
                     "utilization": 44, "resets_at": "2027-01-01T00:00:00Z"}}}

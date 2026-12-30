@@ -367,6 +367,7 @@ class Tests(Case):
         agents = json.loads(stdout)
         self.assertEqual([a["id"] for a in agents], ["codex", "claude", "agy"])
         self.assertTrue(all(a["authenticated"] and len(a["models"]) == 2 for a in agents), agents)
+        self.assertEqual([m["name"] for m in agents[1]["models"]], ["Default (Sonnet 9)", "Sonnet 9"])
         data = json.loads(output(p.client, *p.flags, "usage", "--instance", "codex=my-codex"))
         self.assertEqual(data["version"], 1)
         self.assertEqual(data["accounts"][0]["providerInstanceId"], "my-codex")
