@@ -17,6 +17,7 @@ import tp "transport"
 import dw "desktop_wire"
 
 USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
+  version | --version                show the binary and protocol versions
   autostart enable|disable|status    manage eco-tray at login
   host add NAME ADDR [KEY [SHARE]] | host remove NAME | host list
   host scope NAME [SHARE]            set or clear the share for this alias
@@ -78,7 +79,7 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   ping                               request via the local daemon
   route                              show the active UDP endpoint and ping time
   ping-early UDP KEY PEER             time a new connection without the local daemon
-  stat|list|hash|watch PATH            native operations inside the server root
+  stat|list|ls|hash|watch PATH            native operations inside the server root
   read PATH                          write remote bytes to stdout
   get REMOTE LOCAL
   write REMOTE                       read bytes from stdin
@@ -92,7 +93,9 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
                                      shell with ARGs as $1...: /bin/sh, or Git Bash on Windows
   start [--id HEX] [--tty [--rows R] [--cols C]] [--sh] [--cwd DIR] [--timeout-ms N] -- PROGRAM [ARG...]
                                      --tty runs PROGRAM on a pseudo-terminal kept by the job
-  attach ID [STDOUT_OFFSET STDERR_OFFSET] | jobs | kill ID
+                                     retry with the same 32 hex digits and arguments to recover a job
+  jobs [--status]                    list IDs, optionally with pending/running/unknown/completed and exit code
+  attach ID [STDOUT_OFFSET STDERR_OFFSET] | kill ID
                                      attach from a terminal to a --tty job is interactive;
                                      Ctrl-] detaches and leaves the job running
   snapshot ID                        print the screen of a --tty job as plain text
@@ -117,7 +120,8 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
 
 Client environment: ECO_SOCKET, ECO_ADDR, ECO_KEY, ECO_HOME and, unless pair
 stored the server for ECO_ADDR in the ECO_HOME/servers trust store, ECO_PEER.
-Paths sent to the server are relative to ROOT. Peer keys are 64 hex characters.
+File paths can be relative or absolute within an authorized root. --share limits both.
+Peer keys are 64 hex characters.
 `
 
 error_exit :: proc(message: string, detail: any = nil) -> int {
@@ -252,7 +256,7 @@ dispatch_platform :: proc(args: []string) -> int {
         for eco_stopping() == 0 {
             for event in tp.endpoint_update(&n.endpoint, seconds()) {
                 if event.connection != c { continue }
-                if event.kind == .Disconnected { return error_exit(connect_failure(event.reason)) }
+                if event.kind == .Disconnected { return error_exit(connect_failure(event.reason, n.udp.sent != 0)) }
                 if event.kind == .Connected { fmt.printfln("pong %v", time.tick_since(start)); return 0 }
             }
             _ = eco_wait(n.fd, net_wait(n, 1000))
@@ -503,26 +507,37 @@ command_cli :: proc(args: []string, agent_share := "") -> int {
         rest := args[1:]
         identified, tty := false, false
         rows, cols := -1, -1
-        for len(rest) > 0 && (rest[0] == "--tty" || (len(rest) >= 2 &&
-            (rest[0] == "--id" || rest[0] == "--rows" || rest[0] == "--cols"))) {
+        options := make([dynamic]string, context.temp_allocator)
+        for len(rest) > 0 && rest[0] != "--" {
             switch rest[0] {
+            case "--sh", "--no-stdin", "--stdin":
+                append(&options, rest[0])
+                rest = rest[1:]
+                continue
+            case "--cwd", "--timeout-ms":
+                if len(rest) < 2 { return error_exit(USAGE) }
+                append(&options, rest[0], rest[1])
             case "--tty":
                 tty = true
                 rest = rest[1:]
                 continue
             case "--id":
-                if !decode_key(rest[1], job_data[:JOB_ID]) { return error_exit("expected a 32-character job id") }
+                if identified { return error_exit("specify --id only once") }
+                if len(rest) < 2 || !decode_key(rest[1], job_data[:JOB_ID]) { return error_exit("expected a 32-character job id") }
                 identified = true
-            case:
+            case "--rows", "--cols":
+                if len(rest) < 2 { return error_exit(USAGE) }
                 value, valid := strconv.parse_int(rest[1], 10)
                 limit := VT_MAX_ROWS if rest[0] == "--rows" else VT_MAX_COLS
                 if !valid || value <= 0 || value > limit {
                     return error_exit(fmt.tprintf("%s must be between 1 and %d", rest[0], limit))
                 }
                 if rest[0] == "--rows" { rows = value } else { cols = value }
+            case: return error_exit(USAGE)
             }
             rest = rest[2:]
         }
+        append(&options, ..rest)
         if !identified { random_bytes(job_data[:JOB_ID]) }
         if !tty && (rows > 0 || cols > 0) { return error_exit("--rows and --cols require --tty") }
         if tty && (rows < 0 || cols < 0) {
@@ -533,7 +548,7 @@ command_cli :: proc(args: []string, agent_share := "") -> int {
         }
         command_data = make([]byte, COMMAND_SPEC_MAX)
         copy(command_data, job_data[:JOB_ID])
-        run, error := run_payload(rest, command_data[JOB_ID:], false, false, u16(max(rows, 0)), u16(max(cols, 0)),
+        run, error := run_payload(options[:], command_data[JOB_ID:], false, false, u16(max(rows, 0)), u16(max(cols, 0)),
                                   JOB_TTY_TIMEOUT if tty else 60*60*1000)
         if error != "" { return error_exit(error) }
         if run[4] & RUN_STDIN != 0 { return error_exit("background jobs require a command without stdin") }
@@ -574,7 +589,8 @@ command_cli :: proc(args: []string, agent_share := "") -> int {
         op = .Attach if attaching else (.Kill if command == "kill" else .Snapshot)
         if command == "wait" { op = .Job_Wait }
     case "jobs":
-        if len(args) != 1 { return error_exit(USAGE) }
+        if len(args) == 2 && args[1] == JOB_DETAILS { payload = transmute([]byte)args[1] }
+        else if len(args) != 1 { return error_exit(USAGE) }
         op = .Jobs
     case "run", "tty":
         tty := command == "tty"
@@ -598,7 +614,7 @@ command_cli :: proc(args: []string, agent_share := "") -> int {
         case "read":  op = .Read
         case "write": op = .Write
         case "stat":  op = .Stat
-        case "list":  op = .List
+        case "list", "ls": op = .List
         case "hash":  op = .Hash
         case "watch": op = .Watch
         case: return error_exit(USAGE)
@@ -635,8 +651,14 @@ command_cli :: proc(args: []string, agent_share := "") -> int {
         _ = os.remove(temp)
     }
 
+    retried, listed, acknowledged := false, false, false
+    start_id := ""
+    if op == .Start { start_id = string(hex.encode(payload[:JOB_ID], context.temp_allocator)) }
     if command_data != nil {
-        if error := send_command(fd, op, payload); error != "" { return error_exit(error) }
+        if error := send_command(fd, op, payload); error != "" {
+            if op != .Start { return error_exit(error) }
+            return error_exit(fmt.tprintf("%s. Check jobs --status before retrying start --id %s.", error, start_id))
+        }
     } else if !send_local(fd, op, payload) { return error_exit("cannot send local request") }
     if op == .Agent || (op == .Run || op == .Tty) && payload[4] & RUN_STDIN != 0 {
         return run_interactive(fd, op == .Tty, term_rows, term_cols)
@@ -658,14 +680,21 @@ command_cli :: proc(args: []string, agent_share := "") -> int {
             if ready == 0 { continue }
         }
         response := read_local(fd, buffer[:])
-        if response == nil {
+        if response == nil || Op(response[0]) == .Failure {
             if eco_stopping() != 0 { return 130 }
-            return error_exit("connection lost; remote outcome may be unknown")
+            reason := "connection lost; remote outcome may be unknown" if response == nil else string(response[1:])
+            lost := strings.has_prefix(reason, "connection lost") || strings.has_prefix(reason, "the other computer ended this request")
+            if lost && !retried && !listed && resume_job(&fd, op, payload, offsets) {
+                retried = true
+                continue
+            }
+            if op == .Start && (lost || retried) {
+                return error_exit(fmt.tprintf("%s. Check jobs --status before retrying start --id %s.", reason, start_id))
+            }
+            return error_exit(reason)
         }
         body := response[1:]
         #partial switch Op(response[0]) {
-        case .Failure:
-            return error_exit(string(body))
         case .Done:
             if len(body) != 4 { return error_exit("invalid exit status") }
             if op == .Snapshot && !screen_seen { return error_exit("job screen unavailable") }
@@ -674,6 +703,10 @@ command_cli :: proc(args: []string, agent_share := "") -> int {
                 fmt.printfln(`{{"event":"exit","code":%d}}`, result)
             }
             if result != 0 { return process_exit(result) }
+            if op == .Start {
+                if !acknowledged { return error_exit("missing job acknowledgement") }
+                fmt.println(start_id)
+            }
             if op == .Read && !verified { return error_exit("missing file digest") }
             if temp != "" {
                 sync_err := os.sync(output)
@@ -706,7 +739,13 @@ command_cli :: proc(args: []string, agent_share := "") -> int {
                 screen_seen = true
             } else if !print_info(body) { return error_exit("invalid metadata") }
         case .Entry:
-            if op == .Jobs || op == .Start || op == .Shares { fmt.println(string(body)) }
+            if op == .Start {
+                if string(body) != start_id { return error_exit("unexpected job id") }
+                acknowledged = true
+            } else if op == .Jobs || op == .Shares {
+                listed = true
+                fmt.println(string(body))
+            }
             else { fmt.printfln("%q", string(body)) }
         case .Stdout, .Stderr:
             if command == "events" {
@@ -720,6 +759,7 @@ command_cli :: proc(args: []string, agent_share := "") -> int {
                 offsets[i] += len(body)
                 continue
             }
+            if op == .Attach { offsets[int(Op(response[0]) == .Stderr)] += len(body) }
             if op == .Read { blake3.update(&hasher, body) }
             if op == .Desktop_Query && dw.Action(payload[1]) == .Info {
                 if len(desktop_reply)+len(body) > dw.DESKTOP_CLIPBOARD_GET_MAX { return error_exit("desktop info is too large") }
@@ -773,6 +813,10 @@ main :: proc() {
         if !load_relay_settings() { os.exit(error_exit("invalid relay configuration")) }
     }
     switch args[0] {
+    case "version", "--version":
+        if len(args) != 1 { os.exit(error_exit(USAGE)) }
+        fmt.println(VERSION_TEXT)
+        return
     case "agents", "acp", "usage", "t3": os.exit(agent_cli(alias, share, args))
     case "identity":
         if len(args) != 1 || alias != "" || share != "" { os.exit(error_exit(USAGE)) }
@@ -809,6 +853,7 @@ main :: proc() {
     case "-c", "-lc":
         os.exit(shell_cli(args))
     case "help", "--help", "-h":
+        fmt.println(VERSION_TEXT)
         fmt.print(USAGE)
     case "keygen":
         if len(args) != 2 { os.exit(error_exit(USAGE)) }

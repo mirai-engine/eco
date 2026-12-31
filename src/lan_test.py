@@ -42,6 +42,11 @@ def isolated():
         host = ("--host", "studio")
         saved = selection(client, *host)
         assert saved["peer"] == server_key
+        # With no route, the kernel rejects every send. This is different from a silent peer.
+        ip("route", "add", "unreachable", "10.44.0.2/32")
+        reason = rejected(dict(client, ECO_LAN="0", ECO_RELAY="off"), *host, "route")
+        assert b"local UDP send failed" in reason and b"no response" not in reason, reason
+        ip("route", "del", "unreachable", "10.44.0.2/32")
         serve = ("serve", f"0.0.0.0:{port}", root / "server.key", root / "clients", work, "run")
         with background(*serve, env=owner) as server:
             assert b"listening" in server.stderr.readline()
@@ -80,7 +85,8 @@ def isolated():
                 list(pool.map(route, ["10.44.0.4"] * 3))
             assert output(client, *host, "read", "marker") == "once\n"
             for config in (dict(client, ECO_PEER=key), dict(client, ECO_LAN="0")):
-                assert b"Noise" in rejected(config, *host, "route")
+                reason = rejected(config, *host, "route")
+                assert b"Noise" in reason and b"no response" in reason and b"HOST:PORT" in reason, reason
     print("Discovery, live IP changes, shell, server restart, identity pin and LAN opt-out passed")
 
 

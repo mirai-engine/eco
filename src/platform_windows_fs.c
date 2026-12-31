@@ -139,6 +139,18 @@ int eco_root(const char *name) {
     return eco_file_handle(local_handle(name, DIRECTORY_ACCESS, OPEN_EXISTING, NULL, 1));
 }
 
+int eco_root_path(int root, char *out, int capacity) {
+    EcoDescriptor *entry = eco_descriptor(root);
+    if (!entry || entry->type != EC_FILE) return -1;
+    wchar_t *path = eco_working_directory(entry->input);
+    if (!path) return -1;
+    const wchar_t *name = path;
+    if (!wcsncmp(path, L"\\\\?\\", 4) && wcslen(path) >= 7 && path[5] == L':') name += 4;
+    int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, -1, out, capacity, NULL, NULL);
+    free(path);
+    return n - 1;
+}
+
 int eco_parent(int root, const char *path, char *leaf, int capacity) {
     HANDLE dir = file_at(root, ".", DIRECTORY_ACCESS, FILE_OPEN, 1, NULL);
     if (dir == INVALID_HANDLE_VALUE) return -1;
@@ -339,9 +351,10 @@ int eco_lock_local(const char *name) {
     if (eco_private_security(&security, &descriptor, FALSE) < 0) { free(wide); return -1; }
     HANDLE file = valid_handle(CreateFileW(wide, GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
                                 0, &security, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, NULL), 0, NULL);
+    DWORD error = GetLastError();
     LocalFree(descriptor);
     free(wide);
-    if (file == INVALID_HANDLE_VALUE) return -1;
+    if (file == INVALID_HANDLE_VALUE) return error == ERROR_SHARING_VIOLATION ? -2 : -1;
     if (!eco_private_owner(file, TRUE)) { CloseHandle(file); return -1; }
     return eco_file_handle(file);
 }

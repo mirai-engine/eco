@@ -15,7 +15,6 @@ when ODIN_OS == .Windows {
 foreign platform {
     eco_install_signals :: proc() ---
     eco_stopping :: proc() -> c.int ---
-    eco_listening :: proc(port: c.int) ---
     eco_ring_ready :: proc() ---
     eco_socket_fd :: proc(native: uintptr) -> c.int ---
     eco_wait :: proc(fd, timeout: c.int) -> c.int ---
@@ -30,6 +29,7 @@ foreign platform {
     eco_close :: proc(fd: c.int) -> c.int ---
     eco_unlink :: proc(name: cstring) -> c.int ---
     eco_root :: proc(name: cstring) -> c.int ---
+    eco_root_path :: proc(root: c.int, out: [^]byte, capacity: c.int) -> c.int ---
     eco_parent :: proc(root: c.int, path: cstring, leaf: [^]byte, capacity: c.int) -> c.int ---
     eco_open :: proc(dir: c.int, leaf: cstring, want_dir: c.int) -> c.int ---
     eco_stat :: proc(dir: c.int, leaf: cstring, size: ^u64, kind: ^u8, stamp: ^u64) -> c.int ---

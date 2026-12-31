@@ -17,7 +17,7 @@ import termios
 import threading
 import time
 
-from smoke import BINARY, background, cli, read_exact
+from smoke import BINARY, background, cli, read_exact, read_message, send_message
 
 
 def endpoint(port):
@@ -366,7 +366,9 @@ def test_capabilities(base, root, server_secret, server_key, client_secret, clie
         with background("client", local, endpoint(port), client_secret, server_key, env=env) as client:
             wait_ready(local, client)
             assert cli("read", "inside", env=env).stdout == b"allowed"
-            for path in ("../outside", "outside", "link"):
+            assert cli("read", root / "scope/inside", env=env).stdout == b"allowed"
+            assert cli("write", root / "scope/inside", env=env, data=b"denied", check=False).returncode
+            for path in ("../outside", "outside", "link", root / "outside", root / "scope/link"):
                 assert cli("read", path, env=env, check=False).returncode
             assert cli("write", "inside", env=env, data=b"denied", check=False).returncode
             assert cli("run", "--", "/usr/bin/true", env=env, check=False).returncode
@@ -410,11 +412,50 @@ def test_capabilities(base, root, server_secret, server_key, client_secret, clie
 
 
 
+def interrupted_job(base, env, *args):
+    """Cut the first reply in local IPC. Replay the next request against the real daemon."""
+    path = base / ("flaky-" + args[0])
+    with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(max_workers=1) as pool:
+        listener.bind(str(path))
+        listener.listen()
+        listener.settimeout(6)
+        result = pool.submit(cli, *args, env=dict(env, ECO_SOCKET=str(path)), check=False)
+        for attempt in range(2):
+            with listener.accept()[0] as app, socket.socket(socket.AF_UNIX) as daemon:
+                daemon.settimeout(6)
+                app.settimeout(6)
+                daemon.connect(env["ECO_SOCKET"])
+                request = read_message(app)
+                send_message(daemon, request[0], request[1:])
+                while True:
+                    response = read_message(daemon)
+                    if not attempt and args[0] != "attach":
+                        break  # lose the start acknowledgement or wait result
+                    send_message(app, response[0], response[1:])
+                    if not attempt or response[0] in (37, 38):
+                        break
+        return result.result(timeout=5)
+
+
 def test_jobs(stack, base, root, port, server_secret, client_secret, server_key, client_key, env):
-    command = "printf one; sleep 2; printf two; printf err >&2; exit 7\n#" + "x" * 4096
+    # All launchers submit the same ID before any of them waits for a reply.
+    concurrent = "beef" * 8
+    def submit(_):
+        return cli("start", "--id", concurrent, "--sh", "--", "echo one >> concurrent", env=env).stdout
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        assert list(pool.map(submit, range(6))) == [(concurrent + "\n").encode()] * 6
+    cli("wait", concurrent, env=env)
+    assert (root / "concurrent").read_text() == "one\n"
+    command = "echo once >> executions; printf one; sleep 2; printf two; printf err >&2; exit 7\n#" + "x" * 4096
     argv = ("--sh", "--", command)
-    job = cli("start", *argv, env=env).stdout.decode().strip()
-    assert len(job) == 32 and cli("start", "--id", job, *argv, env=env).stdout.decode().strip() == job
+    job = "0123456789abcdef" * 2
+    result = interrupted_job(base, env, "start", "--sh", "--id", job, "--", command)
+    assert result.returncode == 0 and result.stdout == (job + "\n").encode(), result
+    assert cli("start", "--id", job, *argv, env=env).stdout.decode().strip() == job
+    assert cli("start", "--id", job, "--id", job, *argv, env=env, check=False).returncode
+    with background("wait", job, env=env) as waiter:
+        wait_ready(root / "executions", waiter)
+    assert f"{job}\trunning" in cli("jobs", "--status", env=env).stdout.decode().splitlines()
     assert cli("start", "--id", job, "--", "/bin/echo", "different", env=env, check=False).returncode
     assert job in cli("jobs", env=env).stdout.decode()
     stack.close()  # stop both daemons while the worker is still running
@@ -425,8 +466,29 @@ def test_jobs(stack, base, root, port, server_secret, client_secret, server_key,
         client = new_stack.enter_context(background("client", new_client, endpoint(port), client_secret, server_key))
         wait_ready(new_client, client)
         env = {**env, "ECO_SOCKET": str(new_client)}
+        assert cli("start", "--id", job, *argv, env=env).stdout.decode().strip() == job
+        waited = interrupted_job(base, env, "wait", job)
+        assert (waited.returncode, waited.stdout, waited.stderr) == (7, b"", b""), waited
+        result = interrupted_job(base, env, "attach", job)
+        assert (result.returncode, result.stdout, result.stderr) == (7, b"onetwo", b"err"), result
+        assert f"{job}\tcompleted\t7" in cli("jobs", "--status", env=env).stdout.decode().splitlines()
+        assert cli("start", "--id", job, *argv, env=env).stdout.decode().strip() == job
+        assert (root / "executions").read_text() == "once\n"
         result = cli("attach", job, "3", "0", env=env, check=False)
         assert (result.returncode, result.stdout, result.stderr) == (7, b"two", b"err"), result
+        # Simulate the on-disk records left by a worker that died before publishing status.
+        namespace = base / "jobs" / client_key
+        orphan = namespace / ("a" * 32)
+        orphan.mkdir(mode=0o700)
+        (orphan / "request").write_bytes((namespace / job / "request").read_bytes())
+        assert f"{orphan.name}\tpending" in cli("jobs", "--status", env=env).stdout.decode()
+        (orphan / "claimed").touch()
+        assert cli("start", "--id", orphan.name, *argv, env=env).stdout.decode().strip() == orphan.name
+        assert f"{orphan.name}\tunknown" in cli("jobs", "--status", env=env).stdout.decode()
+        for op in ("wait", "attach"):
+            unknown = cli(op, orphan.name, env=env, check=False)
+            assert unknown.returncode == 125 and b"result is unknown" in unknown.stderr, unknown
+        assert (root / "executions").read_text() == "once\n"
         running = cli("start", "--", "/bin/sleep", "20", env=env).stdout.decode().strip()
         cli("kill", running, env=env)
         assert cli("attach", running, env=env, check=False).returncode == 130

@@ -9,7 +9,7 @@ import sys
 import uuid
 from pathlib import Path
 
-from common import EFFORTS, Child, Error, MAX_LINE, provider_env
+from common import EFFORTS, Child, Error, MAX_LINE, model_report, provider_env
 from tools import INSTRUCTIONS, SCHEMAS, TOOLS
 
 # The agy ACP client cannot replace every built-in tool. Disable native actions
@@ -76,7 +76,7 @@ class Agy:
         # agy compares trustedWorkspaces with the physical working directory.
         # macOS often supplies /var or /tmp aliases for /private directories.
         self.exe, self.cwd = exe, str(Path(cwd).resolve(strict=True))
-        self.child = self.running = self.conversation = None
+        self.child = self.running = self.conversation = self.init_model = None
         self.server = "eco-" + uuid.uuid4().hex[:16]  # No server of the owner has this name.
         self.pictures, self.count = Path(self.cwd) / IMAGES, 0
         self.tools, self.session = list(tools), session
@@ -213,10 +213,11 @@ class Agy:
             raise Error("Antigravity did not confirm the Eco profile and its permissions. "
                         "Check the version and the selected model and effort")
         self.running, self.conversation = (model, effort), hello.get("conversation_id")
+        self.init_model = init.get("model")
 
     def prompt(self, text, pictures, model, effort, workspace):
         try:
-            self.turn(text, pictures, model, effort, workspace)
+            return self.turn(text, pictures, model, effort, workspace)
         finally:
             self.forget_images()
 
@@ -253,7 +254,8 @@ class Agy:
             action = answer.get("action")
             if action == "answer" and isinstance(answer.get("text"), str):
                 workspace.say(answer["text"])
-                return
+                return model_report(model or self.init_model, result.get("model"),
+                                    result.get("model_id"), row.get("model"))
             if action in proxied:
                 try:
                     args = json.loads(answer.get("arguments_json") or "{}")

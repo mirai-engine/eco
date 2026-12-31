@@ -149,4 +149,5 @@ if [ "${1:-}" = test ]; then
 fi
 mkdir -p bin/eco-agents
 cp src/agents/*.py bin/eco-agents/
-exec "${ODIN:-odin}" build src "$lock_flags" ${link_flags:+"$link_flags"} -o:speed -out:bin/eco "$@"
+version="${ECO_VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}"
+exec "${ODIN:-odin}" build src "-define:ECO_VERSION=$version" "$lock_flags" ${link_flags:+"$link_flags"} -o:speed -out:bin/eco "$@"

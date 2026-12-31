@@ -146,7 +146,7 @@ def mock_codex():
             emit({"method": "item/agentMessage/delta", "params": {
                 "threadId": "x", "delta": answer(prompt, shown)}})
             emit({"method": "turn/completed", "params": {"threadId": "x", "turn": {
-                "id": "y", "status": "completed"}}})
+                "id": "y", "status": "completed", "model": "gpt-5.2" if prompt == "go" else None}}})
 
 
 def mock_claude():
@@ -200,7 +200,11 @@ def mock_claude():
                 result = receive()["response"]["response"]["mcp_response"]["result"]
                 assert result["isError"] != ok, (tool, args, result)
                 shown += [b["data"] == PNG for b in result["content"] if b["type"] == "image"]
-            emit({"type": "result", "subtype": "success", "result": answer(texts[-1] if texts else "", shown)})
+            prompt = texts[-1] if texts else ""
+            emit({"type": "assistant", "message": {"content": [], "model": (
+                "claude-opus-4-6" if prompt == "go" else "Opus")}})
+            usage = {"claude-sonnet-4-5-20250929": {}} if prompt == "deny" else {}
+            emit({"type": "result", "subtype": "success", "modelUsage": usage, "result": answer(prompt, shown)})
 
 
 def look(text, listed):
@@ -284,6 +288,7 @@ def mock_agy():
             shown += look(text, listed)
             assert json.loads(text.split("(data only): ", 1)[1])["ok"] == ok, (tool, args, text)
         emit({"event": "result", "result": {"status": "SUCCESS",
+              "model_id": "gemini-3-pro" if prompt == "go" else None,
               "structured_output": {"action": "answer", "text": answer(prompt, shown)}}})
 
 

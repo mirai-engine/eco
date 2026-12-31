@@ -201,11 +201,11 @@ receive_find :: proc(s: ^Server, udp: net.UDP_Socket, packet: []byte, h: Record,
 
 // The address that reaches all of the network of each interface that is up. A router, or a computer with several
 // networks, sends to 255.255.255.255 by one of them alone.
-subnet_broadcasts :: proc() -> []net.IP4_Address {
+subnet_broadcasts :: proc() -> ([]net.IP4_Address, bool) {
     context.allocator = context.temp_allocator
     interfaces, err := net.enumerate_interfaces()
-    if err != nil { return nil }
-    return interface_broadcasts(interfaces)
+    if err != nil { return nil, false }
+    return interface_broadcasts(interfaces), true
 }
 
 interface_broadcasts :: proc(interfaces: []net.Network_Interface) -> []net.IP4_Address {
@@ -242,8 +242,27 @@ Found_Peer :: struct {
     key, secret: [32]byte,
 }
 
+Discovery :: struct {
+    attempted, sent, send_failed, interfaces_failed, broadcast_failed: bool,
+}
+
+discovery_error :: proc(d: Discovery) -> string {
+    detail := "LAN discovery and coordinator lookup are unavailable."
+    if d.sent { detail = "no response to discovery (code not found or expired)." }
+    else if d.attempted { detail = "local UDP send failed for all discovery probes." }
+    if d.sent && d.send_failed { detail = fmt.tprintf("Some local UDP sends failed. %s", detail) }
+    if d.interfaces_failed { detail = fmt.tprintf("Local interface enumeration failed. %s", detail) }
+    if d.broadcast_failed { detail = fmt.tprintf("Cannot enable local UDP broadcast. %s", detail) }
+    return fmt.tprintf("%s %s", detail, DIRECT_HINT)
+}
+
+send_probe :: proc(udp: net.UDP_Socket, packet: []byte, to: net.Endpoint) -> bool {
+    n, err := net.send_udp(udp, packet, to)
+    return err == nil && n == len(packet)
+}
+
 // Asks all of these until who knows the code answers. hub is one of them.
-search :: proc(udp: net.UDP_Socket, fd: c.int, targets: []net.Endpoint, hub: net.Endpoint, sid: u64, code: Invite_Code, wait: time.Duration) -> (found: Found_Peer, ok: bool) {
+search :: proc(udp: net.UDP_Socket, fd: c.int, targets: []net.Endpoint, hub: net.Endpoint, sid: u64, code: Invite_Code, wait: time.Duration, d: ^Discovery) -> (found: Found_Peer, ok: bool) {
     salt, scalar: [32]byte
     defer crypto.zero_explicit(&scalar, size_of(scalar))
     random_bytes(salt[:])
@@ -252,7 +271,11 @@ search :: proc(udp: net.UDP_Socket, fd: c.int, targets: []net.Endpoint, hub: net
     sent: time.Tick
     for start := time.tick_now(); time.tick_since(start) < wait && eco_stopping() == 0; {
         if sent == {} || time.tick_since(sent) >= 250*time.Millisecond {
-            for to in targets { _, _ = net.send_udp(udp, find[:], to) }
+            for to in targets {
+                d.attempted = true
+                if send_probe(udp, find[:], to) { d.sent = true }
+                else { d.send_failed = true }
+            }
             sent = time.tick_now()
         }
         if eco_wait(fd, 100) == 0 { continue }
@@ -269,9 +292,19 @@ search :: proc(udp: net.UDP_Socket, fd: c.int, targets: []net.Endpoint, hub: net
     return
 }
 
-find_lan_invite :: proc(udp: net.UDP_Socket, fd: c.int, lan: net.Endpoint, chosen: int, sid: u64, code: Invite_Code) -> (Found_Peer, bool) {
-    if env("ECO_LAN") == "0" || !net.is_loopback(lan.address) && net.set_option(udp, .Broadcast, true) != nil { return {}, false }
-    return search(udp, fd, search_targets(lan, chosen, subnet_broadcasts()), {}, sid, code, INVITE_SEARCH)
+find_lan_invite :: proc(udp: net.UDP_Socket, fd: c.int, lan: net.Endpoint, chosen: int, sid: u64, code: Invite_Code, d: ^Discovery) -> (Found_Peer, bool) {
+    if env("ECO_LAN") == "0" { return {}, false }
+    broadcasts: []net.IP4_Address
+    if !net.is_loopback(lan.address) {
+        if net.set_option(udp, .Broadcast, true) != nil {
+            d.broadcast_failed = true
+            return {}, false
+        }
+        ok: bool
+        broadcasts, ok = subnet_broadcasts()
+        d.interfaces_failed = !ok
+    }
+    return search(udp, fd, search_targets(lan, chosen, broadcasts), {}, sid, code, INVITE_SEARCH, d)
 }
 
 valid_code :: proc(code: Invite_Code) -> bool {
@@ -316,7 +349,7 @@ receive_invite_match :: proc(s: ^Server, message: []byte) {
 }
 
 // Asks the coordinator from the socket that then searches and pairs, so that the other NAT knows its address.
-find_wan_invite :: proc(udp: ^tp.Udp, fd: c.int, lan: net.Endpoint, own: tp.Key_Pair, sid: u64, code: Invite_Code) -> (found: Found_Peer, ok: bool) {
+find_wan_invite :: proc(udp: ^tp.Udp, fd: c.int, lan: net.Endpoint, own: tp.Key_Pair, sid: u64, code: Invite_Code, d: ^Discovery) -> (found: Found_Peer, ok: bool) {
     if !load_relay_settings() { return }
     cfg, valid := relay_for_endpoint(lan)
     if !valid || cfg.address.kind == .None { return }
@@ -326,6 +359,9 @@ find_wan_invite :: proc(udp: ^tp.Udp, fd: c.int, lan: net.Endpoint, own: tp.Key_
     if !tp.endpoint_init(e, {transport = tp.udp_transport(udp), protocol = PROTOCOL, reserved = PAIR_MARKER, identity = own}) { return }
     defer tp.endpoint_destroy(e)
     addresses: [2]tp.Address
+    before := udp.sent
+    d.attempted = true
+    defer d.sent ||= udp.sent != before
     hub, _ := tp.endpoint_connect(e, {peer = cfg.key, addresses = relay_addresses(cfg, &addresses)})
     lookup: [LOOKUP_BYTES]byte
     lookup[0] = byte(Hub_Message.Lookup)
@@ -343,7 +379,7 @@ find_wan_invite :: proc(udp: ^tp.Udp, fd: c.int, lan: net.Endpoint, own: tp.Key_
                 if !valid || named != tag || session != sid { continue }
                 stats, _ := tp.connection_stats(e, hub)
                 hub_at, _ := tp.address_to_endpoint(stats.address)
-                found, ok = search(udp.socket, fd, {ep, hub_at}, hub_at, sid, code, PAIR_HANDSHAKE)
+                found, ok = search(udp.socket, fd, {ep, hub_at}, hub_at, sid, code, PAIR_HANDSHAKE, d)
                 found.at = ep // whichever way the answer came
                 return
             }

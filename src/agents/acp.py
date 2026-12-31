@@ -148,6 +148,7 @@ class Session:
                 }
             else:
                 row["_meta"] = {"supportsReasoningEffort": False}
+            row["_meta"]["model_confirmed"] = False
             rows.append(row)
         return rows
 
@@ -262,6 +263,7 @@ class Session:
             return False, "Failed to execute Eco tool", []
 
     def prompt(self, rid, content):
+        report = {"model": self.model, "model_confirmed": False}
         try:
             if not self.channel.alive():
                 self.reconnect()
@@ -277,6 +279,8 @@ class Session:
             while not self.cancel.is_set():
                 msg = self.receive()
                 if msg["type"] == "done":
+                    if isinstance(msg.get("model"), str) and msg["model"]:
+                        report = {"model": msg["model"], "model_confirmed": msg.get("model_confirmed") is True}
                     break
                 if msg["type"] == "text":
                     self.update("agent_message_chunk", content={"type": "text", "text": msg["text"]})
@@ -296,7 +300,7 @@ class Session:
             # stop() closed the channel it knew. A reconnection in progress opened another one.
             self.channel.close()
         self.turn = None
-        reply(rid, {"stopReason": reason})
+        reply(rid, {"stopReason": reason, "_meta": report})
 
     def stop(self):
         """End the turn, with the command that it is running here and the agent on the other side."""

@@ -279,3 +279,12 @@ agent_guest_without_a_return_route :: proc(t: ^testing.T) {
     key, ok := agent_guest(&p, entries, "tomas", 10)
     testing.expect(t, ok && key == first)
 }
+
+@(test)
+absolute_scope_boundaries :: proc(t: ^testing.T) {
+    testing.expect(t, relative_under("/work", "/work") == ".")
+    testing.expect(t, relative_under("/work", "/work/file") == "file")
+    testing.expect(t, relative_under("/work", "/worker/file") == "")
+    testing.expect(t, relative_under("/", "/file") == "file")
+    testing.expect(t, has_parent_component("/work/../file") && !has_parent_component("/work/..file"))
+}

@@ -389,14 +389,7 @@ pump_relay :: proc(stream: ^Stream, call: ^Server_Call, buffer: []byte) -> bool 
         if (call.kind == RELAY_ENDED || time.tick_since(stream.began) >= 2*time.Second) &&
            (call.poll_at == {} || time.tick_since(call.poll_at) >= time.Second) {
             call.poll_at = time.tick_now()
-            if !job_exists(call.job_path, "claimed") {
-                fail_call(stream, call, "job worker has not claimed the request; retry start with the same id")
-            } else if lock := worker_lock(call.job_path); lock >= 0 {
-                _ = eco_close(lock)
-                if _, finished_now := job_status(call.job_path); !finished_now {
-                    fail_call(stream, call, "job worker exited without status; result is unknown")
-                }
-            }
+            check_job_worker(stream, call)
         }
     case .Open:
         message, ok := read_frame(call.file, call.relay_in[:], &call.relay_used)

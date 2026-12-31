@@ -7,6 +7,8 @@ import "core:net"
 import "core:os"
 import "core:strings"
 
+DIRECT_HINT :: "Try a direct address with eco pair HOST:PORT (numeric IP), e.g. eco pair 192.168.1.10:8443."
+
 Host :: struct {name, address, key, share: string}
 Target :: struct {using host: Host, socket, identity, pin: string}
 

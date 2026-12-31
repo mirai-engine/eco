@@ -55,6 +55,8 @@ Bridge :: struct {
     dialed, hub_tried: time.Tick,
     second: time.Tick, // when direct connected beside a link that is silent
     failure: tp.Disconnect_Reason,
+    sent_before: u64,
+    broadcast_failed: bool,
     received: u64, // datagrams
     heard: time.Tick,
     calls: [STREAM_MAX]^Local_Call,
@@ -98,6 +100,20 @@ read_local :: proc(fd: c.int, buffer: []byte) -> []byte {
     return buffer[:size]
 }
 
+// Only persistent requests with replayable input may reconnect. In particular a
+// terminal keystroke, a foreground command and an upload are never replayed.
+resume_job :: proc(fd: ^c.int, op: Op, payload: []byte, offsets: [2]int) -> bool {
+    if op == .Attach {
+        if len(payload) != JOB_ID+16 { return false }
+        for value, i in offsets { put_u64(payload[JOB_ID+8*i:], u64(value)) }
+    } else if op != .Start && op != .Job_Wait && op != .Jobs { return false }
+    close_fd(fd)
+    fd^ = dial_local()
+    if fd^ < 0 { return false }
+    if op == .Start { return send_command(fd^, op, payload) == "" }
+    return send_local(fd^, op, payload)
+}
+
 local_failure :: proc(call: ^Local_Call, message: string) {
     packet: [MESSAGE_MAX]byte
     packet[0] = byte(Op.Failure)
@@ -123,6 +139,7 @@ detach_local_stream :: proc(call: ^Local_Call) {
 // Tries the address at once, and the coordinator when that brings nothing soon.
 dial :: proc(b: ^Bridge) {
     if b.dialed != {} { return }
+    b.sent_before = b.net.udp.sent
     b.dialed, b.failure = time.tick_now(), .None
     b.direct, _ = tp.endpoint_connect(&b.net.endpoint, {peer = b.peer, claim = b.claim, addresses = {b.address, b.last}, nearby = b.net.lan_port})
 }
@@ -155,13 +172,16 @@ failure_rank :: proc(reason: tp.Disconnect_Reason) -> int {
 }
 
 // Who is refused hears nothing, like who asks where nobody is.
-connect_failure :: proc(reason: tp.Disconnect_Reason) -> string {
+connect_failure :: proc(reason: tp.Disconnect_Reason, sent := true, broadcast_failed := false) -> string {
     detail := "The computer may be off, unreachable, or not running this version of Eco, its key may have changed, or it does not allow this device or not this folder"
     #partial switch reason {
     case .No_Path: detail = "The coordinator reached that computer, and nothing gets through between the two networks, or it does not allow this folder"
     case .Absent: detail = "That computer does not answer at its address, and at the coordinator it is not there or does not know this device"
     }
-    return fmt.tprintf("cannot establish Noise session: no authenticated direct path. %s", detail)
+    if sent { detail = fmt.tprintf("no response establishing a session. %s.", detail) }
+    else { detail = "local UDP send failed. Check the network interface and route." }
+    if broadcast_failed { detail = fmt.tprintf("Cannot enable local UDP broadcast. %s", detail) }
+    return fmt.tprintf("cannot establish Noise session: no authenticated direct path (%s). %s %s", VERSION_TEXT, detail, DIRECT_HINT)
 }
 
 SILENCE :: 3*time.Second // on a link with an open stream, which brings something every two seconds
@@ -214,7 +234,7 @@ tick_dial :: proc(b: ^Bridge, now: time.Tick) {
         }
     }
     if b.direct == 0 && b.introduced == 0 {
-        text := connect_failure(b.failure)
+        text := connect_failure(b.failure, b.net.udp.sent != b.sent_before, b.broadcast_failed)
         end_dial(b)
         for call in b.calls { if call != nil && call.waiting > 0 { call.waiting = 0; local_failure(call, text) } }
     }
@@ -447,9 +467,9 @@ client_daemon :: proc(path: string, endpoint: net.Endpoint, own: tp.Key_Pair, pe
     defer net_close(&bridge.net)
     defer mapping_end(&bridge.mapping)
     defer for &call in bridge.calls { close_local(&call) }
-    if env("ECO_HOST") != "" && env("ECO_LAN") != "0" && lan_destination(endpoint).port != 0 &&
-       net.set_option(bridge.net.udp.socket, .Broadcast, true) == nil {
-        bridge.net.lan_port = u16(endpoint.port)
+    if env("ECO_HOST") != "" && env("ECO_LAN") != "0" && lan_destination(endpoint).port != 0 {
+        bridge.broadcast_failed = net.set_option(bridge.net.udp.socket, .Broadcast, true) != nil
+        if !bridge.broadcast_failed { bridge.net.lan_port = u16(endpoint.port) }
     }
 
     _ = eco_ring_setup()

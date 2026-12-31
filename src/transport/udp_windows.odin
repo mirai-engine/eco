@@ -65,7 +65,9 @@ udp_send_batch :: proc(u: ^Udp, batch: []Datagram) {
         name: win.SOCKADDR_STORAGE_LH
         size := udp_sockaddr(datagram.address, u.dual, &name)
         if size == 0 { continue }
-        _ = win.sendto(win.SOCKET(uintptr(u.socket)), raw_data(datagram.bytes), i32(len(datagram.bytes)), 0, &name, size)
+        if win.sendto(win.SOCKET(uintptr(u.socket)), raw_data(datagram.bytes), i32(len(datagram.bytes)), 0, &name, size) >= 0 {
+            u.sent += 1
+        }
     }
 }
 

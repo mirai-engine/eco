@@ -46,7 +46,6 @@ void eco_install_signals(void) {
     SetConsoleCtrlHandler(console_signal, TRUE);
 }
 int eco_stopping(void) { return InterlockedCompareExchange(&stopping, 0, 0) != 0; }
-void eco_listening(int port) { fprintf(stderr, "eco listening on UDP %d\n", port); }
 void eco_ring_ready(void) {}
 int eco_ring_setup(void) { return 0; }
 void eco_ring_close(void) {}

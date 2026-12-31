@@ -5,6 +5,7 @@ import "core:c"
 import "core:encoding/hex"
 import "core:fmt"
 import "core:strings"
+import "core:os"
 import "core:time"
 
 // Signed grants start with version 1. Zero introduces a share inside the encrypted IK payload.
@@ -138,6 +139,116 @@ authorize :: proc(s: ^Server, peer: [32]byte, claim: []byte, b: ^Binding) -> (Gr
     // A guest without a selection has a discovery-only link and no filesystem handle.
     if g.mask == 0 { return Grant{scope = "." if discovery else ""}, -1 }
     return g, open_scope(s.root, g)
+}
+
+// Compare whole components against the open directory. Never open a client-supplied
+// absolute name. The suffix still goes through the ordinary no-follow descriptor walk.
+relative_under :: proc(root, path: string) -> string {
+    if root == "" || len(path) < len(root) { return "" }
+    prefix := path[:len(root)]
+    when ODIN_OS == .Windows {
+        if !strings.equal_fold(root, prefix) { return "" }
+    } else {
+        if root != prefix { return "" }
+    }
+    if len(path) == len(root) { return "." }
+    rest := path[len(root):]
+    if os.is_path_separator(root[len(root)-1]) { return rest }
+    if !os.is_path_separator(rest[0]) { return "" }
+    return rest[1:]
+}
+
+scope_relative :: proc(fd: c.int, path: string) -> string {
+    if fd < 0 || path == "" { return "" }
+    name: [MESSAGE_MAX]byte = ---
+    n := eco_root_path(fd, raw_data(name[:]), c.int(len(name)))
+    if n <= 0 { return "" }
+    return relative_under(string(name[:n]), path)
+}
+
+OUTSIDE_SCOPE :: "path escapes the server root or granted directory."
+
+file_hint :: proc(reason, aliases, example: string) -> string {
+    if example == "" { return fmt.tprintf("%s Use a relative path, e.g. eco stat file.txt.", reason) }
+    return fmt.tprintf("%s Authorized shares: %s. Use a relative path, e.g. eco --share %s stat file.txt.", reason, aliases, example)
+}
+
+file_error :: proc(link: ^Link, call: ^Server_Call, status: c.int, fallback: string) -> string {
+    if status != PATH_OUTSIDE_ROOT && status != PATH_LINK_BLOCKED { return fallback }
+    reason := "path uses a symlink or reparse point." if status == PATH_LINK_BLOCKED else OUTSIDE_SCOPE
+    b := call.file_binding if call.file_binding != nil else &link.binding
+    name := binding_name(b) if b.length != 0 && (call.file_binding != nil || link.rights != 0) else ""
+    return file_hint(reason, name, name)
+}
+
+file_parent :: proc(server: ^Server, link: ^Link, call: ^Server_Call, body: []byte) -> string {
+    need := CAP_WRITE if call.op == .Write else CAP_READ
+    denied := "writes are disabled" if call.op == .Write else "reads are disabled"
+    path := string(body)
+    call.absolute = os.is_absolute_path(path)
+    if !call.absolute {
+        if link.rights & need == 0 { return denied }
+        call.parent = parent_for(link.scope, body, &call.leaf)
+        return ""
+    }
+
+    clean := ""
+    if !has_parent_component(path) && strings.index_byte(path, 0) < 0 {
+        clean, _ = os.clean_path(path, context.temp_allocator)
+    }
+    if link.rights & (CAP_READ | CAP_WRITE) != 0 {
+        if relative := scope_relative(link.scope, clean); relative != "" {
+            if link.rights & need == 0 { return denied }
+            call.parent = parent_for(link.scope, transmute([]byte)relative, &call.leaf)
+            return ""
+        }
+    }
+    // Explicit selections, temporary grants and signed capabilities never change scope.
+    if link.binding.length != 0 || link.binding.once != 0 || server.policy.required {
+        return file_error(link, call, PATH_OUTSIDE_ROOT, "")
+    }
+    p, ok := server_policy(server)
+    if !ok { return "policy unavailable" }
+    aliases := make([dynamic]string, context.temp_allocator)
+    selected := c.int(-1)
+    defer close_fd(&selected)
+    suffix, name := "", ""
+    grant: Grant
+    matched := false
+    for share in p.shares {
+        g := share_grant(&p, link.client_key, share.name)
+        if g.mask == 0 { continue }
+        append(&aliases, share.name)
+        if clean == "" { continue }
+        fd := eco_root(strings.clone_to_cstring(g.scope, context.temp_allocator))
+        relative := scope_relative(fd, clean)
+        if relative != "" {
+            matched = true
+            if g.mask & need != 0 && (selected < 0 || len(relative) < len(suffix)) {
+                close_fd(&selected)
+                selected, suffix, name, grant = fd, relative, share.name, g
+                continue
+            }
+        }
+        close_fd(&fd)
+    }
+    if selected < 0 {
+        if matched { return denied }
+        if len(aliases) == 0 { return file_hint(OUTSIDE_SCOPE, "", "") }
+        names := strings.join(aliases[:], ", ", context.temp_allocator)
+        if len(names) > MESSAGE_MAX-256 { names = fmt.tprintf("%s (see eco shares for all)", aliases[0]) }
+        return file_hint(OUTSIDE_SCOPE, names, aliases[0])
+    }
+    // Keep the connection discovery-only. Recheck the specific grant during transfers
+    // and immediately before publishing a write, just as for a named connection.
+    b := new(Binding)
+    b.policy, b.clients, b.key = server.policy_file, server.clients, link.client_key
+    b.length = copy(b.name[:], name)
+    b.fingerprint = grant_fingerprint(&p, grant)
+    b.checked = time.tick_now()
+    call.file_binding = b
+    call.parent = parent_for(selected, transmute([]byte)suffix, &call.leaf)
+    return ""
 }
 
 list_shares :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body: []byte) {

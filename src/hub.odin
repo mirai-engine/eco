@@ -334,7 +334,7 @@ relay_cli :: proc(args: []string) -> int {
     if !net_open(&hub.net, ep, desc) { return error_exit("cannot listen on relay UDP") }
     defer net_close(&hub.net)
     hub.net.endpoint.desc.transport = {hub, hub_send, hub_receive}
-    eco_listening(c.int(ep.port))
+    fmt.eprintfln("eco listening on UDP %d, %s", ep.port, VERSION_TEXT)
     for eco_stopping() == 0 {
         _, _ = runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
         for event in tp.endpoint_update(&hub.net.endpoint, seconds()) { hub_event(hub, event) }

@@ -6,7 +6,8 @@ AEGIS-128L. The local CLI
 talks to a small daemon over an owner-only Unix socket. The daemon shares one authenticated connection
 across independent command, terminal, file and tunnel streams, one for each call. File transfers use
 BLAKE3. The protocol is named `eco 5`; a change that breaks the format changes the name. Computers
-with different ones do not connect, and find nobody there.
+with different ones do not connect, and find nobody there. Run `eco --version` to see
+the binary version and protocol. The build takes `ECO_VERSION` or uses the Git revision.
 
 A computer that refuses another says nothing at all, so that a stranger does not learn that it is there. What does not
 connect may be off, on another version, or not allow this device or this folder.
@@ -105,13 +106,18 @@ eco serve 192.0.2.10:8443 server.key clients /srv/private-root run
 
 Pair clients or add them to `clients` with `eco trust add`. Both trust and policy must permit the
 operation. A peer with full access can select any share or use the ordinary server root with no selection.
-The latter allows unconfined execution in `run` mode. A guest without a selected share can ping
-and list grants. A paired key missing from an enabled policy has the same discovery-only access.
+The latter allows unconfined execution in `run` mode. A guest without a selected share can ping,
+list grants and use absolute file paths inside saved grants. A paired key missing from an enabled
+policy has discovery-only access.
 A named selection confines commands even with full access. The listener mode still limits all
 operations. An issuer-required listener uses signed grants and rejects named selections.
 
 `eco shares` prints only authorized names and rights, separated by tabs. It never sends directory paths. The name travels in the encrypted handshake.
-Native file operations reject absolute paths, parent traversal, symlinks and Windows reparse points.
+Native file operations accept absolute paths under the selected root and reject parent traversal,
+symlink traversal and Windows reparse points. With no share selected, Eco can match a saved share
+for a single absolute file request. This leaves the connection's permissions unchanged. A named
+selection or signed grant limits paths to that scope. Use the physical path on the server or a
+relative path such as `eco --share alpha stat file.txt`. Working directories remain relative.
 A share name or host alias uses 1–64 ASCII letters, digits, dots, underscores or hyphens. A single
 dot, consecutive dots and an initial double hyphen are reserved.
 
@@ -684,7 +690,7 @@ An existing daemon keeps its original settings until it exits.
 For reusable local queries, connect directly to that Unix socket. Each frame starts with a
 two-byte little-endian length followed by an opcode byte and its body. Send opcode 23 with
 an empty body to start a reusable session and wait for opcode 39. Send ping (1, empty body)
-or stat (2, relative path bytes) serially. A stat response carries metadata (35, type byte
+or stat (2, path bytes) serially. A stat response carries metadata (35, type byte
 and two little-endian uint64 values for size and mtime in nanoseconds). Both operations end
 with 37 and a zero 32-bit status, or 38 and an error message.
 
@@ -727,7 +733,7 @@ A command's timeout includes draining its output. A responsive stream stays open
 Windows exit codes above 255 are printed in hexadecimal. On macOS and Linux
 the CLI returns 125 for those codes because the local process status has only eight bits.
 
-File paths are relative to the server root or the granted subdirectory. Native operations walk
+File paths can be absolute or relative to the server root or the granted subdirectory. Native operations walk
 directory descriptors and reject symlink traversal. Uploads are verified before atomic replacement.
 Downloads verify their whole BLAKE3 digest before replacing the local destination. `watch` samples
 metadata every 250 ms and detects changes visible at the sampling boundary.
@@ -743,6 +749,16 @@ does not rerun it. When `serve ... run` starts without `ECO_JOBS` set, Eco uses 
 `ECO_HOME/jobs` directory automatically; set `ECO_JOBS=` (empty) to disable background jobs.
 Jobs retain at most 64 MiB per output stream and remain on disk until the operator removes them.
 A machine reboot can terminate the workers themselves.
+
+Use `jobs --status` for tab-separated IDs and states. `pending` means the request is saved but
+unclaimed, `running` means the worker holds its lock, and `completed` includes the exit code in
+the third column. `unknown` means a claim exists without a verifiable worker or exit status.
+Plain `jobs` still prints one ID per line.
+
+On connection loss the CLI retries a persistent start once with the same ID, resumes a plain
+attach or events stream from both byte offsets, and can repeat a wait or an untouched listing.
+It never replays interactive input. For recovery after the CLI itself exits, choose the ID before
+launch and resubmit the same arguments with that ID on the same host and share.
 
 ### Driving jobs from scripts and agents
 
