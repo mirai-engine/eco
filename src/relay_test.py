@@ -71,14 +71,14 @@ def route(env, expected, address):
 
 def relayed(server, client, stale, hub_port, work):
     """Nothing gets through between two NATs until it does, and no longer: what the coordinator carries."""
-    big, small = os.urandom(8 << 20), os.urandom(200 << 10)
+    big, medium, small = os.urandom(4 << 20), os.urandom(512 << 10), os.urandom(200 << 10)
     (work / "big").write_bytes(big)
+    (work / "medium").write_bytes(medium)
     (work / "small").write_bytes(small)
-    refusal = b"no direct path to that computer: through the coordinator Eco carries commands"
     with Emulator(hub_port, "nat", ("symmetric",), rate=20, delay=10) as nats, \
             server(endpoint(nats.ports[1])), client(stale, ECO_RELAY=endpoint(nats.ports[0])) as env:
         here = Path(env["ECO_HOME"])
-        (here / "big").write_bytes(big)
+        (here / "medium").write_bytes(medium)
 
         def mode():
             return output(env, *HOST, "route").split("\t")[:2]
@@ -89,25 +89,58 @@ def relayed(server, client, stale, hub_port, work):
                 assert time.monotonic() - start < 12, mode()
                 time.sleep(0.2)
 
-        # Commands, terminals, jobs and small files go.
+        # Commands, terminals, jobs, files (including >256 KiB) and tunnels go, rate-limited.
         assert output(env, *HOST, "-c", "printf relayed") == "relayed"
         assert mode() == ["relay", endpoint(nats.ports[0])]
         output(env, *HOST, "get", "small", here / "small")
         assert (here / "small").read_bytes() == small
         output(env, *HOST, "put", here / "small", "small2")
         assert (work / "small2").read_bytes() == small
-        # What is large does not, and says why.
-        for command in (("get", "big", here / "copy"), ("put", here / "big", "copy"), ("read", "big"),
-                        ("desktop", "stream"), ("desktop", "capture")):
-            reason = b"the coordinator does not carry its screen" if command[0] == "desktop" else refusal
+        output(env, *HOST, "get", "medium", here / "medium-copy")
+        assert (here / "medium-copy").read_bytes() == medium
+        output(env, *HOST, "put", here / "medium", "medium2")
+        assert (work / "medium2").read_bytes() == medium
+
+        # TCP tunnels also go over the rate-limited coordinator relay.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            remote_port = srv.getsockname()[1]
+            local_port = port_for()
+            def echo_once():
+                conn, _ = srv.accept()
+                with conn:
+                    conn.sendall(b"echo:" + conn.recv(64))
+            t = Thread(target=echo_once, daemon=True)
+            t.start()
+            with subprocess.Popen([BINARY, *HOST, "forward", f"127.0.0.1:{local_port}", f"127.0.0.1:{remote_port}"],
+                                  env=env, stderr=subprocess.PIPE) as fwd:
+                try:
+                    deadline = time.monotonic() + 8
+                    reply = b""
+                    while time.monotonic() < deadline:
+                        try:
+                            with socket.create_connection(("127.0.0.1", local_port), timeout=2) as sock:
+                                sock.sendall(b"tunnel-ok")
+                                reply = sock.recv(64)
+                                break
+                        except OSError:
+                            time.sleep(0.1)
+                    assert reply == b"echo:tunnel-ok", reply
+                finally:
+                    fwd.terminate()
+                    fwd.wait(timeout=5)
+            t.join(timeout=5)
+
+        # Screen streaming and captures still require a direct path.
+        for command in (("desktop", "stream"), ("desktop", "capture")):
             start = time.monotonic()
             error = rejected(env, *HOST, *command)
-            assert reason in error and time.monotonic() - start < 9, (command, error)
-        assert not (here / "copy").exists() and not (work / "copy").exists()
-        assert not list(work.glob(".eco-part-*"))
+            assert b"the coordinator does not carry its screen" in error and time.monotonic() - start < 9, (command, error)
         assert nats.stats()["direct"] == 0
 
-        # The relay is left as soon as there is another way, and then all of it goes.
+        # The relay is left as soon as there is another way, and then all of it goes directly.
         with subprocess.Popen([BINARY, *HOST, "-c", 'while read line; do echo "$line"; done'], env=env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as command:
             def echo(text):
@@ -121,17 +154,16 @@ def relayed(server, client, stale, hub_port, work):
             output(env, *HOST, "get", "big", here / "copy")
             assert (here / "copy").read_bytes() == big
 
-            # The way closes in the middle of a transfer. It ends with the reason, and the command goes on.
-            with subprocess.Popen([BINARY, *HOST, "get", "big", here / "again"], env=env, stderr=subprocess.PIPE) as get:
-                time.sleep(1)
-                assert get.poll() is None
+            # The direct path closes in the middle of a transfer: it finishes over the relay cleanly.
+            with subprocess.Popen([BINARY, *HOST, "get", "medium", here / "again"], env=env, stderr=subprocess.PIPE) as get:
                 nats.block()
-                error = get.communicate(timeout=15)[1]
-                assert get.returncode and refusal in error, error
+                _, err = get.communicate(timeout=20)
+                assert get.returncode == 0, err
+            assert (here / "again").read_bytes() == medium
             echo(b"by the relay again")
             command.stdin.close()
             assert command.wait(5) == 0
-        assert mode()[0] == "relay" and not (here / "again").exists()
+        assert mode()[0] == "relay"
 
 
 def main():

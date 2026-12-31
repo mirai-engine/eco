@@ -125,9 +125,9 @@ way, and every five seconds the two try to get direct again. A direct path alway
 | By the relay | |
 | --- | --- |
 | Commands, shells, jobs, agents, `stat`, `list`, `hash`, `watch` | yes |
-| `get`, `put`, `read`, `write` | up to 256 KiB |
+| `get`, `put`, `read`, `write`, `forward`, `forward-udp` | yes (rate-limited) |
 | Desktop input, clipboard and `desktop info` | yes |
-| Desktop video and captures, `forward` and `forward-udp` | no |
+| Desktop video and captures (`desktop stream`, `desktop capture`) | no |
 
 The serving computer decides this. What is refused says that there is no direct path. A transfer or
 desktop session that was running when the direct path closed stands still for three seconds and

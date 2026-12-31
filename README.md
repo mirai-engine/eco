@@ -49,8 +49,8 @@ and the temporary pairing code. You can choose your own coordinator or turn it o
 **Settings → Advanced**.
 
 Eco tries a direct connection first. If that fails, the coordinator can forward encrypted
-commands, terminals, jobs and files up to 256 KiB. Screen video, captures, larger files and
-tunnels require a direct connection.
+commands, terminals, jobs, files and tunnels (rate-limited). Screen video and captures
+require a direct connection.
 
 ## Use ECO from an agent
 

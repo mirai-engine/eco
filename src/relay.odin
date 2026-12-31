@@ -27,20 +27,20 @@ Relay_Config :: struct {
     mapped: bool, // ask the router for a port and name it too
 }
 
-RELAY_FILE_MAX :: 256 << 10
 RELAY_GRACE :: 3*time.Second // for a direct path to come back before a call is refused that was there before
 RELAY_CODE :: 16 // of a stream that ended for this
-RELAY_REFUSED :: "no direct path to that computer: through the coordinator Eco carries commands, terminals, jobs and files up to 256 KiB, " +
-                 "and no larger files or tunnels"
+RELAY_REFUSED :: "no direct path to that computer: this operation is not carried through the coordinator"
 RELAY_SCREEN :: "no direct path to that computer, and the coordinator does not carry its screen"
 
-// Whether a call may go by way of the coordinator, whose bandwidth is somebody's and shared: what is small or that
-// a person reads. moved is what it has carried of a file.
+// Whether a call may go by way of the coordinator, subject to its rate limit.
+// Files and TCP/UDP tunnels are carried rate-limited; screen video and captures require a direct path.
 relay_allows :: proc(op: Op, moved: u64 = 0) -> bool {
+    _ = moved
     #partial switch op {
-    case .Ping, .Stat, .List, .Hash, .Watch, .Run, .Tty, .Start, .Attach, .Jobs, .Kill, .Snapshot, .Job_Send, .Job_Wait,
-         .Shares, .Request_Share, .Agent, .Request_Agents, .Redeem, .Desktop_Input, .Desktop_Query, .Desktop_Control: return true
-    case .Read, .Write: return moved <= RELAY_FILE_MAX
+    case .Ping, .Stat, .List, .Read, .Write, .Hash, .Watch, .Run, .Tty, .Tcp, .Udp,
+         .Start, .Attach, .Jobs, .Kill, .Snapshot, .Job_Send, .Job_Wait,
+         .Shares, .Request_Share, .Agent, .Request_Agents, .Redeem,
+         .Desktop_Input, .Desktop_Query, .Desktop_Control: return true
     }
     return false
 }

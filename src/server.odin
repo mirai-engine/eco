@@ -409,12 +409,6 @@ open_operation :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, bod
             fail_call(stream, call, path_error(call.file, "cannot open regular file"))
             return
         }
-        size, stamp: u64
-        kind: u8
-        if call.op == .Read && call.relayed != {} && eco_stat(call.parent, leaf, &size, &kind, &stamp) == 0 && !relay_allows(.Read, size) {
-            fail_call(stream, call, RELAY_REFUSED)
-            return
-        }
         blake3.init(&call.hashing)
     case .Write:
         ticket: [16]byte

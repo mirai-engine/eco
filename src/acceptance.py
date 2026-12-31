@@ -431,9 +431,9 @@ def nat(symmetric):
             if symmetric:
                 whole = result.stdout == b"ran" and (world.root/"executed").read_bytes() == b"ran"
                 row("two symmetric NATs, relayed", whole and took <= 6, f"{took:.1f} s {message}", "a command, <= 6 s")
-                transfer = Transfer(world, env, "get", 4*MB)
-                whole = transfer.finish(20)
-                row("two symmetric NATs, large file", not whole and "no direct path" in transfer.error, transfer.error, "clear error")
+                transfer = Transfer(world, env, "get", 512*1024)
+                whole = transfer.finish(30)
+                row("two symmetric NATs, relayed file", whole, transfer.error or "512 KiB verified", "whole file")
                 return
             assert result.stdout == b"ran", message
             transfer = Transfer(world, env, "put", 4*MB)
