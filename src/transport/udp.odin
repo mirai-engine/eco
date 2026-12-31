@@ -28,6 +28,7 @@ UDP_BUFFER_BYTES :: 8 << 20
 Udp :: struct {
     socket, waker: net.UDP_Socket,
     open, dual: bool,
+    sent: u64, // datagrams accepted by the local socket, including discovery probes
     address: Address,
     waker_endpoint: net.Endpoint,
 }

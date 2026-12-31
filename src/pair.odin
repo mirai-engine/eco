@@ -27,7 +27,7 @@ import tp "transport"
 //
 // The transport needs the key of the other end beforehand, so these packets are Eco's own. They come to the
 // same port and start with a marker that no datagram of the transport starts with.
-PAIR_MARKER :: "ECO4"
+PAIR_MARKER :: "ECO4" // Stable packet discriminator, independent of PROTOCOL.
 HEADER_SIZE :: 24
 PAIR_SUITE :: "Noise_XX_25519_ChaChaPoly_BLAKE2s"
 PAIR_COMMIT_DOMAIN :: "eco-pair-commit-v2"
@@ -546,11 +546,11 @@ pair_client :: proc(address: string, name: string, port := 0, invite: Invite_Cod
     if invite != {} {
         kind = .Code_Pair
         ok = false
-        found, ok = find_lan_invite(udp, udp_fd, lan, lan_port, id, invite)
-        if !ok { found, ok = find_wan_invite(&shared, udp_fd, lan, identity, id, invite) }
-        if !ok || found.key == identity.public {
-            return error_exit("code not found or expired, or one of the computers is offline")
-        }
+        diagnostics: Discovery
+        found, ok = find_lan_invite(udp, udp_fd, lan, lan_port, id, invite, &diagnostics)
+        if !ok { found, ok = find_wan_invite(&shared, udp_fd, lan, identity, id, invite, &diagnostics) }
+        if !ok { return error_exit(discovery_error(diagnostics)) }
+        if found.key == identity.public { return error_exit("this invitation belongs to this computer") }
         endpoint, by_hub = found.at, found.hub
         saved := endpoint if by_hub.port == 0 else free_address({endpoint}, found.key)
         address = net.endpoint_to_string(saved, context.temp_allocator)
@@ -576,11 +576,12 @@ pair_client :: proc(address: string, name: string, port := 0, invite: Invite_Cod
     server_name: [PAIR_LABEL_MAX]byte
     server_name_len := 0
     retry: time.Tick
+    sent := false
     start := time.tick_now()
     for server_name_len == 0 && time.tick_since(start) < PAIR_HANDSHAKE && eco_stopping() == 0 {
         if retry == {} || time.tick_since(retry) >= 250*time.Millisecond {
-            _, _ = net.send_udp(udp, first[:], endpoint)
-            if by_hub.port != 0 { _, _ = net.send_udp(udp, first[:], by_hub) }
+            if send_probe(udp, first[:], endpoint) { sent = true }
+            if by_hub.port != 0 && send_probe(udp, first[:], by_hub) { sent = true }
             retry = time.tick_now()
         }
         if eco_wait(udp_fd, 100) == 0 { continue }
@@ -591,7 +592,10 @@ pair_client :: proc(address: string, name: string, port := 0, invite: Invite_Cod
         server_name_len, _ = pair_read_nonce(&handshake, packet[HEADER_SIZE:n], .Handshake_Pending, &n_r, server_name[:])
         path = from
     }
-    if server_name_len == 0 { return error_exit("no pairing reply; check the address, that the server runs and that its firewall admits UDP") }
+    if server_name_len == 0 {
+        if !sent { return error_exit("local UDP send failed during pairing. Check the address and network interface.") }
+        return error_exit("no pairing reply (no response). Check the address, server and UDP firewall. " + DIRECT_HINT)
+    }
 
     final: [PAIR_FINAL_MAX]byte
     write_header(final[:], kind, id, 1)

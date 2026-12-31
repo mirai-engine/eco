@@ -46,7 +46,7 @@ def model_list(items):
             efforts[key] = [e for e in EFFORTS if e in levels]
         elif key == "default":
             efforts[key] = [e for e in EFFORTS if e in levels]
-    return [{"modelId": k, "name": v, "efforts": efforts.get(k, [])} for k, v in result.items()]
+    return [{"modelId": k, "name": v, "model_confirmed": False, "efforts": efforts.get(k, [])} for k, v in result.items()]
 
 
 def inspect_agent(provider, usage):
@@ -121,11 +121,11 @@ def run_session(req, host, identity, peer, allowed):
                 text, pictures = prompt_content(msg)
                 with Beat(send, {"type": "progress"}):
                     try:
-                        proc.prompt(text, pictures, None if model == "default" else model,
-                                    None if effort == "default" else effort, workspace)
+                        report = proc.prompt(text, pictures, None if model == "default" else model,
+                                             None if effort == "default" else effort, workspace)
                     finally:
                         workspace.flush()
-                send({"type": "done"})
+                send({"type": "done", **report})
 
 
 def returns(host, identity, peer):

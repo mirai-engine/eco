@@ -5,7 +5,7 @@ shell of this computer back. So a conversation continues in a new isolated threa
 receives its earlier messages."""
 from __future__ import annotations
 
-from common import Child, Error, provider_env
+from common import Child, Error, model_report, provider_env
 from tools import INSTRUCTIONS, LIMIT, TOOLS
 
 
@@ -17,7 +17,7 @@ class Codex(Child):
     def __init__(self, exe, cwd, tools=()):
         super().__init__([exe, "app-server", "--listen", "stdio://"], cwd, provider_env())
         self.seq = 0
-        self.thread = None
+        self.thread = self.thread_model = None
         self.cwd = cwd
         self.tools = [*TOOLS, *tools]
         self.session = self.effort = None
@@ -98,6 +98,7 @@ class Codex(Child):
                 {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}] + [
                     {"type": "input_image", "image_url": url(p)} for p in pictures]}]})
         self.thread = thread
+        self.thread_model = result.get("model")
 
     def prompt(self, text, pictures, model, effort, workspace):
         if not self.thread:
@@ -111,7 +112,11 @@ class Codex(Child):
         if chosen := effort or (self.usual.get(model) if self.effort else None):
             params["effort"] = chosen
         self.effort = effort
-        turn = self.rpc("turn/start", params)["turn"]["id"]
+        started = self.rpc("turn/start", params)["turn"]
+        turn = started["id"]
+        # Starting and rerouting describe the plan. Only a response confirms execution.
+        selected = model or started.get("model") or self.thread_model
+        actual = None
         streamed = set()
         while True:
             row = self.next(1800)
@@ -127,14 +132,19 @@ class Codex(Child):
                                                            for i in shown)]}})
             elif p.get("threadId") != self.thread:
                 continue
+            elif method == "model/rerouted" and p.get("turnId") == turn:
+                selected = p.get("toModel") or selected
             elif method == "item/agentMessage/delta":
                 streamed.add(p.get("itemId"))
                 workspace.say(p["delta"])
             elif method == "item/completed":
                 item = p["item"]
-                if item.get("type") == "agentMessage" and item.get("id") not in streamed:
-                    workspace.say(item["text"])
+                if item.get("type") == "agentMessage" and p.get("turnId", turn) == turn:
+                    if p.get("turnId") == turn:
+                        actual = item.get("model") or actual
+                    if item.get("id") not in streamed:
+                        workspace.say(item["text"])
             elif method == "turn/completed" and p["turn"]["id"] == turn:
                 if p["turn"].get("status") != "completed":
                     raise Error("Codex turn failed or was interrupted. Check the account and model.")
-                return
+                return model_report(selected, p["turn"].get("model"), p.get("model"), actual)

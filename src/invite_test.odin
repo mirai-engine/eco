@@ -2,6 +2,7 @@ package eco
 
 import "core:net"
 import "core:testing"
+import "core:strings"
 import "core:time"
 
 @(test)
@@ -121,4 +122,16 @@ a_search_goes_to_every_network :: proc(t: ^testing.T) {
     lan, _ = net.parse_endpoint("127.0.0.1:8443")
     targets = search_targets(lan, 9000, all)
     testing.expect(t, len(targets) == 1 && targets[0] == {net.IP4_Address{127, 0, 0, 1}, 9000})
+}
+
+@(test)
+discovery_diagnostics :: proc(t: ^testing.T) {
+    local := discovery_error({attempted = true})
+    testing.expect(t, strings.contains(local, "local UDP send failed") && !strings.contains(local, "no response"))
+    silent := discovery_error({attempted = true, sent = true})
+    testing.expect(t, strings.contains(silent, "no response") && strings.contains(silent, "eco pair HOST:PORT"))
+    partial := discovery_error({attempted = true, sent = true, interfaces_failed = true})
+    testing.expect(t, strings.contains(partial, "interface enumeration failed") && strings.contains(partial, "no response"))
+    testing.expect(t, strings.contains(discovery_error({broadcast_failed = true}), "local UDP broadcast"))
+    testing.expect(t, strings.contains(connect_failure(.Connect_Timeout, false), "local UDP send failed"))
 }

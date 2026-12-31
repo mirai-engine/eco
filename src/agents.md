@@ -193,6 +193,10 @@ Choose the model and its effort in T3. **CLI default** leaves the effort to the 
 each turn and Claude Code in the running session. Antigravity has a model for each effort, so Eco groups
 them and starts it again with the conversation so far when you change either.
 
+The model menu lists choices. Each ACP prompt result includes `_meta.model` and
+`_meta.model_confirmed`. Eco confirms a version only from provider metadata for that turn.
+When the provider supplies only an alias such as Opus, the flag is false.
+
 Start with **Supervised**. Eco requests permission for each edit,
 command and MCP call. T3 can answer automatically in other permission modes. Reading and
 listing files inside the folder needs no approval. Eco checks the folder and the device

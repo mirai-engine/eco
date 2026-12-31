@@ -62,7 +62,8 @@ elif [ "$mode" = tray ]; then
     "${ODIN:-odin}" build src/tray -target:windows_amd64 -build-mode:obj -out:"$target/$program.obj" \
         "-collection:deps=$PWD/.eco-deps" -o:speed
 else
-    "${ODIN:-odin}" build src -target:windows_amd64 -build-mode:obj -out:"$target/$program.obj" \
+    version="${ECO_VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}"
+    "${ODIN:-odin}" build src "-define:ECO_VERSION=$version" -target:windows_amd64 -build-mode:obj -out:"$target/$program.obj" \
         "-collection:deps=$PWD/.eco-deps" -o:speed
 fi
 # Arguments must arrive as UTF-16 and reach os.args as UTF-8: an Odin whose Windows entry point is

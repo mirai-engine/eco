@@ -94,6 +94,9 @@ try {
         return
     }
     $Options = @('src', '-target:windows_amd64', "-collection:deps=$((Get-Location).Path)/.eco-deps", $Linker)
+    $Version = $env:ECO_VERSION
+    if (!$Version) { $Version = git describe --tags --always --dirty 2>$null }
+    if ($Version) { $Options += "-define:ECO_VERSION=$Version" }
     if ($Test) {
         Invoke-Checked $Compiler (@('test') + $Options + @('-out:bin/eco-windows-tests.exe'))
     } else {

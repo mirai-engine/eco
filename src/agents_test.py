@@ -25,6 +25,7 @@ from smoke import BINARY, background, cli
 sys.path.insert(0, str(Path(__file__).parent / "agents"))
 import client
 from common import Child, Error
+from claude import Claude
 from agy import Agy
 from sessions import Session
 from agent_fixture import PNG
@@ -238,6 +239,17 @@ class Pair:
         return ticket
 
 
+class ModelTests(unittest.TestCase):
+    def test_claude_init_is_only_a_fallback(self):
+        provider = unittest.mock.Mock(model=None, effort=None, before=("", []))
+        provider.next.side_effect = [
+            {"type": "system", "subtype": "init", "model": "claude-opus-4-5"},
+            {"type": "result", "subtype": "success", "result": "done"},
+        ]
+        report = Claude.prompt(provider, "hello", [], None, None, unittest.mock.Mock())
+        self.assertEqual(report, {"model": "claude-opus-4-5", "model_confirmed": False})
+
+
 class AntigravityTests(unittest.TestCase):
     def test_agy_trusts_physical_temporary_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -337,6 +349,7 @@ class Case(unittest.TestCase):
                     self.assertEqual(row["result"]["stopReason"], "cancelled")
                 else:
                     self.assertEqual(row["result"]["stopReason"], "end_turn")
+                    channel.report = row["result"]["_meta"]
                     if reconnect:
                         self.assertIn("fresh provider context", output_text)
                         self.assertTrue(output_text.endswith("done"))
@@ -369,6 +382,7 @@ class Tests(Case):
         self.assertEqual([a["id"] for a in agents], ["codex", "claude", "agy"])
         self.assertTrue(all(a["authenticated"] and len(a["models"]) == 2 for a in agents), agents)
         self.assertEqual([m["name"] for m in agents[1]["models"]], ["Default (Sonnet 9)", "Sonnet 9"])
+        self.assertTrue(all(m["model_confirmed"] is False for a in agents for m in a["models"]))
         data = json.loads(output(p.client, *p.flags, "usage", "--instance", "codex=my-codex"))
         self.assertEqual(data["version"], 1)
         self.assertEqual(data["accounts"][0]["providerInstanceId"], "my-codex")
@@ -421,12 +435,22 @@ class Tests(Case):
                 channel = self.session(provider)
                 self.assertEqual(self.prompt(channel, "go"), (
                     ["search", "read", "edit", "edit", "execute"], ["edit", "edit", "execute"]))
+                actual = {"claude": "claude-opus-4-6", "codex": "gpt-5.2", "agy": "gemini-3-pro"}
+                self.assertEqual(channel.report, {"model": actual[provider], "model_confirmed": True})
                 self.assertEqual((p.project / (provider + ".copy")).read_text(), "hola ☀\n")
                 self.assertFalse((Path(p.host["HOME"]) / (provider + ".txt")).exists())
                 self.assertEqual(self.prompt(channel, "second"), (["read"], []))
+                # All three report versioned initial settings, but no version for this response.
+                self.assertIs(channel.report["model_confirmed"], False)
+                if provider == "claude":
+                    self.assertEqual(channel.report["model"], "Opus")
                 self.assertEqual(self.prompt(channel, "deny", "deny"), (["edit"], ["edit"]))
+                if provider == "claude":
+                    self.assertEqual(channel.report, {"model": "claude-sonnet-4-5-20250929", "model_confirmed": True})
                 self.assertFalse((p.project / "denied").exists())
                 self.assertEqual(self.prompt(channel, "unsafe"), ([], []))
+                if provider == "codex":
+                    self.assertEqual(channel.report, {"model": "gpt-5.3", "model_confirmed": False})
                 channel.close()
 
     def test_folder_permissions(self):
@@ -540,6 +564,9 @@ class Tests(Case):
             def refused(code):
                 r = cli(*args, env=joining, data=(code+"\n").encode(), check=False)
                 self.assertNotEqual(r.returncode, 0)
+                if code != "not a valid code":
+                    self.assertIn(b"no response", r.stderr)
+                    self.assertIn(b"eco pair HOST:PORT", r.stderr)
                 self.assertEqual(output(owner, "control", "pending"), "none\n")
 
             first = output(owner, "invite").split("\t")[1]

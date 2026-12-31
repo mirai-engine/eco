@@ -9,6 +9,8 @@ import tp "transport"
 // and a stream for each call.
 
 PROTOCOL :: "eco 5" // of everything the two computers say to each other through the transport, which is NX-WAN
+BINARY_VERSION :: #config(ECO_VERSION, "dev")
+VERSION_TEXT :: "Eco " + BINARY_VERSION + " (protocol " + PROTOCOL + ")"
 STREAM_MAX :: 16
 STREAM_BYTES :: 4 << 20
 CONNECT_SECONDS :: 4.0

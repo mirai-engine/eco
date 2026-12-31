@@ -24,6 +24,8 @@ foreign platform {
 
 JOB_ID :: 16
 JOB_HEADER :: JOB_ID
+JOB_DETAILS :: "--status"
+LOCK_BUSY :: -2 // eco_lock_local distinguishes contention from failure to inspect the lock
 JOB_OUTPUT_MAX :: 64*1024*1024
 JOB_SEND_MAX :: 1119 // what a job that an earlier Eco started still takes
 
@@ -127,7 +129,12 @@ open_job :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body: []b
     if namespace == "" { fail_call(stream, call, "cannot access the configured background job storage"); return }
     defer delete(namespace)
 
-    if call.op == .Jobs && len(body) == 0 {
+    if call.op == .Jobs {
+        if len(body) != 0 && string(body) != JOB_DETAILS {
+            fail_call(stream, call, "invalid jobs option")
+            return
+        }
+        if len(body) != 0 { call.job_path = strings.clone(namespace) }
         name := strings.clone_to_cstring(namespace)
         defer delete(name)
         fd := eco_root(name)
@@ -163,7 +170,8 @@ open_job :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, body: []b
             fail_call(stream, call, "cannot save job or id already has different arguments")
             return
         }
-        if !job_exists(call.job_path, "claimed") && !launch_worker(call.job_path, server.root_path, stream.link) {
+        if !job_exists(call.job_path, "claimed") && !job_exists(call.job_path, "status") &&
+           !launch_worker(call.job_path, server.root_path, stream.link) {
             fail_call(stream, call, "cannot start job worker; retry with the same id")
             return
         }
@@ -224,7 +232,16 @@ pump_job_list :: proc(stream: ^Stream, call: ^Server_Call, buffer: []byte) -> bo
     if n == 0 { finish_call(stream, call, 0); return false }
     if n < 0 { fail_call(stream, call, "cannot read job directory"); return false }
     id: [JOB_ID]byte
-    if decode_key(string(buffer[:n]), id[:]) { reply(stream, .Entry, buffer[:n]) }
+    if !decode_key(string(buffer[:n]), id[:]) { return true }
+    if call.job_path == "" {
+        reply(stream, .Entry, buffer[:n])
+    } else {
+        path := job_file(call.job_path, string(buffer[:n]))
+        defer delete(path)
+        if !job_exists(path, "request") { return true }
+        line := fmt.tprintf("%s\t%s", string(buffer[:n]), job_state(path))
+        reply(stream, .Entry, transmute([]byte)line)
+    }
     return true
 }
 
@@ -237,6 +254,25 @@ job_status :: proc(path: string) -> (u32, bool) {
     value: [4]byte
     n, result := os.read_full(file, value[:])
     return get_u32(value[:]), n == len(value) && result == nil
+}
+
+// Never contend with a worker that has yet to claim its request. A worker
+// publishes status before unlocking, so check again after acquiring the lock.
+job_state :: proc(path: string) -> string {
+    if code, ok := job_status(path); ok { return fmt.tprintf("completed\t%d", code) }
+    if !job_exists(path, "claimed") { return "pending" }
+    lock := worker_lock(path)
+    if lock == LOCK_BUSY { return "running" }
+    close_fd(&lock)
+    if code, ok := job_status(path); ok { return fmt.tprintf("completed\t%d", code) }
+    return "unknown"
+}
+
+check_job_worker :: proc(stream: ^Stream, call: ^Server_Call) {
+    switch job_state(call.job_path) {
+    case "pending": fail_call(stream, call, "job worker has not claimed the request; retry start with the same id")
+    case "unknown": fail_call(stream, call, "job has no confirmed worker or exit status; result is unknown")
+    }
 }
 
 pump_job :: proc(stream: ^Stream, call: ^Server_Call, buffer: []byte) -> bool {
@@ -267,17 +303,7 @@ pump_job :: proc(stream: ^Stream, call: ^Server_Call, buffer: []byte) -> bool {
     if !finished && !progress && time.tick_since(stream.began) >= 2*time.Second &&
        (call.poll_at == {} || time.tick_since(call.poll_at) >= time.Second) {
         call.poll_at = time.tick_now()
-        if !job_exists(call.job_path, "claimed") {
-            fail_call(stream, call, "job worker has not claimed the request; retry start with the same id")
-        } else {
-            lock := worker_lock(call.job_path)
-            if lock >= 0 {
-                _ = eco_close(lock)
-                if _, finished_now := job_status(call.job_path); !finished_now {
-                    fail_call(stream, call, "job worker exited without status; result is unknown")
-                }
-            }
-        }
+        check_job_worker(stream, call)
     }
     return progress
 }
@@ -328,9 +354,12 @@ job_worker :: proc(args: []string) -> int {
     defer delete(marker)
     claim, err := os.open(marker, {.Write, .Create, .Excl}, {.Read_User, .Write_User})
     if err != nil { return 0 }
-    _ = os.close(claim)
+    synced := os.sync(claim) == nil
+    closed := os.close(claim) == nil
     code: u32 = 125
     defer _ = persist_job_status(path, code)
+    dir := strings.clone_to_cstring(path, context.temp_allocator)
+    if !synced || !closed || eco_sync_dir(dir) != 0 { return 125 }
 
     root_name := strings.clone_to_cstring(root)
     defer delete(root_name)

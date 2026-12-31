@@ -34,6 +34,7 @@ Local_Call :: struct {
     input, output: [FRAME_MAX]byte,
     used, out_len, out_pos: int,
     complete, batch, repeated, video: bool,
+    replayable: bool, // determined by the initial request, before any argument frames
     refused: bool, // it needs a direct path
     frame_left: int, // of the video frame that is passing
     route_started, opened: time.Tick,
@@ -55,6 +56,8 @@ Bridge :: struct {
     dialed, hub_tried: time.Tick,
     second: time.Tick, // when direct connected beside a link that is silent
     failure: tp.Disconnect_Reason,
+    sent_before: u64,
+    broadcast_failed: bool,
     received: u64, // datagrams
     heard: time.Tick,
     calls: [STREAM_MAX]^Local_Call,
@@ -98,9 +101,30 @@ read_local :: proc(fd: c.int, buffer: []byte) -> []byte {
     return buffer[:size]
 }
 
-local_failure :: proc(call: ^Local_Call, message: string) {
+// Only persistent requests with replayable input may reconnect. In particular a
+// terminal keystroke, a foreground command and an upload are never replayed.
+replayable_job :: proc(op: Op, size: int) -> bool {
+    return op == .Start || op == .Job_Wait || op == .Jobs || op == .Attach && size == JOB_ID+16
+}
+
+resume_job :: proc(fd: ^c.int, op: Op, payload: []byte, offsets: [2]int) -> bool {
+    if !replayable_job(op, len(payload)) { return false }
+    if op == .Attach {
+        for value, i in offsets { put_u64(payload[JOB_ID+8*i:], u64(value)) }
+    }
+    close_fd(fd)
+    fd^ = dial_local()
+    if fd^ < 0 { return false }
+    if op == .Start { return send_command(fd^, op, payload) == "" }
+    return send_local(fd^, op, payload)
+}
+
+// Reserved local IPC status. Ordinary failures, including all peer errors, are final.
+LOCAL_INTERRUPTED :: u8(0)
+
+local_failure :: proc(call: ^Local_Call, message: string, interrupted := false) {
     packet: [MESSAGE_MAX]byte
-    packet[0] = byte(Op.Failure)
+    packet[0] = LOCAL_INTERRUPTED if interrupted && call.replayable else byte(Op.Failure)
     copy(packet[1:], message)
     call.out_len = frame_local(call.output[:], packet[:1+len(message)])
     call.out_pos = 0
@@ -123,6 +147,7 @@ detach_local_stream :: proc(call: ^Local_Call) {
 // Tries the address at once, and the coordinator when that brings nothing soon.
 dial :: proc(b: ^Bridge) {
     if b.dialed != {} { return }
+    b.sent_before = b.net.udp.sent
     b.dialed, b.failure = time.tick_now(), .None
     b.direct, _ = tp.endpoint_connect(&b.net.endpoint, {peer = b.peer, claim = b.claim, addresses = {b.address, b.last}, nearby = b.net.lan_port})
 }
@@ -155,13 +180,16 @@ failure_rank :: proc(reason: tp.Disconnect_Reason) -> int {
 }
 
 // Who is refused hears nothing, like who asks where nobody is.
-connect_failure :: proc(reason: tp.Disconnect_Reason) -> string {
+connect_failure :: proc(reason: tp.Disconnect_Reason, sent := true, broadcast_failed := false) -> string {
     detail := "The computer may be off, unreachable, or not running this version of Eco, its key may have changed, or it does not allow this device or not this folder"
     #partial switch reason {
     case .No_Path: detail = "The coordinator reached that computer, and nothing gets through between the two networks, or it does not allow this folder"
     case .Absent: detail = "That computer does not answer at its address, and at the coordinator it is not there or does not know this device"
     }
-    return fmt.tprintf("cannot establish Noise session: no authenticated direct path. %s", detail)
+    if sent { detail = fmt.tprintf("no response establishing a session. %s.", detail) }
+    else { detail = "local UDP send failed. Check the network interface and route." }
+    if broadcast_failed { detail = fmt.tprintf("Cannot enable local UDP broadcast. %s", detail) }
+    return fmt.tprintf("cannot establish Noise session: no authenticated direct path (%s). %s %s", VERSION_TEXT, detail, DIRECT_HINT)
 }
 
 SILENCE :: 3*time.Second // on a link with an open stream, which brings something every two seconds
@@ -214,7 +242,7 @@ tick_dial :: proc(b: ^Bridge, now: time.Tick) {
         }
     }
     if b.direct == 0 && b.introduced == 0 {
-        text := connect_failure(b.failure)
+        text := connect_failure(b.failure, b.net.udp.sent != b.sent_before, b.broadcast_failed)
         end_dial(b)
         for call in b.calls { if call != nil && call.waiting > 0 { call.waiting = 0; local_failure(call, text) } }
     }
@@ -270,7 +298,7 @@ lose_link :: proc(b: ^Bridge, reason: tp.Disconnect_Reason) {
         else if !call.complete {
             call.waiting = 0
             if call.out_pos > 0 && call.out_pos < call.out_len { close_fd(&call.fd) }
-            local_failure(call, text)
+            local_failure(call, text, interrupted = true)
         }
     }
     b.last = {} if link_relayed(&b.link) else tp.address_from_endpoint(link_remote(&b.link))
@@ -318,13 +346,19 @@ open_local :: proc(bridge: ^Bridge, call: ^Local_Call) {
     call.stream = new_stream(&bridge.link, id)
     message := call.input[2:2+call.waiting]
     op := Op(message[0])
+    call.replayable = replayable_job(op, len(message)-1) ||
+                      op == .Command_Spec && len(message) == 6 && Op(message[1]) == .Start
     call.video = op == .Desktop_Stream
     _ = send_message(call.stream, message[0], message[1:])
     if op != .Ping && op != .Stat { call.waiting = 0 }
 }
 
-// What the server says goes on to the local caller as it is.
+// The peer cannot signal a local interruption.
 relay_reply :: proc(call: ^Local_Call, message: []byte) {
+    if message[0] == LOCAL_INTERRUPTED {
+        local_failure(call, "invalid remote reply")
+        return
+    }
     op := Op(message[0])
     call.complete = op == .Done || op == .Failure
     call.waiting = 0
@@ -412,7 +446,8 @@ forward_local :: proc(bridge: ^Bridge, call: ^Local_Call) -> bool {
         relay_reply(call, message)
     }
     if call.stream.ended && !call.complete && bridge.link.id != 0 && call.out_pos == call.out_len {
-        local_failure(call, (RELAY_SCREEN if call.video else RELAY_REFUSED) if call.refused else "the other computer ended this request; its outcome may be unknown")
+        if call.refused { local_failure(call, RELAY_SCREEN if call.video else RELAY_REFUSED) }
+        else { local_failure(call, "the other computer ended this request; its outcome may be unknown", interrupted = true) }
     }
     return true
 }
@@ -447,9 +482,9 @@ client_daemon :: proc(path: string, endpoint: net.Endpoint, own: tp.Key_Pair, pe
     defer net_close(&bridge.net)
     defer mapping_end(&bridge.mapping)
     defer for &call in bridge.calls { close_local(&call) }
-    if env("ECO_HOST") != "" && env("ECO_LAN") != "0" && lan_destination(endpoint).port != 0 &&
-       net.set_option(bridge.net.udp.socket, .Broadcast, true) == nil {
-        bridge.net.lan_port = u16(endpoint.port)
+    if env("ECO_HOST") != "" && env("ECO_LAN") != "0" && lan_destination(endpoint).port != 0 {
+        bridge.broadcast_failed = net.set_option(bridge.net.udp.socket, .Broadcast, true) != nil
+        if !bridge.broadcast_failed { bridge.net.lan_port = u16(endpoint.port) }
     }
 
     _ = eco_ring_setup()

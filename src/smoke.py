@@ -90,7 +90,10 @@ def main():
 
         with background("serve", address, server_secret, clients, root, "run",
                         env={**env, "ECO_JOBS": ""}) as server:
-            assert server.stderr.readline().startswith(b"eco listening")
+            version = cli("--version").stdout.strip()
+            assert b"protocol eco 5" in version and version in cli("help").stdout
+            banner = server.stderr.readline()
+            assert banner.startswith(b"eco listening") and version in banner, banner
             assert cli("ping-early", address, client_secret, server_key).stdout.startswith(b"pong")
             stranger = keys / "stranger"
             stranger_key = cli("keygen", stranger).stdout.decode().strip()
@@ -121,6 +124,11 @@ def main():
                 cli("put", source, "fixture", env=env)
                 assert (root / "fixture").read_bytes() == content
                 assert cli("read", "fixture", env=env).stdout == content
+                absolute = root.resolve() / "fixture"
+                cli("put", source, absolute, env=env)
+                cli("get", absolute, result, env=env)
+                assert result.read_bytes() == content
+                assert cli("stat", absolute, env=env).stdout.startswith(b"file\t262144\t")
                 cli("get", "fixture", result, env=env)
                 assert result.read_bytes() == content
                 assert cli("stat", "fixture", env=env).stdout.startswith(b"file\t262144\t")

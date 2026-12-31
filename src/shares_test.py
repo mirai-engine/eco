@@ -528,6 +528,7 @@ def shares():
 
         daemon(trusted)
         daemon(guest)
+        daemon(guest, "--pc")
         assert output(trusted, "read", "which") == "root"
         assert len(output(trusted, "shares").splitlines()) == 2
         assert output(guest, "shares") == ""
@@ -617,6 +618,50 @@ def shares():
         daemon(guest, "--host", "other")
         assert output(guest, "--host", "other", "read", "which") == "beta"
         assert output(selected, "read", "which") == "beta"
+        # A discovery-only connection can select a saved grant for one file operation.
+        auto = ("--pc",)
+        assert output(guest, *auto, "read", beta / "which") == "beta"
+        # Exercise a real system alias. Only the test owner and the full-access peer
+        # can see this temporary share. Linux commonly has /bin -> usr/bin.
+        alias = None
+        if sys.platform == "darwin":
+            alias = Path(stack.enter_context(tempfile.TemporaryDirectory(dir="/tmp")))
+        elif Path("/bin").is_symlink() and Path("/bin").resolve() == Path("/usr/bin"):
+            alias = Path("/bin")
+        if alias:
+            output(owner, "share", "add", "system-test", alias.resolve())
+            try:
+                assert output(trusted, "stat", alias).startswith("directory\t")
+                if sys.platform == "darwin":
+                    output(trusted, "put", beta / "which", alias / "new")
+                    assert output(trusted, "read", alias / "new") == "beta"
+                    (alias / "link").symlink_to(beta)
+                    error = rejected(trusted, "read", alias / "link" / "which")
+                    assert b"symlink" in error and os.fsencode(alias.resolve()) not in error, error
+                else:
+                    assert output(trusted, "stat", alias / "true").startswith("file\t")
+                error = rejected(guest, *a, "stat", alias)
+                assert b"escapes" in error and os.fsencode(alias.resolve()) not in error, error
+            finally:
+                output(owner, "share", "remove", "system-test")
+        assert output(guest, *a, "read", str(alpha) + "//./which") == "alpha"
+        assert output(guest, *auto, "stat", alpha / "which").startswith("file\t5\t")
+        assert '"which"' in output(guest, *auto, "ls", alpha)
+        output(guest, *auto, "put", beta / "which", alpha / "uploaded")
+        output(guest, *auto, "get", alpha / "uploaded", base / "downloaded")
+        assert (base / "downloaded").read_text() == "beta"
+        rejected(guest, *auto, "read", "which")
+        assert b"writes are disabled" in rejected(guest, *auto, "put", alpha / "which", beta / "which")
+        assert (beta / "which").read_text() == "beta"
+        (alpha / "leaf").symlink_to(root / "which")
+        (alpha / "back").symlink_to(alpha)
+        for path in (root / "which", base / "alpha-other" / "which", alpha / ".." / "root" / "which",
+                     alpha / "outside" / "which", alpha / "back" / "which", alpha / "leaf"):
+            for args in (("stat", path), ("get", path, base / "downloaded"), ("put", beta / "which", path)):
+                error = rejected(guest, *auto, *args)
+                assert b"--share alpha stat file.txt" in error and str(base).encode() not in error, error
+        assert (alpha / "leaf").is_symlink() and (root / "which").read_text() == "root"
+        assert output(guest, *auto, "read", alpha / "which") == "alpha"
         with ThreadPoolExecutor(max_workers=2) as pool:
             def read(flags):
                 for _ in range(10):
@@ -645,7 +690,18 @@ def shares():
         assert (alpha / "copy").read_text() == "beta"
         if sys.platform == "linux":
             sandbox(guest, True)
-        output(owner, "access", "grant", guest_key, "alpha", "rx")
+        # Downgrading a grant must also stop an upload on the unscoped connection.
+        digest = bytes.fromhex(output(guest, *a, "hash", "which"))
+        with socket.socket(socket.AF_UNIX) as ipc:
+            ipc.settimeout(4)
+            ipc.connect(selection(guest, *auto)["socket"])
+            send_message(ipc, 5, os.fsencode(alpha / "stale"))
+            assert read_message(ipc)[0] == READY
+            send_message(ipc, 16, b"alpha")
+            output(owner, "access", "grant", guest_key, "alpha", "rx")
+            send_message(ipc, 17, digest)
+            assert read_message(ipc)[0] == FAILURE
+        assert not (alpha / "stale").exists()
         output(owner, "control", "reload")
         if sys.platform == "linux":
             sandbox(guest, False)
@@ -661,6 +717,8 @@ def shares():
         assert work.wait(4) != 0 and time.monotonic() - start < 6
         assert not (alpha / "late").exists()
         assert output(guest, "shares") == "beta\tr\n"
+        error = rejected(guest, *auto, "stat", alpha / "which")
+        assert b"--share beta" in error and b"alpha" not in error, error
         assert output(guest, *b, "read", "which") == "beta"
         output(owner, "access", "revoke", guest_key, "beta")
         output(owner, "control", "reload")

@@ -58,10 +58,6 @@ void eco_install_signals(void) {
 
 int eco_stopping(void) { return stopping; }
 
-void eco_listening(int port) {
-    fprintf(stderr, "eco listening on UDP %d\n", port);
-}
-
 void eco_ring_ready(void) {
     fputs("eco io_uring ready\n", stderr);
 }
@@ -340,6 +336,19 @@ int eco_root(const char *name) {
     return open(name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 }
 
+// The name of the directory we actually opened, even for a relative or signed root.
+int eco_root_path(int root, char *out, int capacity) {
+#if defined(__APPLE__)
+    if (capacity < PATH_MAX || fcntl(root, F_GETPATH, out) < 0) return -1;
+    return (int)strlen(out);
+#else
+    char link[64];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", root);
+    ssize_t n = readlink(link, out, (size_t)capacity);
+    return n < capacity ? (int)n : -1;
+#endif
+}
+
 static int path_open_error(int dir, const char *name) {
     if (errno == ELOOP) return ECO_PATH_LINK_BLOCKED;
     struct stat st;
@@ -387,7 +396,7 @@ int eco_stat(int dir, const char *leaf, uint64_t *size, uint8_t *kind, uint64_t 
     struct stat st;
     if (fstatat(dir, leaf, &st, AT_SYMLINK_NOFOLLOW) < 0) return -1;
     *size = (uint64_t)st.st_size;
-    *kind = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : 3;
+    *kind = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : S_ISLNK(st.st_mode) ? 4 : 3;
 #if defined(__APPLE__)
     *stamp = (uint64_t)st.st_mtimespec.tv_sec * 1000000000 + (uint64_t)st.st_mtimespec.tv_nsec;
 #else
@@ -668,9 +677,14 @@ int eco_lock_local(const char *name) {
     if (fd < 0) return -1;
     struct stat st;
     if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
-        (st.st_mode & 0077) != 0 || flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        (st.st_mode & 0077) != 0) {
         close(fd);
         return -1;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        int result = errno == EWOULDBLOCK ? -2 : -1;
+        close(fd);
+        return result;
     }
     return fd;
 }

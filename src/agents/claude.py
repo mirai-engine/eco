@@ -5,7 +5,7 @@ import json
 import subprocess
 import uuid
 
-from common import Child, Error, provider_env
+from common import Child, Error, model_report, provider_env
 from sessions import transcripts
 from tools import INSTRUCTIONS, TOOLS
 
@@ -152,16 +152,19 @@ class Claude(Child):
             {"type": "image", "source": {"type": "base64", "media_type": p["mimeType"], "data": p["data"]}}
             for p in before[1] + pictures]}})
         emitted = False
+        assistant_model = init_model = None
         while True:
             row = self.next(1800)
             kind = row.get("type")
             if kind == "control_request":
                 self.handle(row, workspace)
             elif kind == "system" and row.get("subtype") == "init":
+                init_model = row.get("model")
                 if row.get("session_id") not in (None, self.session.native):
                     self.session.native = row["session_id"]
                     self.session.save()
             elif kind == "assistant":
+                assistant_model = row["message"].get("model") or assistant_model
                 for block in row["message"]["content"]:
                     if block.get("type") == "text":
                         workspace.say(block["text"])
@@ -171,4 +174,6 @@ class Claude(Child):
                     raise Error("Claude turn failed. Check the account and model.")
                 if not emitted and row.get("result"):
                     workspace.say(row["result"])
-                return
+                usage = row.get("modelUsage") or row.get("model_usage")
+                single = next(iter(usage)) if isinstance(usage, dict) and len(usage) == 1 else None
+                return model_report(model or init_model, assistant_model, row.get("model"), single)

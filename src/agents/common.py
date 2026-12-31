@@ -25,6 +25,18 @@ EFFORTS = {"none": "None", "minimal": "Minimal", "low": "Low", "medium": "Medium
            "xhigh": "Extra high", "max": "Max"}
 
 
+def model_report(selected, *reported):
+    """Only provider metadata for this turn can confirm a version, never a menu selection."""
+    candidates = [m.strip() for m in reported if isinstance(m, str) and 0 < len(m) <= 160
+                  and m.strip() and m.isprintable()]
+    for model in candidates:
+        if re.search(r"(?:^|[-_. /])(?:v|o)?\d+(?:$|[-_. :/]|[a-z]\b)", model, re.I):
+            return {"model": model, "model_confirmed": True}
+    if not isinstance(selected, str) or len(selected) > 160 or not selected.isprintable():
+        selected = None
+    return {"model": next(iter(candidates), selected or "default"), "model_confirmed": False}
+
+
 def interval(value):
     try:
         return min(max(float(value), .05), 60)

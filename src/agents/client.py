@@ -167,7 +167,8 @@ def main(host, share, action, *args):
                 status = {True: "signed in", False: "signed out", None: "unknown"}[agent["authenticated"]]
                 if not agent["installed"]:
                     status = "not installed"
-                print(agent["id"], status, ", ".join(m["name"] for m in agent["models"]), sep="\t")
+                names = [m["name"] + " (version unconfirmed)" for m in agent["models"]]
+                print(agent["id"], status, ", ".join(names), sep="\t")
     elif action == "usage":
         parser.add_argument("--serve", metavar="PORT", type=int)
         parser.add_argument("--instance", metavar="AGENT=T3_ID", action="append", default=[])

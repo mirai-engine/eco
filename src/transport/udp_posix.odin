@@ -81,7 +81,9 @@ udp_send_batch :: proc(u: ^Udp, batch: []Datagram) {
         if count == 0 { rest = rest[1:]; continue }
         sent := int(batch_send(posix.FD(u.socket), &messages[0], u32(count), 0))
         // One the system refuses, as to an unreachable address, is dropped and the rest go on.
-        if sent <= 0 {
+        if sent > 0 {
+            u.sent += u64(sent)
+        } else {
             if posix.errno() == .EWOULDBLOCK || posix.errno() == .ENOBUFS { return }
             sent = 1
         }

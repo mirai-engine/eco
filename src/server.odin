@@ -58,6 +58,8 @@ Server :: struct {
 Server_Call :: struct {
     op: Op,
     request: Share_Request,
+    file_binding: ^Binding, // only for an automatically selected share
+    absolute: bool,
     file, parent, pid: c.int,
     output: [2]c.int,
     input: c.int,
@@ -89,6 +91,7 @@ Server_Call :: struct {
 LINKS_MAX :: 64
 PATH_OUTSIDE_ROOT :: -2
 PATH_LINK_BLOCKED :: -3
+STAT_SYMLINK :: 4 // local only, reported as "other" on the wire for relative paths
 
 reply :: proc(stream: ^Stream, op: Op, body: []byte = nil) {
     _ = send_message(stream, u8(op), body)
@@ -115,6 +118,7 @@ close_fd :: proc(fd: ^c.int) {
 
 dispose_call :: proc(call: ^Server_Call) {
     if call == nil { return }
+    if call.file_binding != nil { free(call.file_binding) }
     if call.pid > 0 { eco_child_kill(call.pid) }
     if call.directory != nil { eco_dir_close(call.directory) }
     if call.desktop != nil { dispose_desktop(call.desktop) }
@@ -148,6 +152,16 @@ close_link :: proc(slot: ^^Link) {
     slot^ = nil
 }
 
+has_parent_component :: proc(path: string) -> bool {
+    start := 0
+    for i in 0..=len(path) {
+        if i < len(path) && !os.is_path_separator(path[i]) { continue }
+        if path[start:i] == ".." { return true }
+        start = i+1
+    }
+    return false
+}
+
 parent_for :: proc(root: c.int, path: []byte, leaf: ^[256]byte) -> c.int {
     if len(path) == 0 || len(path) >= MESSAGE_MAX || strings.index_byte(string(path), 0) >= 0 {
         return -1
@@ -156,16 +170,7 @@ parent_for :: proc(root: c.int, path: []byte, leaf: ^[256]byte) -> c.int {
     when ODIN_OS == .Windows {
         if path[0] == '\\' || (len(path) > 1 && path[1] == ':') { return PATH_OUTSIDE_ROOT }
     }
-    start := 0
-    for i in 0..=len(path) {
-        if i < len(path) {
-            separator := path[i] == '/'
-            when ODIN_OS == .Windows { separator = separator || path[i] == '\\' }
-            if !separator { continue }
-        }
-        if string(path[start:i]) == ".." { return PATH_OUTSIDE_ROOT }
-        start = i+1
-    }
+    if has_parent_component(string(path)) { return PATH_OUTSIDE_ROOT }
     name: [MESSAGE_MAX]byte
     copy(name[:], path)
     return eco_parent(root, cstring(&name[0]), raw_data(leaf[:]), c.int(len(leaf)))
@@ -185,6 +190,11 @@ stat_call :: proc(stream: ^Stream, call: ^Server_Call, first: bool) -> bool {
     size, stamp: u64
     kind: u8
     status := eco_stat(call.parent, cstring(&call.leaf[0]), &size, &kind, &stamp)
+    if call.absolute && (status == PATH_LINK_BLOCKED || kind == STAT_SYMLINK) {
+        fail_call(stream, call, file_error(stream.link, call, PATH_LINK_BLOCKED, ""))
+        return false
+    }
+    if kind == STAT_SYMLINK { kind = 3 }
     if status < 0 && first {
         fail_call(stream, call, path_error(status, "path does not exist or cannot be inspected"))
         return false
@@ -374,18 +384,17 @@ open_operation :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, bod
         fail_call(stream, call, "unsupported request")
         return
     }
-    if call.op == .Write && ((server.access != .Write && server.access != .Run) || stream.link.rights & CAP_WRITE == 0) {
+    if call.op == .Write && server.access != .Write && server.access != .Run {
         fail_call(stream, call, "writes are disabled")
         return
     }
 
-    if call.op != .Write && stream.link.rights & CAP_READ == 0 {
-        fail_call(stream, call, "reads are disabled")
+    if error := file_parent(server, stream.link, call, body); error != "" {
+        fail_call(stream, call, error)
         return
     }
-    call.parent = parent_for(stream.link.scope, body, &call.leaf)
     if call.parent < 0 {
-        fail_call(stream, call, path_error(call.parent, "invalid or inaccessible path"))
+        fail_call(stream, call, file_error(stream.link, call, call.parent, "invalid or inaccessible path"))
         return
     }
     leaf := cstring(&call.leaf[0])
@@ -395,7 +404,7 @@ open_operation :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, bod
     case .List:
         dir := eco_open(call.parent, leaf, 1)
         if dir < 0 {
-            fail_call(stream, call, path_error(dir, "cannot open directory"))
+            fail_call(stream, call, file_error(stream.link, call, dir, "cannot open directory"))
             return
         }
         call.directory = eco_directory(dir)
@@ -406,11 +415,20 @@ open_operation :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, bod
     case .Read, .Hash:
         call.file = eco_open(call.parent, leaf, 0)
         if call.file < 0 {
-            fail_call(stream, call, path_error(call.file, "cannot open regular file"))
+            fail_call(stream, call, file_error(stream.link, call, call.file, "cannot open regular file"))
             return
         }
         blake3.init(&call.hashing)
     case .Write:
+        if call.absolute {
+            size, stamp: u64
+            kind: u8
+            status := eco_stat(call.parent, leaf, &size, &kind, &stamp)
+            if status == PATH_LINK_BLOCKED || kind == STAT_SYMLINK {
+                fail_call(stream, call, file_error(stream.link, call, PATH_LINK_BLOCKED, ""))
+                return
+            }
+        }
         ticket: [16]byte
         random_bytes(ticket[:])
         copy(call.temp[:], ".eco-part-")
@@ -529,6 +547,7 @@ receive_call :: proc(server: ^Server, stream: ^Stream, call: ^Server_Call, messa
             return
         }
         if !binding_valid(&stream.link.binding, true) ||
+           call.file_binding != nil && !binding_valid(call.file_binding, true) ||
            !commit_upload(call.file, call.parent, cstring(&call.temp[0]), cstring(&call.leaf[0]),
                           stream.link.grant_expiry) {
             fail_call(stream, call, "cannot replace file")
@@ -642,6 +661,9 @@ process_stream :: proc(server: ^Server, slot: ^^Stream) -> bool {
             if call.pid > 0 { eco_child_kill(call.pid) }
             call.pid = -1
             fail_call(stream, call, "execution timed out")
+        }
+        if call.file_binding != nil && !call.done && !binding_valid(call.file_binding) {
+            fail_call(stream, call, "access changed, reconnect")
         }
         if call.agent != {} && !call.done && !agent_call_valid(server, stream.link, call) {
             if call.pid > 0 { eco_child_kill(call.pid) }
@@ -828,7 +850,7 @@ serve :: proc(endpoint: net.Endpoint, own: tp.Key_Pair, clients: string,
     children := eco_child_events()
     if children < 0 { return error_exit("cannot subscribe to child exit") }
     defer _ = eco_close(children)
-    eco_listening(c.int(endpoint.port))
+    fmt.eprintfln("eco listening on UDP %d, %s", endpoint.port, VERSION_TEXT)
     if ODIN_OS == .Linux && eco_ring_setup() == 1 { eco_ring_ready() }
     defer eco_ring_close()
     buffer: [256]byte
