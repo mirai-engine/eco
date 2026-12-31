@@ -114,7 +114,9 @@ class Codex(Child):
         self.effort = effort
         started = self.rpc("turn/start", params)["turn"]
         turn = started["id"]
-        actual = started.get("model")
+        # Starting and rerouting describe the plan. Only a response confirms execution.
+        selected = model or started.get("model") or self.thread_model
+        actual = None
         streamed = set()
         while True:
             row = self.next(1800)
@@ -131,17 +133,18 @@ class Codex(Child):
             elif p.get("threadId") != self.thread:
                 continue
             elif method == "model/rerouted" and p.get("turnId") == turn:
-                actual = p.get("toModel")
+                selected = p.get("toModel") or selected
             elif method == "item/agentMessage/delta":
                 streamed.add(p.get("itemId"))
                 workspace.say(p["delta"])
             elif method == "item/completed":
                 item = p["item"]
                 if item.get("type") == "agentMessage" and p.get("turnId", turn) == turn:
-                    actual = item.get("model") or actual
+                    if p.get("turnId") == turn:
+                        actual = item.get("model") or actual
                     if item.get("id") not in streamed:
                         workspace.say(item["text"])
             elif method == "turn/completed" and p["turn"]["id"] == turn:
                 if p["turn"].get("status") != "completed":
                     raise Error("Codex turn failed or was interrupted. Check the account and model.")
-                return model_report(model or self.thread_model, p["turn"].get("model"), p.get("model"), actual)
+                return model_report(selected, p["turn"].get("model"), p.get("model"), actual)

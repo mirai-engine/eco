@@ -621,6 +621,29 @@ def shares():
         # A discovery-only connection can select a saved grant for one file operation.
         auto = ("--pc",)
         assert output(guest, *auto, "read", beta / "which") == "beta"
+        # Exercise a real system alias. Only the test owner and the full-access peer
+        # can see this temporary share. Linux commonly has /bin -> usr/bin.
+        alias = None
+        if sys.platform == "darwin":
+            alias = Path(stack.enter_context(tempfile.TemporaryDirectory(dir="/tmp")))
+        elif Path("/bin").is_symlink() and Path("/bin").resolve() == Path("/usr/bin"):
+            alias = Path("/bin")
+        if alias:
+            output(owner, "share", "add", "system-test", alias.resolve())
+            try:
+                assert output(trusted, "stat", alias).startswith("directory\t")
+                if sys.platform == "darwin":
+                    output(trusted, "put", beta / "which", alias / "new")
+                    assert output(trusted, "read", alias / "new") == "beta"
+                    (alias / "link").symlink_to(beta)
+                    error = rejected(trusted, "read", alias / "link" / "which")
+                    assert b"symlink" in error and os.fsencode(alias.resolve()) not in error, error
+                else:
+                    assert output(trusted, "stat", alias / "true").startswith("file\t")
+                error = rejected(guest, *a, "stat", alias)
+                assert b"escapes" in error and os.fsencode(alias.resolve()) not in error, error
+            finally:
+                output(owner, "share", "remove", "system-test")
         assert output(guest, *a, "read", str(alpha) + "//./which") == "alpha"
         assert output(guest, *auto, "stat", alpha / "which").startswith("file\t5\t")
         assert '"which"' in output(guest, *auto, "ls", alpha)
@@ -631,8 +654,9 @@ def shares():
         assert b"writes are disabled" in rejected(guest, *auto, "put", alpha / "which", beta / "which")
         assert (beta / "which").read_text() == "beta"
         (alpha / "leaf").symlink_to(root / "which")
+        (alpha / "back").symlink_to(alpha)
         for path in (root / "which", base / "alpha-other" / "which", alpha / ".." / "root" / "which",
-                     alpha / "outside" / "which", alpha / "leaf"):
+                     alpha / "outside" / "which", alpha / "back" / "which", alpha / "leaf"):
             for args in (("stat", path), ("get", path, base / "downloaded"), ("put", beta / "which", path)):
                 error = rejected(guest, *auto, *args)
                 assert b"--share alpha stat file.txt" in error and str(base).encode() not in error, error

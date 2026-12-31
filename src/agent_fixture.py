@@ -124,17 +124,21 @@ def mock_codex():
             assert all(x["name"].startswith(("eco_", "mcp_")) for x in opts["dynamicTools"])
             assert all(set(x) == {"name", "description", "inputSchema", "type", "deferLoading"}
                        for x in opts["dynamicTools"])
-            rpc(row, {"isolatedDynamicTools": "NO_ISOLATION" not in os.environ, "thread": {"id": "x"}})
+            rpc(row, {"isolatedDynamicTools": "NO_ISOLATION" not in os.environ, "thread": {"id": "x"},
+                      "model": "gpt-5.0"})
         elif method == "thread/inject_items":
             earlier.extend(row["params"]["items"])
             rpc(row, {})
         else:
             assert method == "turn/start"  # Never thread/resume, it brings the shell back.
-            rpc(row, {"turn": {"id": "y"}})
+            rpc(row, {"turn": {"id": "y", "model": "gpt-5.1"}})
             # As the real one, a turn without them keeps those of the turn before.
             chosen.update({k: row["params"][k] for k in ("model", "effort") if k in row["params"]})
             blocks = row["params"]["input"]
             prompt = "".join(b["text"] for b in blocks if b["type"] == "text")
+            if prompt == "unsafe":
+                emit({"method": "model/rerouted", "params": {
+                    "threadId": "x", "turnId": "y", "toModel": "gpt-5.3"}})
             shown = [b["url"].split(",")[1] == PNG for b in blocks if b["type"] == "image"]
             for tool, args, ok in task(prompt):
                 emit({"method": "item/tool/call", "id": 12, "params": {
@@ -188,7 +192,7 @@ def mock_claude():
                 log.parent.mkdir(parents=True, exist_ok=True)
                 with log.open("a") as file:
                     file.write(json.dumps(row) + "\n")
-                emit({"type": "system", "subtype": "init", "session_id": ident})
+                emit({"type": "system", "subtype": "init", "session_id": ident, "model": "claude-opus-4-5"})
             blocks = row["message"]["content"]
             texts = [b["text"] for b in blocks if b["type"] == "text"]
             earlier.extend(texts[:-1])
@@ -259,7 +263,7 @@ def mock_agy():
         settings["permissions"]["deny"])
     chosen.update({k: argv[argv.index("--" + k) + 1] for k in ("model", "effort") if "--" + k in argv})
     listed = settings["permissions"]["allow"]
-    emit({"event": "init", "init": {"cwd": str(Path.cwd()), "agent": argv[argv.index("--agent") + 1],
+    emit({"event": "init", "init": {"model": "gemini-2-pro", "cwd": str(Path.cwd()), "agent": argv[argv.index("--agent") + 1],
           "permission_mode": "auto" if "NO_ISOLATION" in os.environ else settings["toolPermission"],
           "json_schema": json.loads(argv[argv.index("--json-schema") + 1])}})
     while True:

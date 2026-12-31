@@ -24,6 +24,7 @@ from smoke import BINARY, background, cli
 
 sys.path.insert(0, str(Path(__file__).parent / "agents"))
 from common import Child, Error
+from claude import Claude
 from agy import Agy
 from sessions import Session
 from agent_fixture import PNG
@@ -237,6 +238,17 @@ class Pair:
         return ticket
 
 
+class ModelTests(unittest.TestCase):
+    def test_claude_init_is_only_a_fallback(self):
+        provider = unittest.mock.Mock(model=None, effort=None, before=("", []))
+        provider.next.side_effect = [
+            {"type": "system", "subtype": "init", "model": "claude-opus-4-5"},
+            {"type": "result", "subtype": "success", "result": "done"},
+        ]
+        report = Claude.prompt(provider, "hello", [], None, None, unittest.mock.Mock())
+        self.assertEqual(report, {"model": "claude-opus-4-5", "model_confirmed": False})
+
+
 class AntigravityTests(unittest.TestCase):
     def test_agy_trusts_physical_temporary_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -426,7 +438,8 @@ class Tests(Case):
                 self.assertEqual((p.project / (provider + ".copy")).read_text(), "hola ☀\n")
                 self.assertFalse((Path(p.host["HOME"]) / (provider + ".txt")).exists())
                 self.assertEqual(self.prompt(channel, "second"), (["read"], []))
-                self.assertFalse(channel.report["model_confirmed"])
+                # All three report versioned initial settings, but no version for this response.
+                self.assertIs(channel.report["model_confirmed"], False)
                 if provider == "claude":
                     self.assertEqual(channel.report["model"], "Opus")
                 self.assertEqual(self.prompt(channel, "deny", "deny"), (["edit"], ["edit"]))
@@ -434,6 +447,8 @@ class Tests(Case):
                     self.assertEqual(channel.report, {"model": "claude-sonnet-4-5-20250929", "model_confirmed": True})
                 self.assertFalse((p.project / "denied").exists())
                 self.assertEqual(self.prompt(channel, "unsafe"), ([], []))
+                if provider == "codex":
+                    self.assertEqual(channel.report, {"model": "gpt-5.3", "model_confirmed": False})
                 channel.close()
 
     def test_folder_permissions(self):

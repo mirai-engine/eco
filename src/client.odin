@@ -34,6 +34,7 @@ Local_Call :: struct {
     input, output: [FRAME_MAX]byte,
     used, out_len, out_pos: int,
     complete, batch, repeated, video: bool,
+    replayable: bool, // determined by the initial request, before any argument frames
     refused: bool, // it needs a direct path
     frame_left: int, // of the video frame that is passing
     route_started, opened: time.Tick,
@@ -102,11 +103,15 @@ read_local :: proc(fd: c.int, buffer: []byte) -> []byte {
 
 // Only persistent requests with replayable input may reconnect. In particular a
 // terminal keystroke, a foreground command and an upload are never replayed.
+replayable_job :: proc(op: Op, size: int) -> bool {
+    return op == .Start || op == .Job_Wait || op == .Jobs || op == .Attach && size == JOB_ID+16
+}
+
 resume_job :: proc(fd: ^c.int, op: Op, payload: []byte, offsets: [2]int) -> bool {
+    if !replayable_job(op, len(payload)) { return false }
     if op == .Attach {
-        if len(payload) != JOB_ID+16 { return false }
         for value, i in offsets { put_u64(payload[JOB_ID+8*i:], u64(value)) }
-    } else if op != .Start && op != .Job_Wait && op != .Jobs { return false }
+    }
     close_fd(fd)
     fd^ = dial_local()
     if fd^ < 0 { return false }
@@ -114,9 +119,12 @@ resume_job :: proc(fd: ^c.int, op: Op, payload: []byte, offsets: [2]int) -> bool
     return send_local(fd^, op, payload)
 }
 
-local_failure :: proc(call: ^Local_Call, message: string) {
+// Reserved local IPC status. Ordinary failures, including all peer errors, are final.
+LOCAL_INTERRUPTED :: u8(0)
+
+local_failure :: proc(call: ^Local_Call, message: string, interrupted := false) {
     packet: [MESSAGE_MAX]byte
-    packet[0] = byte(Op.Failure)
+    packet[0] = LOCAL_INTERRUPTED if interrupted && call.replayable else byte(Op.Failure)
     copy(packet[1:], message)
     call.out_len = frame_local(call.output[:], packet[:1+len(message)])
     call.out_pos = 0
@@ -290,7 +298,7 @@ lose_link :: proc(b: ^Bridge, reason: tp.Disconnect_Reason) {
         else if !call.complete {
             call.waiting = 0
             if call.out_pos > 0 && call.out_pos < call.out_len { close_fd(&call.fd) }
-            local_failure(call, text)
+            local_failure(call, text, interrupted = true)
         }
     }
     b.last = {} if link_relayed(&b.link) else tp.address_from_endpoint(link_remote(&b.link))
@@ -338,13 +346,19 @@ open_local :: proc(bridge: ^Bridge, call: ^Local_Call) {
     call.stream = new_stream(&bridge.link, id)
     message := call.input[2:2+call.waiting]
     op := Op(message[0])
+    call.replayable = replayable_job(op, len(message)-1) ||
+                      op == .Command_Spec && len(message) == 6 && Op(message[1]) == .Start
     call.video = op == .Desktop_Stream
     _ = send_message(call.stream, message[0], message[1:])
     if op != .Ping && op != .Stat { call.waiting = 0 }
 }
 
-// What the server says goes on to the local caller as it is.
+// The peer cannot signal a local interruption.
 relay_reply :: proc(call: ^Local_Call, message: []byte) {
+    if message[0] == LOCAL_INTERRUPTED {
+        local_failure(call, "invalid remote reply")
+        return
+    }
     op := Op(message[0])
     call.complete = op == .Done || op == .Failure
     call.waiting = 0
@@ -432,7 +446,8 @@ forward_local :: proc(bridge: ^Bridge, call: ^Local_Call) -> bool {
         relay_reply(call, message)
     }
     if call.stream.ended && !call.complete && bridge.link.id != 0 && call.out_pos == call.out_len {
-        local_failure(call, (RELAY_SCREEN if call.video else RELAY_REFUSED) if call.refused else "the other computer ended this request; its outcome may be unknown")
+        if call.refused { local_failure(call, RELAY_SCREEN if call.video else RELAY_REFUSED) }
+        else { local_failure(call, "the other computer ended this request; its outcome may be unknown", interrupted = true) }
     }
     return true
 }

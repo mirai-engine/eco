@@ -151,3 +151,22 @@ scoped_upload_checks_expiry_before_replacement :: proc(t: ^testing.T) {
         testing.expect(t, !os.exists(fmt.tprintf("%s/data", dir)))
     }
 }
+
+@(test)
+job_interruption_is_local :: proc(t: ^testing.T) {
+    for op in ([]Op{.Start, .Job_Wait, .Jobs, .Attach}) {
+        testing.expect(t, replayable_job(op, JOB_ID+16))
+    }
+    testing.expect(t, !replayable_job(.Attach, JOB_ID+20))
+    for op in ([]Op{.Job_Send, .Kill, .Run, .Tty, .Write}) {
+        testing.expect(t, !replayable_job(op, JOB_ID+16))
+    }
+    call := Local_Call{replayable = true}
+    local_failure(&call, "interrupted", interrupted = true)
+    testing.expect(t, call.complete && call.output[2] == LOCAL_INTERRUPTED)
+    relay_reply(&call, []byte{LOCAL_INTERRUPTED})
+    testing.expect(t, call.complete && call.output[2] == byte(Op.Failure))
+    call.replayable = false
+    local_failure(&call, "interrupted", interrupted = true)
+    testing.expect(t, call.complete && call.output[2] == byte(Op.Failure))
+}

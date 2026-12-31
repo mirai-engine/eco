@@ -288,3 +288,31 @@ absolute_scope_boundaries :: proc(t: ^testing.T) {
     testing.expect(t, relative_under("/", "/file") == "file")
     testing.expect(t, has_parent_component("/work/../file") && !has_parent_component("/work/..file"))
 }
+
+@(test)
+absolute_scope_system_alias :: proc(t: ^testing.T) {
+    when ODIN_OS != .Windows {
+        dir, err := os.make_directory_temp("", "eco-alias-*", context.temp_allocator)
+        testing.expect(t, err == nil)
+        defer _ = os.remove_all(dir)
+        root := eco_root(strings.clone_to_cstring(dir, context.temp_allocator))
+        testing.expect(t, root >= 0)
+        defer close_fd(&root)
+        physical, e := os.get_absolute_path(dir, context.temp_allocator)
+        testing.expect(t, e == nil)
+        testing.expect(t, scope_relative(root, "/tmp/share", physical) == ".")
+        testing.expect(t, scope_relative(root, "/tmp/share/new", fmt.tprintf("%s/new", physical)) == "new")
+        testing.expect(t, scope_relative(root, "/tmp/share2", fmt.tprintf("%s2", physical)) == "")
+        // An in-share link must reach the no-follow walk, even when it points back inside.
+        link := fmt.tprintf("%s/loop", physical)
+        testing.expect(t, os.symlink(physical, link) == nil)
+        suffix := scope_relative(root, "/tmp/share/loop/file", fmt.tprintf("%s/file", link))
+        testing.expect(t, suffix == "loop/file")
+        leaf: [256]byte
+        testing.expect(t, parent_for(root, transmute([]byte)suffix, &leaf) == PATH_LINK_BLOCKED)
+        testing.expect(t, scope_relative(root, fmt.tprintf("%s/file", link), physical) == "loop/file")
+        when ODIN_OS == .Darwin {
+            testing.expect(t, system_alias("/tmp/share/new") == "/private/tmp/share/new")
+        }
+    }
+}

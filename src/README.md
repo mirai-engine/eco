@@ -116,7 +116,9 @@ operations. An issuer-required listener uses signed grants and rejects named sel
 Native file operations accept absolute paths under the selected root and reject parent traversal,
 symlink traversal and Windows reparse points. With no share selected, Eco can match a saved share
 for a single absolute file request. This leaves the connection's permissions unchanged. A named
-selection or signed grant limits paths to that scope. Use the physical path on the server or a
+selection or signed grant limits paths to that scope. On Unix, Eco also recognizes a system
+alias directly under `/` such as macOS `/tmp` for `/private/tmp` before the share. Links inside
+the share remain blocked. Use the physical path on the server or a
 relative path such as `eco --share alpha stat file.txt`. Working directories remain relative.
 A share name or host alias uses 1–64 ASCII letters, digits, dots, underscores or hyphens. A single
 dot, consecutive dots and an initial double hyphen are reserved.

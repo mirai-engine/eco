@@ -370,7 +370,9 @@ send_command :: proc(fd: c.int, op: Op, payload: []byte) -> string {
     response_buffer: [MESSAGE_MAX]byte
     response := read_local(fd, response_buffer[:])
     if response == nil { return "connection lost while opening command" }
-    if Op(response[0]) == .Failure { return strings.clone(string(response[1:]), context.temp_allocator) }
+    if response[0] == LOCAL_INTERRUPTED || Op(response[0]) == .Failure {
+        return strings.clone(string(response[1:]), context.temp_allocator)
+    }
     if len(response) != 1 || Op(response[0]) != .Ready { return "invalid command response" }
     for offset := 0; offset < len(payload); offset += MESSAGE_MAX-1 {
         if !send_local(fd, .Arguments, payload[offset:min(offset+MESSAGE_MAX-1, len(payload))]) {
@@ -680,10 +682,10 @@ command_cli :: proc(args: []string, agent_share := "") -> int {
             if ready == 0 { continue }
         }
         response := read_local(fd, buffer[:])
-        if response == nil || Op(response[0]) == .Failure {
+        lost := response == nil || response[0] == LOCAL_INTERRUPTED
+        if lost || Op(response[0]) == .Failure {
             if eco_stopping() != 0 { return 130 }
             reason := "connection lost; remote outcome may be unknown" if response == nil else string(response[1:])
-            lost := strings.has_prefix(reason, "connection lost") || strings.has_prefix(reason, "the other computer ended this request")
             if lost && !retried && !listed && resume_job(&fd, op, payload, offsets) {
                 retried = true
                 continue

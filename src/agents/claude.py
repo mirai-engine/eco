@@ -164,4 +164,4 @@ class Claude(Child):
                     workspace.say(row["result"])
                 usage = row.get("modelUsage") or row.get("model_usage")
                 single = next(iter(usage)) if isinstance(usage, dict) and len(usage) == 1 else None
-                return model_report(model, assistant_model, row.get("model"), single, init_model)
+                return model_report(model or init_model, assistant_model, row.get("model"), single)

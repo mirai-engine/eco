@@ -412,6 +412,24 @@ def test_capabilities(base, root, server_secret, server_key, client_secret, clie
 
 
 
+def test_job_failure_status(base, env):
+    # A provider of ordinary errors cannot trigger a retry by choosing the old diagnostic.
+    for i, message in enumerate((b"connection lost: denied", b"the other computer ended this request")):
+        path = base / f"failure-{i}"
+        with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(max_workers=1) as pool:
+            listener.bind(str(path))
+            listener.listen()
+            listener.settimeout(5)
+            result = pool.submit(cli, "jobs", env=dict(env, ECO_SOCKET=str(path)), check=False, timeout=5)
+            with listener.accept()[0] as app:
+                app.settimeout(5)
+                assert read_message(app) == bytes([14])
+                send_message(app, 38, message)
+            done = result.result(timeout=6)
+            assert done.returncode and message in done.stderr, done
+            assert not select.select([listener], [], [], 0)[0]
+
+
 def interrupted_job(base, env, *args):
     """Cut the first reply in local IPC. Replay the next request against the real daemon."""
     path = base / ("flaky-" + args[0])
@@ -430,6 +448,9 @@ def interrupted_job(base, env, *args):
                 while True:
                     response = read_message(daemon)
                     if not attempt and args[0] != "attach":
+                        if args[0] == "wait":
+                            # Local interruption status, independent of its diagnostic text.
+                            send_message(app, 0, b"session interrupted")
                         break  # lose the start acknowledgement or wait result
                     send_message(app, response[0], response[1:])
                     if not attempt or response[0] in (37, 38):
@@ -438,6 +459,7 @@ def interrupted_job(base, env, *args):
 
 
 def test_jobs(stack, base, root, port, server_secret, client_secret, server_key, client_key, env):
+    test_job_failure_status(base, env)
     # All launchers submit the same ID before any of them waits for a reply.
     concurrent = "beef" * 8
     def submit(_):

@@ -6,6 +6,7 @@ import "core:encoding/hex"
 import "core:fmt"
 import "core:strings"
 import "core:os"
+import "core:sys/posix"
 import "core:time"
 
 // Signed grants start with version 1. Zero introduces a share inside the encrypted IK payload.
@@ -158,12 +159,37 @@ relative_under :: proc(root, path: string) -> string {
     return rest[1:]
 }
 
-scope_relative :: proc(fd: c.int, path: string) -> string {
+// Expand only a link directly under / (e.g. /tmp -> private/tmp on macOS).
+// Never resolve the requested suffix, even if a link there points into another grant.
+system_alias :: proc(path: string) -> string {
+    when ODIN_OS == .Windows {
+        return ""
+    } else {
+        if len(path) < 2 || path[0] != '/' { return "" }
+        slash := strings.index_byte(path[1:], '/')
+        end := len(path) if slash < 0 else slash+1
+        // Bound the probe independently of the size of any regular file at this name.
+        name := strings.clone_to_cstring(path[:end], context.temp_allocator)
+        buf: [MESSAGE_MAX]byte = ---
+        n := posix.readlink(name, raw_data(buf[:]), len(buf))
+        if n <= 0 || n >= len(buf) { return "" }
+        target := string(buf[:n])
+        if has_parent_component(target) { return "" }
+        // Both absolute and relative targets start at the filesystem root.
+        expanded, _ := os.clean_path(fmt.tprintf("/%s%s", target, path[end:]), context.temp_allocator)
+        return expanded
+    }
+}
+
+scope_relative :: proc(fd: c.int, path, alias: string) -> string {
     if fd < 0 || path == "" { return "" }
     name: [MESSAGE_MAX]byte = ---
     n := eco_root_path(fd, raw_data(name[:]), c.int(len(name)))
     if n <= 0 { return "" }
-    return relative_under(string(name[:n]), path)
+    root := string(name[:n])
+    // In particular, when sharing /, even a top-level link is inside the share.
+    if relative := relative_under(root, path); relative != "" { return relative }
+    return relative_under(root, alias)
 }
 
 OUTSIDE_SCOPE :: "path escapes the server root or granted directory."
@@ -196,8 +222,9 @@ file_parent :: proc(server: ^Server, link: ^Link, call: ^Server_Call, body: []by
     if !has_parent_component(path) && strings.index_byte(path, 0) < 0 {
         clean, _ = os.clean_path(path, context.temp_allocator)
     }
+    alias := system_alias(clean)
     if link.rights & (CAP_READ | CAP_WRITE) != 0 {
-        if relative := scope_relative(link.scope, clean); relative != "" {
+        if relative := scope_relative(link.scope, clean, alias); relative != "" {
             if link.rights & need == 0 { return denied }
             call.parent = parent_for(link.scope, transmute([]byte)relative, &call.leaf)
             return ""
@@ -221,7 +248,7 @@ file_parent :: proc(server: ^Server, link: ^Link, call: ^Server_Call, body: []by
         append(&aliases, share.name)
         if clean == "" { continue }
         fd := eco_root(strings.clone_to_cstring(g.scope, context.temp_allocator))
-        relative := scope_relative(fd, clean)
+        relative := scope_relative(fd, clean, alias)
         if relative != "" {
             matched = true
             if g.mask & need != 0 && (selected < 0 || len(relative) < len(suffix)) {
