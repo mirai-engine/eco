@@ -86,7 +86,7 @@ Server_Call :: struct {
     agent: [32]byte, // The permission an agent worker started with.
 }
 
-LINKS_MAX :: 32
+LINKS_MAX :: 64
 PATH_OUTSIDE_ROOT :: -2
 PATH_LINK_BLOCKED :: -3
 
@@ -847,7 +847,7 @@ serve :: proc(endpoint: net.Endpoint, own: tp.Key_Pair, clients: string,
             tick_pair(server)
             timeout = 100
         }
-        fds, events: [66]c.int
+        fds, events: [130]c.int
         fds[0], events[0] = server.network.fd, POLL_READ
         fds[1], events[1] = children, POLL_READ
         count := 2

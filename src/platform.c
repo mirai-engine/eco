@@ -15,7 +15,7 @@
 // Darwin exports these in libSystem but omits them from the public headers.
 extern int pthread_fchdir_np(int fd);
 extern int sandbox_check(pid_t pid, const char *operation, int filter, ...);
-#else
+#elif !defined(__ANDROID__)
 #include <pty.h>
 #endif
 #include <poll.h>
@@ -81,7 +81,7 @@ int eco_fd_setup(int fd, int nonblock) {
     return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-#define ECO_POLL_MAX 66
+#define ECO_POLL_MAX 130
 
 static int poll_portable(int *fds, int *events, int count, int timeout) {
     struct pollfd p[ECO_POLL_MAX];
@@ -579,6 +579,32 @@ int eco_spawn(char *const args[], int fds[2], int workdir, int *to_child, int sc
         return (int)child;
     }
 
+#if defined(__ANDROID__)
+    {
+        pid_t child = fork();
+        if (child == 0) {
+            signal(SIGPIPE, SIG_DFL);
+            int in = to_child ? input[0] : open("/dev/null", O_RDONLY | O_CLOEXEC);
+            int grouped = setpgid(0, 0) == 0 || getpgrp() == getpid();
+            if (!grouped || dup2(out[1], STDOUT_FILENO) < 0 || dup2(err[1], STDERR_FILENO) < 0 ||
+                in < 0 || dup2(in, STDIN_FILENO) < 0 ||
+                fchdir(workdir) < 0) _exit(126);
+            execvp(args[0], args);
+            _exit(errno == ENOENT ? 127 : 126);
+        }
+        if (child > 0) (void)setpgid(child, child);
+        close(out[1]);
+        close(err[1]);
+        if (to_child) {
+            close(input[0]);
+            if (child < 0) close(input[1]);
+            else *to_child = input[1];
+        }
+        if (child < 0) { close(out[0]); close(err[0]); }
+        else { fds[0] = out[0]; fds[1] = err[0]; }
+        return (int)child;
+    }
+#else
     posix_spawn_file_actions_t files;
     posix_spawnattr_t attr;
     int files_init = posix_spawn_file_actions_init(&files) == 0;
@@ -614,6 +640,7 @@ int eco_spawn(char *const args[], int fds[2], int workdir, int *to_child, int sc
     if (pid < 0) { close(out[0]); close(err[0]); }
     else { fds[0] = out[0]; fds[1] = err[0]; }
     return (int)pid;
+#endif
 }
 
 int eco_child_poll(int pid, int confined, uint32_t *status) {
@@ -699,6 +726,12 @@ int eco_start_daemon(char *const args[]) {
 }
 
 int eco_spawn_pty(char *const args[], int *master, int workdir, unsigned short rows, unsigned short cols, int scope, int allow_gpu, int allow_net, int writable) {
+#if defined(__ANDROID__)
+    (void)args; (void)master; (void)workdir; (void)rows; (void)cols;
+    (void)scope; (void)allow_gpu; (void)allow_net; (void)writable;
+    errno = ENOSYS;
+    return -1;
+#else
     struct winsize size = { .ws_row = rows, .ws_col = cols };
     int fd;
     pid_t pid = forkpty(&fd, NULL, NULL, &size);
@@ -720,6 +753,7 @@ int eco_spawn_pty(char *const args[], int *master, int workdir, unsigned short r
     }
     *master = fd;
     return (int)pid;
+#endif
 }
 
 int eco_terminal_resize(int fd, unsigned short rows, unsigned short cols) {

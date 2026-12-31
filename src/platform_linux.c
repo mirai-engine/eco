@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
 #include <fcntl.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -169,13 +169,17 @@ int eco_restrict_scope(int scope, int allow_gpu, int allow_net, int writable) {
            setenv("GIT_CONFIG_NOSYSTEM", "1", 1) == 0 ? 0 : -1;
 }
 #elif !defined(__APPLE__)
+#if defined(__ANDROID__)
+/* Odin's linux_arm64 target references glibc's __errno_location; Bionic provides __errno. */
+int *__errno_location(void) { return __errno(); }
+#endif
 int eco_scope_supported(void) { return 0; }
 int eco_restrict_scope(int scope, int gpu, int net, int writable) {
     (void)scope; (void)gpu; (void)net; (void)writable; errno = ENOTSUP; return -1;
 }
 #endif
 
-#if defined(__linux__) && defined(ECO_HAVE_LIBURING)
+#if defined(__linux__) && !defined(__ANDROID__) && defined(ECO_HAVE_LIBURING)
 #include <liburing.h>
 #include <poll.h>
 #include <string.h>
