@@ -552,6 +552,7 @@ Request :: struct {
     payload: []byte,
     meta, stdin: bool,
     max_dim: int,
+    sized: bool, // of a video: --max-dim other than 0, or --bitrate
 }
 
 Flag :: enum { Monitor, Max_Dim, Format, Quality, No_Cursor, Meta, Count, Double, Triple, Mods, Layout, Fps, Codec, Bitrate }
@@ -723,7 +724,7 @@ parse_cli :: proc(args: []string, allocator := context.allocator) -> (request: R
             put_u32(b[8:], u32(bitrate))
             append(&out, byte(fps))
             append(&out, ..b)
-            request = {call = .Stream}
+            request = {call = .Stream, sized = .Bitrate in seen || .Max_Dim in seen && max_dim != 0}
             break
         }
         fps := DESKTOP_DEFAULT_FPS

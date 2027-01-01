@@ -627,7 +627,7 @@ command_cli :: proc(args: []string, agent_share := "") -> int {
         if len(path) == 0 || len(path) >= MESSAGE_MAX { return error_exit("invalid path length") }
         payload = transmute([]byte)path
     }
-    if op == .Desktop_Stream && args[1] != "stream" { return desktop_view(payload, args[1] == "view") }
+    if op == .Desktop_Stream && args[1] != "stream" { return desktop_view(payload, args[1] == "view", desktop.sized) }
     fd := dial_local()
     if fd < 0 { return error_exit("client unavailable; set ECO_ADDR and ECO_KEY, and pair with the server or set ECO_PEER") }
     defer close_fd(&fd)

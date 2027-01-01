@@ -70,6 +70,8 @@ class HelperCall(StreamRequestHandler):
                         continue
                     if kind == "die" and sent >= 20:
                         return
+                    if name == "nexus":  # JPEG, tiles and AV1, and nothing else
+                        name = {4: "av1", 5: "tiles"}.get(body[4], "mjpeg")
                     recording = server.recordings["mjpeg" if name == "broken" and body[4] == 1 else name]
                     # A request for a keyframe comes first, and the recording has one every twenty frames.
                     self.reply(recording[sent % len(recording)])
@@ -286,6 +288,23 @@ def codecs(bench):
                 window.playing(mode)
                 if mode == "tiles":
                     tiles(window)
+                window.do("quit")
+                window.ends(0)
+        # Who answers JPEG is asked once for something better, and JPEG stays if there is nothing.
+        for mode, words, asked, size in (("nexus", (), [2, 5], 0), ("nexus", ("--max-dim", "0"), [2, 5], 0), ("nexus", ("--codec", "mjpeg"), [1], 1280),
+                                         ("nexus", ("--max-dim", "960"), [2, 4], 960), ("nexus", ("--bitrate", "4000"), [2, 4], 1280), ("mjpeg", (), [2, 5, 2], 1280)):
+            if not bench.recordings["av1"] and 4 in asked:
+                continue
+            helper.mode = mode
+            while not helper.requests.empty():
+                helper.requests.get()
+            with Window(bench, "view", *words) as window:
+                window.playing()
+                time.sleep(.5)
+                window.playing()
+                bodies = list(helper.requests.queue)
+                seen = [body[4] for n, body in enumerate(bodies) if not n or bodies[n - 1][4] != body[4]]
+                assert seen == asked and struct.unpack("<H", bodies[-1][2:4])[0] == size, (mode, words, seen)
                 window.do("quit")
                 window.ends(0)
         # One that this computer cannot decode is replaced by JPEG in the same window.

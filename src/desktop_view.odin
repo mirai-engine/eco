@@ -29,6 +29,7 @@ Viewer :: struct {
 VIEW_CLOSED :: -1
 VIEW_RETRY :: -2
 VIEW_UNDECODABLE :: "this computer cannot decode the video"
+VIEW_BETTER :: "there may be something better than JPEG"
 
 // One window for as long as the person wants it, whatever happens to the session in it.
 View :: struct {
@@ -36,6 +37,7 @@ View :: struct {
     window: rawptr,
     host: string, // how the person calls the other computer
     request: [1+dw.VIDEO_SIZE]byte,
+    better: bool, // JPEG came and nobody asked for it, so tiles or AV1 are worth one try
     view_only, shown: bool, // shown: a picture of this session was on screen
     event: View_Input,
     frame: [dw.VIDEO_MAX]byte,
@@ -114,7 +116,19 @@ sentence :: proc(text: string) -> string {
     return fmt.tprintf("%s%s%s", strings.to_upper(text[:1], context.temp_allocator), text[1:], "" if strings.has_suffix(text, ".") else ".")
 }
 
-desktop_view :: proc(payload: []byte, view_only: bool) -> int {
+// Who has no H.264 or HEVC answers JPEG, which every viewer knows. Nexus OS is one, and it has tiles and AV1. Asking for them
+// only then leaves the first request as it always was, for computers that do not know those codecs.
+better_request :: proc(request: [1+dw.VIDEO_SIZE]byte, sized: bool) -> [1+dw.VIDEO_SIZE]byte {
+    r := request
+    if sized { r[5] = byte(dw.Codec.Av1) } else {
+        // Without adapting, or a computer with an encoder of its own would send its whole screen in another codec.
+        r[5], r[13] = byte(dw.Codec.Tiles), 0
+        dw.put_u16(r[3:], 0)
+    }
+    return r
+}
+
+desktop_view :: proc(payload: []byte, view_only, sized: bool) -> int {
     exe, err := os.get_executable_path(context.temp_allocator)
     if err != nil { return view_exit("cannot locate the viewer") }
     path := fmt.tprintf("%s/eco-viewer.%s", filepath.dir(exe), dynlib.LIBRARY_FILE_EXTENSION)
@@ -127,6 +141,10 @@ desktop_view :: proc(payload: []byte, view_only: bool) -> int {
     v.host, v.view_only = strings.clone(env("ECO_HOST")), view_only
     defer delete(v.host)
     copy(v.request[:], payload)
+    v.better = v.request[5] == byte(dw.Codec.H264) || v.request[5] == byte(dw.Codec.Hevc)
+    first := v.request // to go back to, if there was nothing better
+    trying := false
+    if v.video() == 0 { v.better &&= !sized } // AV1 needs FFmpeg too
     if v.video() == 0 && v.request[5] != byte(dw.Codec.Tiles) { v.request[5] = byte(dw.Codec.Mjpeg) }
     text :: proc(value: string) -> cstring { return strings.clone_to_cstring(value, context.temp_allocator) }
     v.window = v.open(text(v.host if v.host != "" else "Eco"), text(ui_font()))
@@ -134,11 +152,21 @@ desktop_view :: proc(payload: []byte, view_only: bool) -> int {
     defer v.close(v.window)
     for {
         free_all(context.temp_allocator)
-        v.status(v.window, 0, text(fmt.tprintf("Connecting to %s", v.host) if v.host != "" else "Connecting"), "")
+        if !trying { v.status(v.window, 0, text(fmt.tprintf("Connecting to %s", v.host) if v.host != "" else "Connecting"), "") }
         v.shown = false
         reason := view_session(v)
         if eco_stopping() != 0 { return 130 }
         if reason == "" { return 0 }
+        if reason == VIEW_BETTER {
+            v.better, trying, first = false, true, v.request
+            v.request = better_request(v.request, sized)
+            continue
+        }
+        if trying && !v.shown {
+            trying, v.request = false, first
+            continue
+        }
+        trying = false
         if reason == VIEW_UNDECODABLE && v.request[5] != byte(dw.Codec.Mjpeg) {
             v.request[5] = byte(dw.Codec.Mjpeg)
             continue
@@ -227,6 +255,7 @@ view_session :: proc(v: ^View) -> (reason: string) {
                 if drawn < 0 { return VIEW_UNDECODABLE }
                 v.shown ||= drawn > 0
                 size, used = 0, 0
+                if v.better && v.shown && codec == c.int(dw.Codec.Mjpeg) { return VIEW_BETTER }
             case: return "unexpected video response"
             }
         }

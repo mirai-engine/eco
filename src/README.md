@@ -1075,7 +1075,9 @@ encode neither, so `view` and `control` get H.264 or HEVC from them.
 
 `--codec` is where `view` and `control` start. When no encoder of the host gives that codec, the helper goes
 on to H.264 or HEVC, and then to JPEG, and the viewer shows what arrives. A viewer that cannot
-decode it asks for JPEG by itself. `stream` never changes the codec of its output.
+decode it asks for JPEG by itself. When JPEG comes and nobody asked for it, they ask once for tiles, or for AV1 if there
+is a `--max-dim` or a `--bitrate`, and stay with JPEG if the host has neither. That is how a window on Nexus OS
+opens without options. `stream` never changes the codec of its output.
 
 Linux tries NVENC, VAAPI render nodes, then libx264 or libopenh264, or libx265, in software. Windows
 uses Desktop Duplication with BitBlt fallback and tries NVENC, Media Foundation in hardware, for H.264 also in
