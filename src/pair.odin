@@ -44,7 +44,7 @@ PAIR_FINAL_MIN :: HEADER_SIZE+32+noise.TAG_SIZE+PAIR_NONCE+1+noise.TAG_SIZE
 PAIR_FINAL_MAX :: PAIR_FINAL_MIN-1+PAIR_LABEL_MAX
 PAIR_WAIT :: 5*time.Minute
 PAIR_HANDSHAKE :: 5*time.Second
-PAIR_LINGER :: 10*time.Second
+PAIR_LINGER :: 2*time.Minute
 PAIR_FAILURES :: 5
 PAIR_COOLDOWN :: 10*time.Minute
 PAIR_KNOWN :: "known" // in place of the digits, of a computer that has the code
