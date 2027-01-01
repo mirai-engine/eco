@@ -696,8 +696,14 @@ parse_cli :: proc(args: []string, allocator := context.allocator) -> (request: R
                 case "h264":
                 case "hevc", "h265": codec = .Hevc
                 case "mjpeg": codec = .Mjpeg
-                case: return {}, "--codec must be h264, hevc or mjpeg"
+                case "av1": codec = .Av1
+                case "tiles": codec = .Tiles
+                case: return {}, "--codec must be h264, hevc, av1, tiles or mjpeg"
                 }
+            }
+            if codec == .Tiles {
+                if seen & {.Max_Dim, .Bitrate} != {} { return {}, "tiles are the whole screen without loss; they take no --max-dim or --bitrate" }
+                capture.max_dim = 0
             }
             if .Fps in seen {
                 fps, error = parse_number(values[.Fps], "--fps", 1, VIDEO_FPS_MAX)
@@ -708,7 +714,7 @@ parse_cli :: proc(args: []string, allocator := context.allocator) -> (request: R
                 bitrate, error = parse_number(values[.Bitrate], "--bitrate", 100, 200_000)
                 if error != "" { return }
             }
-            if .Quality in seen && codec != .Mjpeg { return {}, "H.264 and HEVC use --bitrate" }
+            if .Quality in seen && codec != .Mjpeg { return {}, "only MJPEG uses --quality" }
             b := buffer[:VIDEO_SIZE]
             encode_capture(b, capture)
             b[1], b[4], b[5] = byte(Action.Video), byte(codec), byte(fps)

@@ -105,7 +105,8 @@ USAGE :: `usage: eco [--host NAME] [--share NAME | --pc] COMMAND
   desktop info [--max-dim N]         print monitors, pointer and layout as JSON
   desktop capture [--monitor ID] [--max-dim N] [--format jpeg|png] [--quality Q] [--no-cursor] [--meta]
   desktop stream [FPS] [--monitor ID] [--max-dim N] [--quality Q] [--no-cursor]
-  desktop stream|view|control [--fps 1..60] [--codec h264|hevc|mjpeg] [--bitrate KBPS] [--monitor ID] [--max-dim N]
+  desktop stream|view|control [--fps 1..60] [--codec h264|hevc|av1|tiles|mjpeg] [--bitrate KBPS]
+                                     [--monitor ID] [--max-dim N]; tiles are the whole screen without loss, for a local network;
                                      view is passive; control needs permission for mouse, keyboard and clipboard;
                                      both show another codec when the other computer cannot encode the one asked for
   desktop move X Y | click X Y [left|right|middle] [--count 1|2|3|--double|--triple]

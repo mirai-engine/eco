@@ -414,12 +414,15 @@ video_options :: proc(t: ^testing.T) {
         {{"control"}, .H264, 60},
         {{"stream", "--fps", "60", "--codec", "hevc", "--bitrate", "9000"}, .Hevc, 60},
         {{"view", "--codec", "mjpeg", "--fps", "24"}, .Mjpeg, 24},
+        {{"view", "--codec", "av1"}, .Av1, 60},
+        {{"control", "--codec", "tiles"}, .Tiles, 60},
     }) {
         request, error := parse_cli(entry.args, context.temp_allocator)
         if !testing.expect(t, error == "" && validate(.Stream, request.payload) == "") { continue }
         v, err := decode_video(request.payload[1:])
         testing.expect(t, err == "" && v.codec == entry.codec && v.fps == entry.fps)
         if v.codec == .Hevc { testing.expect(t, v.bitrate == 9000) }
+        testing.expect(t, v.capture.max_dim == (0 if v.codec == .Tiles else DESKTOP_DEFAULT_DIM))
         request.payload[13] = 1
         testing.expect(t, validate(.Stream, request.payload) != "")
         request.payload[13], request.payload[5] = 0, 255
@@ -427,9 +430,26 @@ video_options :: proc(t: ^testing.T) {
     }
     for args in ([][]string{{"view", "--fps", "61"}, {"stream", "--bitrate", "-1"},
                            {"view", "--codec", "vp9"}, {"stream", "4", "--fps", "60"},
-                           {"view", "--codec", "mjpeg", "--bitrate", "5000"}}) {
+                           {"view", "--codec", "mjpeg", "--bitrate", "5000"}, {"view", "--codec", "tiles", "--max-dim", "0"},
+                           {"view", "--codec", "tiles", "--quality", "80"}}) {
         _, err := parse_cli(args, context.temp_allocator)
         testing.expect(t, err != "")
+    }
+}
+
+@(test)
+tile_frames :: proc(t: ^testing.T) {
+    // 70 by 65: two columns and two rows, with the pointer on the last pixel.
+    good := []byte{TILES_KEY | TILES_POINTER, 4, 70, 0, 65, 0, 69, 0, 64, 0, 2, 0,
+                   1, 0, 1, 0, 0xc0, 0, 1, 2, 0, 0xfd, 0xc0}
+    testing.expect(t, valid_tiles(good) && valid_tiles([]byte{0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0}))
+    for i in 0..<len(good) { testing.expect(t, !valid_tiles(good[:i])) }
+    b: [24]byte
+    testing.expect(t, !valid_tiles(b[:copy(b[:], good)+1]), "something after the last tile")
+    for bad in ([][2]int{{0, 4}, {0, 1}, {1, 5}, {2, 0}, {3, 0x41}, {4, 0}, {6, 70}, {8, 65}, {10, 1}, {10, 3}, {12, 2}, {13, 1}, {13, 2}, {14, 0}, {14, 2}, {17, 0xff}}) {
+        copy(b[:], good)
+        b[bad[0]] = byte(bad[1])
+        testing.expectf(t, !valid_tiles(b[:len(good)]), "%v was accepted", bad)
     }
 }
 

@@ -168,7 +168,7 @@ static const char *const hevc[] = {
 #endif
     "libx265", NULL};
 
-// Encodes with the codec asked for, or with adapt in the other one when nothing here encodes the first.
+// Encodes with the codec asked for, or with adapt in another one when nothing here encodes the first.
 // Returns the size with two bytes before the picture, its codec and whether it is a keyframe, or -1.
 int eco_encode_video(Encoder **slot, const uint8_t *rgb, int sw, int sh, int w, int h, int codec,
                      int adapt, int fps, int kbps, int force, uint8_t *out, int capacity) {
@@ -182,8 +182,9 @@ int eco_encode_video(Encoder **slot, const uint8_t *rgb, int sw, int sh, int w, 
     eco_encoder_close(e);
     *slot = NULL;
     const char *choice = getenv("ECO_VIDEO_ENCODER");
-    for (int k = 0; k <= !!adapt; ++k) {
-        int kind = k ? 5 - codec : codec; // 2 is H.264 and 3 HEVC
+    for (int k = 1; k <= (adapt ? 3 : 1); ++k) {
+        int kind = k == 1 ? codec : k; // 2 is H.264 and 3 HEVC. Nothing here encodes the others
+        if (k == codec || (kind != 2 && kind != 3)) continue;
         for (const char *const *names = kind == 2 ? h264 : hevc; *names; ++names) {
             int hardware = **names != '=';
             const char *name = *names + !hardware;

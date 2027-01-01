@@ -70,7 +70,7 @@ class HelperCall(StreamRequestHandler):
                         continue
                     if kind == "die" and sent >= 20:
                         return
-                    recording = server.recordings[name]
+                    recording = server.recordings["mjpeg" if name == "broken" and body[4] == 1 else name]
                     # A request for a keyframe comes first, and the recording has one every twenty frames.
                     self.reply(recording[sent % len(recording)])
                     sent += 1
@@ -262,15 +262,30 @@ def waiting(bench):
         window.ends(125)
 
 
+def tiles(window):
+    """What did not come again stays, to the last bit, and the pointer is over it. The window is 1.8 times the picture."""
+    time.sleep(1)
+    pixel = window.shot("tiles-later")
+    assert pixel(20, 20) == pixel(300, 550) == (230, 20, 20) and pixel(1100, 20) == pixel(900, 550) == (20, 20, 230)
+    colors = {pixel(x, y) for x in range(0, 560) for y in range(180, 214)}
+    assert (0x17, 0x14, 0x2a) in colors and (230, 230, 230) in colors, "no pointer over the square"
+
+
 def codecs(bench):
     """The codec that comes is the one shown, whatever was asked."""
     bench.start_helper()
     helper = bench.helper
     with bench.server():
-        for mode in ("h264", "hevc", "adapted", "mjpeg"):
+        for mode in ("h264", "hevc", "adapted", "mjpeg", "av1", "tiles", "from-tiles"):
+            if not bench.recordings[mode]:
+                print(f"{mode}: this FFmpeg has no encoder to record it")
+                continue
             helper.mode = mode
-            with Window(bench, "view", "--codec", "h264" if mode == "mjpeg" else "hevc") as window:
+            asked = {"mjpeg": "h264", "av1": "av1", "tiles": "tiles", "from-tiles": "tiles"}.get(mode, "hevc")
+            with Window(bench, "view", "--codec", asked) as window:
                 window.playing(mode)
+                if mode == "tiles":
+                    tiles(window)
                 window.do("quit")
                 window.ends(0)
         # One that this computer cannot decode is replaced by JPEG in the same window.
@@ -282,8 +297,17 @@ def codecs(bench):
             deadline = time.monotonic() + 10
             while helper.requests.get(timeout=10)[4] != 1:
                 assert time.monotonic() < deadline, "never asked for JPEG"
-            helper.mode = "mjpeg"
             window.until(PLAYING)
+        # Tiles with a chunk that is not theirs, or that change a picture that is not here, are not shown.
+        start = bench.recordings["tiles"][0]
+        for name, frame in (("translucent", start[:-1] + b"\xff"), ("keyless", bytes([5, 0, start[2] & ~1]) + start[3:])):
+            bench.recordings["broken"] = [frame] * 40
+            while not helper.requests.empty():
+                helper.requests.get()
+            with Window(bench, "view", "--codec", "tiles") as window:
+                window.until(PLAYING)
+                asked = [body[4] for body in list(helper.requests.queue)]
+                assert asked[0] == 5 and asked[-1] == 1, (name, asked)
 
 
 def failures(bench):

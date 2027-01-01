@@ -15,6 +15,14 @@ video_replies_are_checked :: proc(t: ^testing.T) {
     testing.expect(t, !valid_video_response({codec = .Hevc, adapt = true}, response))
     jpeg := []byte{0, 1, 1, 0xff, 0xd8, 0xff, 0xd9}
     testing.expect(t, valid_video_response({codec = .Mjpeg}, jpeg) && !valid_video_response(h264, jpeg))
+    av1 := []byte{0, 4, 1, 0x12, 0, 0x0a, 0x0b}
+    testing.expect(t, valid_video_response({codec = .Av1}, av1) && !valid_video_response(h264, av1))
+    av1[4] = 1
+    testing.expect(t, !valid_video_response({codec = .Av1}, av1))
+    tiles := []byte{0, 5, 1, dw.TILES_KEY, 0, 8, 0, 8, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0xfd, 0xc1}
+    testing.expect(t, valid_video_response({codec = .Tiles}, tiles) && !valid_video_response({codec = .Tiles}, tiles[:20]))
+    tiles[2] = 0
+    testing.expect(t, !valid_video_response({codec = .Tiles}, tiles), "both say whether it is a key")
 }
 
 @(test)

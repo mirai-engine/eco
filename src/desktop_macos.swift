@@ -36,10 +36,10 @@ final class VideoEncoder {
     private let output = DispatchSemaphore(value: 0)
     private var result: [UInt8]?
 
-    // Adapting goes on to the other codec and then to JPEG, which needs no encoder.
+    // Adapting goes on to another codec and then to JPEG, which needs no encoder.
     static func kinds(_ codec: UInt8, adapt: Bool) -> [Kind] {
         if codec == jpeg { return [Kind(codec: jpeg, hardware: false)] }
-        let codecs = adapt ? [codec, h264 + hevc - codec] : [codec]
+        let codecs = ([codec] + (adapt ? [h264, hevc].filter { $0 != codec } : [])).filter { $0 <= hevc }
         return codecs.flatMap { [Kind(codec: $0, hardware: true), Kind(codec: $0, hardware: false)] } +
                (adapt ? [Kind(codec: jpeg, hardware: false)] : [])
     }
@@ -426,7 +426,7 @@ private final class VideoFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unch
     }
 
     func frame(_ r: [UInt8]) throws -> [UInt8] {
-        guard r.count == 14, get16(r, 2) <= dimMax, (1...3).contains(r[4]), (1...60).contains(r[5]),
+        guard r.count == 14, get16(r, 2) <= dimMax, (1...5).contains(r[4]), (1...60).contains(r[5]),
               Int(r[6]) <= monitorsMax, r[7] <= 1, (100...200000).contains(get32(r, 8)), r[12] <= 3,
               (1...100).contains(r[13]) else { throw DesktopError.invalid }
         if !config.elementsEqual(r.prefix(12)) {

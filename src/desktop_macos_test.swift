@@ -61,6 +61,7 @@ struct VideoHistoryTest {
         typealias Kind = VideoEncoder.Kind
         let kinds = VideoEncoder.kinds(VideoEncoder.hevc, adapt: true)
         precondition(kinds.map { $0.codec } == [3, 3, 2, 2, 1])
+        precondition(VideoEncoder.kinds(5, adapt: true).map { $0.codec } == [2, 2, 3, 3, 1] && VideoEncoder.kinds(4, adapt: false).isEmpty)
         precondition(VideoEncoder.kinds(VideoEncoder.h264, adapt: false).map { $0.codec } == [2, 2])
         for kind in kinds {
             guard let (encoder, first) = VideoEncoder.open([kind], fps: 60, kbps: 8000, quality: 70, image: picture(0)) else {

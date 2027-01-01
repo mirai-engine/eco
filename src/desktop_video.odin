@@ -16,6 +16,10 @@ valid_video_response :: proc(video: dw.Video, response: []byte) -> bool {
     if len(response) < 7 || response[1] < byte(min(dw.Codec)) || response[1] > byte(max(dw.Codec)) ||
        response[1] != byte(video.codec) && !video.adapt || response[2] > dw.VIDEO_KEY { return false }
     b := response[3:]
-    if dw.Codec(response[1]) == .Mjpeg { return b[0] == 0xff && b[1] == 0xd8 }
+    #partial switch dw.Codec(response[1]) {
+    case .Mjpeg: return b[0] == 0xff && b[1] == 0xd8
+    case .Av1: return b[0] == 0x12 && b[1] == 0 // a temporal delimiter
+    case .Tiles: return response[2] == b[0] & dw.TILES_KEY && dw.valid_tiles(b)
+    }
     return b[0] == 0 && b[1] == 0 && (b[2] == 1 || (b[2] == 0 && b[3] == 1 && len(b) > 4))
 }

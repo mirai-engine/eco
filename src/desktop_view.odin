@@ -127,7 +127,7 @@ desktop_view :: proc(payload: []byte, view_only: bool) -> int {
     v.host, v.view_only = strings.clone(env("ECO_HOST")), view_only
     defer delete(v.host)
     copy(v.request[:], payload)
-    if v.video() == 0 { v.request[5] = byte(dw.Codec.Mjpeg) }
+    if v.video() == 0 && v.request[5] != byte(dw.Codec.Tiles) { v.request[5] = byte(dw.Codec.Mjpeg) }
     text :: proc(value: string) -> cstring { return strings.clone_to_cstring(value, context.temp_allocator) }
     v.window = v.open(text(v.host if v.host != "" else "Eco"), text(ui_font()))
     if v.window == nil { return view_exit("cannot open a window here") }

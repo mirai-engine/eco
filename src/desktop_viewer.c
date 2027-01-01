@@ -22,7 +22,8 @@
 #define EXPORT __attribute__((visibility("default")))
 #endif
 
-enum { MJPEG = 1, H264, HEVC };
+enum { MJPEG = 1, H264, HEVC, AV1, TILES };
+enum { TILE = 64, TILES_HEADER = 12, TILES_KEY = 1, TILES_POINTER = 2 }; // desktop_wire/video.odin has the format
 enum { CONNECTING, FAILED, VIDEO };      // what the window shows
 enum { CLOSED = -1, RETRY = -2 };        // what poll says besides desktop_wire actions
 enum { MOVE = 3, MOUSE_DOWN, MOUSE_UP, SCROLL = 8, CLIPBOARD_SET = 12, KEY_DOWN = 15, KEY_UP, RELEASE };
@@ -40,7 +41,7 @@ typedef struct { int x, y, a, b; char text[131073]; } Input;
 typedef struct {
     SDL_Window *window;
     SDL_Renderer *renderer;
-    SDL_Texture *texture;
+    SDL_Texture *texture, *pointer;
     TTF_TextEngine *engine;
     TTF_Font *title, *body;
     float scale;
@@ -56,6 +57,7 @@ typedef struct {
     enum AVPixelFormat hardware;
     int codec, software, failures;
     int width, height;
+    int tiled, shape, pointed, pointer_x, pointer_y; // the owner's pointer, when it does not come in the picture
     float wheel_x, wheel_y;
 } Viewer;
 
@@ -159,6 +161,37 @@ static SDL_FRect picture(Viewer *v) {
     return r;
 }
 
+// The owner's pointer as Nexus draws it: an arrow with its tip at 0, 0, or a double one around 7, 9.
+enum { POINTER_W = 15, POINTER_H = 20 };
+static int inside_arrow(int shape, int x, int y) {
+    int a = x - 7, b = y - 9;
+    if (shape == 2) { int c = a; a = b; b = c; }
+    if (shape == 4) a = -a;
+    if (shape < 3) return SDL_abs(a) <= 6 && SDL_abs(b) <= (SDL_abs(a) < 3 ? 0 : 6 - SDL_abs(a));
+    return SDL_abs(a) <= 5 && SDL_abs(b) <= 5 && (a == b || (a * b >= 0 && SDL_abs(a + b) >= 6 && SDL_abs(a - b) <= 4));
+}
+
+static void draw_pointer(Viewer *v, SDL_FRect r, int shape) {
+    static const Uint16 inks[19] = {0, 0, 2, 6, 14, 30, 62, 126, 254, 510, 1022, 126, 110, 102, 194, 192, 384, 384, 0},
+                        edges[19] = {1, 3, 5, 9, 17, 33, 65, 129, 257, 513, 1025, 3969, 145, 153, 293, 291, 577, 576, 384};
+    if (!v->pointer || v->shape != shape) {
+        Uint32 pixels[POINTER_W * POINTER_H] = {0};
+        for (int i = 0; i < POINTER_W * POINTER_H; ++i) {
+            int x = i % POINTER_W, y = i / POINTER_W, ink = 0, edge = 0;
+            if (shape) {
+                ink = inside_arrow(shape, x, y);
+                for (int j = 0; j < 9; ++j) edge |= inside_arrow(shape, x + j % 3 - 1, y + j / 3 - 1);
+            } else if (y < 19) ink = inks[y] >> x & 1, edge = edges[y] >> x & 1;
+            pixels[i] = ink ? 0xff17142a : edge ? 0xffffffff : 0;
+        }
+        if (!v->pointer) v->pointer = SDL_CreateTexture(v->renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, POINTER_W, POINTER_H);
+        SDL_UpdateTexture(v->pointer, NULL, pixels, POINTER_W * 4);
+        v->shape = shape;
+    }
+    float s = r.w / v->width, x = v->pointer_x - (shape ? 7 : 0), y = v->pointer_y - (shape ? 9 : 0);
+    SDL_RenderTexture(v->renderer, v->pointer, NULL, &(SDL_FRect){r.x + x * s, r.y + y * s, POINTER_W * s, POINTER_H * s});
+}
+
 static int present(Viewer *v) {
     int w = 0, h = 0;
     v->dirty = 0;
@@ -177,6 +210,7 @@ static int present(Viewer *v) {
     else {
         SDL_FRect r = picture(v);
         SDL_RenderTexture(v->renderer, v->texture, NULL, &r);
+        if (v->pointed) draw_pointer(v, r, v->pointed - 1);
         if (v->notice_until) {
             float s = v->scale, used, limit = SDL_min(w - 56 * s, 480 * s);
             float height = text(v, v->body, v->notice, 0, 0, limit, -1, &used);
@@ -234,7 +268,7 @@ static void close_decoder(Viewer *v) {
 static int open_decoder(Viewer *v, int id) {
     close_decoder(v);
     if (!eco_media()) return 0;
-    const AVCodec *codec = avcodec_find_decoder(id == H264 ? AV_CODEC_ID_H264 : AV_CODEC_ID_HEVC);
+    const AVCodec *codec = avcodec_find_decoder(id == H264 ? AV_CODEC_ID_H264 : id == HEVC ? AV_CODEC_ID_HEVC : AV_CODEC_ID_AV1);
     if (!codec) return 0;
     if (!v->frame) v->frame = av_frame_alloc();
     if (!v->cpu) v->cpu = av_frame_alloc();
@@ -268,6 +302,70 @@ static int decode_jpeg(Viewer *v, const uint8_t *data, int size) {
     int ok = resize_texture(v, SDL_PIXELFORMAT_RGB24, w, h) && SDL_UpdateTexture(v->texture, NULL, pixels, w * 3);
     stbi_image_free(pixels);
     return ok ? 1 : -1;
+}
+
+// One tile of QOI chunks, in rows of TILE pixels. False unless they fill it and nothing is left.
+static int decode_tile(const uint8_t *p, const uint8_t *end, int w, int h, Uint32 *out) {
+    Uint32 seen[64] = {0}, color = 0xff000000;
+    int run = 0;
+    for (int y = 0; y < h; ++y, out += TILE)
+        for (int x = 0; x < w; ++x) {
+            if (run) { --run; out[x] = color; continue; }
+            if (p == end) return 0;
+            int op = *p++, r = color >> 16 & 255, g = color >> 8 & 255, b = color & 255;
+            if (op == 0xff) return 0;
+            if (op == 0xfe) {
+                if (end - p < 3) return 0;
+                r = p[0]; g = p[1]; b = p[2];
+                p += 3;
+            } else if (op >= 0xc0) run = op & 63;
+            else if (op >= 0x80) {
+                if (p == end) return 0;
+                int green = (op & 63) - 32;
+                r += green + (*p >> 4) - 8;
+                g += green;
+                b += green + (*p++ & 15) - 8;
+            } else if (op >= 0x40) {
+                r += (op >> 4 & 3) - 2;
+                g += (op >> 2 & 3) - 2;
+                b += (op & 3) - 2;
+            } else {
+                // A place that no pixel took yet holds zero, without alpha, and no encoder names it.
+                if (!seen[op]) return 0;
+                out[x] = color = seen[op];
+                continue;
+            }
+            r &= 255; g &= 255; b &= 255;
+            out[x] = color = 0xff000000 | (Uint32)r << 16 | (Uint32)g << 8 | (Uint32)b;
+            seen[(r * 3 + g * 5 + b * 7 + 255 * 11) & 63] = color;
+        }
+    return !run && p == end;
+}
+
+static int decode_tiles(Viewer *v, const uint8_t *data, int size) {
+#define U16(p) ((p)[0] | (p)[1] << 8)
+    const uint8_t *p = data + TILES_HEADER, *end = data + size;
+    if (size < TILES_HEADER) return -1;
+    int width = U16(data + 2), height = U16(data + 4), count = U16(data + 10);
+    // Without a key it is a change to the picture that is here.
+    int follows = v->tiled && v->texture && v->width == width && v->height == height;
+    if (!width || !height || (!(data[0] & TILES_KEY) && !follows)) return -1;
+    if (!resize_texture(v, SDL_PIXELFORMAT_XRGB8888, width, height)) return -1;
+    for (v->tiled = 1; count--;) {
+        Uint32 pixels[TILE * TILE];
+        if (end - p < 4) return -1;
+        int x = p[0] * TILE, y = p[1] * TILE, n = U16(p + 2);
+        SDL_Rect area = {x, y, SDL_min(TILE, width - x), SDL_min(TILE, height - y)};
+        p += 4;
+        if (area.w < 1 || area.h < 1 || end - p < n || !decode_tile(p, p + n, area.w, area.h, pixels) ||
+            !SDL_UpdateTexture(v->texture, &area, pixels, TILE * 4)) return -1;
+        p += n;
+    }
+    v->pointed = data[0] & TILES_POINTER ? 1 + SDL_min(data[1], 4) : 0;
+    v->pointer_x = U16(data + 6);
+    v->pointer_y = U16(data + 8);
+    return p == end ? 1 : -1;
+#undef U16
 }
 
 // 1 with a new picture, 0 when the decoder wants more first, -1 when it fails.
@@ -309,6 +407,7 @@ EXPORT void eco_view_close(Viewer *v) {
     if (v->packet) av_packet_free(&v->packet);
     if (v->sws) sws_freeContext(v->sws);
     SDL_DestroyTexture(v->texture);
+    SDL_DestroyTexture(v->pointer);
     TTF_DestroyRendererTextEngine(v->engine);
     TTF_CloseFont(v->title);
     TTF_CloseFont(v->body);
@@ -341,7 +440,7 @@ EXPORT Viewer *eco_view_open(const char *title, const char *font) {
     return v;
 }
 
-// Whether H.264 and HEVC can be shown. JPEG always can.
+// Whether H.264, HEVC and AV1 can be shown. JPEG and tiles always can.
 EXPORT int eco_view_video(void) { return eco_media(); }
 
 EXPORT void eco_view_status(Viewer *v, int failed, const char *heading, const char *detail) {
@@ -353,6 +452,7 @@ EXPORT void eco_view_status(Viewer *v, int failed, const char *heading, const ch
     close_decoder(v);
     SDL_DestroyTexture(v->texture);
     v->texture = NULL;
+    v->tiled = v->pointed = 0;
     SDL_SetWindowKeyboardGrab(v->window, false);
     present(v);
 }
@@ -369,7 +469,9 @@ static int focused(Viewer *v) { return (SDL_GetWindowFlags(v->window) & SDL_WIND
 // 1 when the picture is on screen, 0 when it needs more frames first, -1 when this computer cannot decode it.
 EXPORT int eco_view_draw(Viewer *v, int codec, const uint8_t *data, int size) {
     int result;
+    if (codec != TILES) v->tiled = v->pointed = 0;
     if (codec == MJPEG) result = decode_jpeg(v, data, size);
+    else if (codec == TILES) result = decode_tiles(v, data, size);
     else {
         if (v->codec != codec && !open_decoder(v, codec)) return -1;
         result = decode_video(v, data, size);

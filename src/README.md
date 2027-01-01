@@ -986,7 +986,7 @@ bin/eco desktop stream 4 | ffplay -f mjpeg -i -
 | `info` | `[--max-dim N]` |
 | `capture` | `[--monitor ID] [--max-dim N] [--format jpeg\|png] [--quality Q] [--no-cursor] [--meta]` |
 | `stream [FPS]` | `[--monitor ID] [--max-dim N] [--quality Q] [--no-cursor]`; JPEG, 1..10 FPS, default 4 |
-| `view`, `control`, `stream --fps N` | `[--codec h264\|hevc\|mjpeg] [--bitrate KBPS] [--monitor ID] [--max-dim N] [--no-cursor]` |
+| `view`, `control`, `stream --fps N` | `[--codec h264\|hevc\|av1\|tiles\|mjpeg] [--bitrate KBPS] [--monitor ID] [--max-dim N] [--no-cursor]` |
 | `move X Y` | pointer flags |
 | `click X Y [left\|right\|middle]` | `[--count 1\|2\|3]`, `--double`, `--triple`, `[--mods MODS]`, pointer flags |
 | `mouse-down`, `mouse-up` | `[X Y] [BUTTON]`, pointer flags; without a point they act where the remote pointer is. A button left down goes up 30 seconds after the last command |
@@ -1037,6 +1037,7 @@ Use matching versions of the CLI, client daemon, server and helper.
 ./src/build.sh viewer
 bin/eco desktop view
 bin/eco desktop control --codec hevc --fps 60 --bitrate 18000 --max-dim 1920 --monitor 1
+bin/eco desktop control --codec tiles
 bin/eco desktop stream --codec h264 --fps 60 --bitrate 8000 > desktop.h264
 bin/eco desktop stream --codec hevc --fps 60 | ffplay -fflags nobuffer -flags low_delay -f hevc -
 bin/eco desktop stream --codec mjpeg --fps 20 --quality 75 | ffplay -f mjpeg -
@@ -1067,8 +1068,13 @@ Check the direct path with `eco --host NAME route` before opening the desktop.
 `stream` without video options retains concatenated JPEGs at 4 FPS, or 1 through 10 with positional
 FPS. Only JPEG takes `--quality`.
 
+`--codec tiles` is for a local network: the whole screen without loss, in squares of 64 by 64 pixels, where only
+those that changed travel. It takes no `--max-dim` or `--bitrate`, and the viewer draws the owner's pointer, which
+travels apart. Today Nexus OS sends tiles. `--codec av1` shows AV1 from a computer that encodes it. The helpers here
+encode neither, so `view` and `control` get H.264 or HEVC from them.
+
 `--codec` is where `view` and `control` start. When no encoder of the host gives that codec, the helper goes
-on to the other of H.264 and HEVC, and then to JPEG, and the viewer shows what arrives. A viewer that cannot
+on to H.264 or HEVC, and then to JPEG, and the viewer shows what arrives. A viewer that cannot
 decode it asks for JPEG by itself. `stream` never changes the codec of its output.
 
 Linux tries NVENC, VAAPI render nodes, then libx264 or libopenh264, or libx265, in software. Windows
@@ -1108,7 +1114,22 @@ Video is one stream. Each frame is an `Info` message with its size in 32 bits an
 while more frames are on their way than a round trip holds, so a slow path lowers the frame rate instead
 of adding delay. A lost datagram is sent again and no frame is skipped. An access unit can be up to
 4 MiB. Plain JPEG requests keep their 256 KiB limit. H.264 and HEVC stdout is raw Annex B with
-repeated parameter sets at keyframes.
+repeated parameter sets at keyframes. An AV1 frame is one temporal unit in the low-overhead format, which starts with a
+temporal delimiter (`12 00`) and at keyframes goes on with a sequence header.
+
+A frame of tiles is 12 bytes and then its tiles, little endian:
+
+| At | Size | What |
+| --- | --- | --- |
+| 0 | 1 | 1: nothing of the picture before this frame counts. 2: the owner's pointer is on the screen |
+| 1 | 1 | shape of the pointer: 0 arrow, 1 horizontal, 2 vertical, 3 falling diagonal, 4 rising diagonal |
+| 2 | 2, 2 | width and height of the screen |
+| 6 | 2, 2 | x and y of the pointer |
+| 10 | 2 | how many tiles follow, maybe none |
+| each | 1, 1, 2 | column, row and size, then that many bytes of [QOI](https://qoiformat.org/qoi-specification.pdf) chunks |
+
+Tiles go from left to right and from top to bottom. Each one starts QOI again, without its header and end marker, and
+fills its square, which is smaller at the right and bottom edges. What does not fit in 4 MiB goes in the next frame.
 
 `Desktop_Control` opens with version 2 and action 14. The server passes that to the helper with the
 name it keeps for the device, up to 64 bytes; it refuses a name sent by the client. Each subsequent `Input` message carries one
