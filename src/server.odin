@@ -862,6 +862,7 @@ serve :: proc(endpoint: net.Endpoint, own: tp.Key_Pair, clients: string,
         if net_changed(&server.network) {
             tp.endpoint_network_changed(&server.network.endpoint, &server.internet.mapping.port)
             server.internet.wait = 0
+            if server.relayed && server.internet.connected { registration_advertise(server) }
         }
         if server.relayed { tick_registration(server) }
         timeout: c.int = 1000

@@ -15,6 +15,9 @@ STREAM_MAX :: 16
 STREAM_BYTES :: 4 << 20
 CONNECT_SECONDS :: 4.0
 INSIDE :: 1
+LAN_BROADCASTS_MAX :: 32
+LAN_BROADCAST_DELAY :: 200*time.Millisecond
+LAN_BROADCAST_REFRESH :: 2*time.Second
 // One operation and its bytes. On a local stream its length goes before it in two bytes.
 MESSAGE_MAX :: 16*1024
 FRAME_MAX :: MESSAGE_MAX+2
@@ -36,6 +39,9 @@ Net :: struct {
     // The port of a computer on this network, which may have another address by now.
     lan_port: u16,
     asked, sent, probed: time.Tick,
+    broadcasts: [LAN_BROADCASTS_MAX]net.IP4_Address,
+    broadcast_count: int,
+    broadcasts_at: time.Tick,
     local: tp.Address, // that this computer reaches the internet from
     looked: time.Tick,
 }
@@ -108,7 +114,34 @@ net_changed :: proc(n: ^Net) -> bool {
     n.looked = time.tick_now()
     was := n.local
     n.local = tp.address_local(n.udp.address.kind, 1)
-    return !first && n.local.kind != .None && (slept || n.local != was)
+    changed := !first && n.local.kind != .None && (slept || n.local != was)
+    if changed { n.broadcasts_at = {} }
+    return changed
+}
+
+lan_broadcast_targets :: proc(port: u16, subnets: []net.IP4_Address, out: ^[LAN_BROADCASTS_MAX+1]tp.Address) -> []tp.Address {
+    if port == 0 { return nil }
+    all := tp.address_ip4(255, 255, 255, 255, int(port))
+    out[0] = all
+    count := 1
+    for ip in subnets {
+        if count >= len(out) { break }
+        addr := tp.address_ip4(ip[0], ip[1], ip[2], ip[3], int(port))
+        dup := false
+        for prev in out[:count] { if prev == addr { dup = true; break } }
+        if dup { continue }
+        out[count] = addr
+        count += 1
+    }
+    return out[:count]
+}
+
+net_broadcast_refresh :: proc(n: ^Net, now: time.Tick) {
+    if n.broadcasts_at != {} && time.tick_diff(n.broadcasts_at, now) < LAN_BROADCAST_REFRESH { return }
+    n.broadcasts_at = now
+    if subnets, ok := subnet_broadcasts(); ok {
+        n.broadcast_count = copy(n.broadcasts[:], subnets)
+    }
 }
 
 net_inside :: proc(address: tp.Address) -> bool { return address.kind == .IP4 && address.zone == INSIDE }
@@ -137,15 +170,19 @@ net_send :: proc(data: rawptr, batch: []tp.Datagram) {
     tp.udp_transport(&n.udp).send(&n.udp, batch)
     if n.lan_port == 0 { return }
     now := time.tick_now()
-    copies := time.tick_diff(n.probed, now) >= 100*time.Millisecond // a batch at a time, whole
+    copies := n.probed == {} || time.tick_diff(n.probed, now) >= 100*time.Millisecond // a batch at a time, whole
     for datagram in batch {
         if datagram.address.port != n.lan_port { continue }
         if n.asked == {} || time.tick_diff(n.sent, now) > 2*time.Second { n.asked = now }
         n.sent = now
-        if !copies || time.tick_diff(n.asked, now) < 400*time.Millisecond { continue }
+        if !copies || time.tick_diff(n.asked, now) < LAN_BROADCAST_DELAY { continue }
         n.probed = now
-        copied := [1]tp.Datagram{{tp.address_ip4(255, 255, 255, 255, int(n.lan_port)), datagram.bytes}}
-        tp.udp_transport(&n.udp).send(&n.udp, copied[:])
+        net_broadcast_refresh(n, now)
+        targets: [LAN_BROADCASTS_MAX+1]tp.Address
+        copied: [LAN_BROADCASTS_MAX+1]tp.Datagram
+        dests := lan_broadcast_targets(n.lan_port, n.broadcasts[:n.broadcast_count], &targets)
+        for addr, i in dests { copied[i] = {addr, datagram.bytes} }
+        tp.udp_transport(&n.udp).send(&n.udp, copied[:len(dests)])
     }
 }
 

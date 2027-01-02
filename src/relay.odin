@@ -252,6 +252,73 @@ mapping_advertise :: proc(m: ^Mapping, e: ^tp.Endpoint, hub: tp.Connection, list
     else if listens { _ = tp.connection_advertise(e, hub, nil) }
 }
 
+ADVERTISE_REFRESH :: 3*time.Second
+
+// Private RFC 1918 and CGNAT/Tailscale IPv4 addresses that a listener may advertise to its coordinator.
+is_local_advertise_ip4 :: proc(ip: net.IP4_Address) -> bool {
+    return ip[0] == 10 ||
+           ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31 ||
+           ip[0] == 192 && ip[1] == 168 ||
+           ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127
+}
+
+collect_advertise_addresses :: proc(listen: net.Endpoint, mapped: tp.Address, lan_enabled: bool,
+                                    default_local: tp.Address, interfaces: []net.Network_Interface) -> (out: [tp.ADDRESSES]tp.Address, count: int) {
+    add :: proc(out: ^[tp.ADDRESSES]tp.Address, count: ^int, addr: tp.Address) {
+        if addr.kind == .None || count^ >= len(out) { return }
+        for prev in out[:count^] { if prev == addr { return } }
+        out[count^] = addr
+        count^ += 1
+    }
+    add(&out, &count, mapped)
+    if !lan_enabled || listen.port <= 0 || listen.port > 65535 { return }
+    ip, is_ip4 := listen.address.(net.IP4_Address)
+    if !is_ip4 || net.is_loopback(ip) { return }
+    if net.is_unspecified(ip) {
+        if default_local.kind == .IP4 {
+            dip := net.IP4_Address{default_local.ip[0], default_local.ip[1], default_local.ip[2], default_local.ip[3]}
+            if is_local_advertise_ip4(dip) { add(&out, &count, tp.address_ip4(dip[0], dip[1], dip[2], dip[3], listen.port)) }
+        }
+        for iface in interfaces {
+            if iface.link.state != {} && .Up not_in iface.link.state || .Loopback in iface.link.state { continue }
+            for lease in iface.unicast {
+                uip := lease.address.(net.IP4_Address) or_continue
+                if is_local_advertise_ip4(uip) { add(&out, &count, tp.address_ip4(uip[0], uip[1], uip[2], uip[3], listen.port)) }
+            }
+        }
+        return
+    }
+    if is_local_advertise_ip4(ip) { add(&out, &count, tp.address_ip4(ip[0], ip[1], ip[2], ip[3], listen.port)) }
+    return
+}
+
+server_advertise_addresses :: proc(listen: net.Endpoint, mapped: tp.Address, lan_enabled: bool) -> ([tp.ADDRESSES]tp.Address, int) {
+    default_local: tp.Address
+    interfaces: []net.Network_Interface
+    if lan_enabled && listen.port > 0 && listen.port <= 65535 {
+        if ip, is_ip4 := listen.address.(net.IP4_Address); is_ip4 && net.is_unspecified(ip) {
+            context.allocator = context.temp_allocator
+            default_local = tp.address_local(.IP4, listen.port)
+            if found, err := net.enumerate_interfaces(); err == nil { interfaces = found }
+        }
+    }
+    return collect_advertise_addresses(listen, mapped, lan_enabled, default_local, interfaces)
+}
+
+registration_advertise :: proc(s: ^Server, force := false) {
+    r, e := &s.internet, &s.network.endpoint
+    r.advertised_at = time.tick_now()
+    mapped := mapping_external(&r.mapping)
+    listen := s.listen
+    if listen.port == 0 { listen.port = int(s.network.udp.address.port) }
+    addrs, count := server_advertise_addresses(listen, mapped, env("ECO_LAN") != "0")
+    changed := force || mapped != r.mapping.told || count != r.advertised_count || addrs != r.advertised
+    r.mapping.told = mapped
+    if !changed { return }
+    r.advertised, r.advertised_count = addrs, count
+    _ = tp.connection_advertise(e, r.id, addrs[:count])
+}
+
 // The connection of a listener to the coordinator, on the socket that faces the internet.
 Registration :: struct {
     config: Relay_Config,
@@ -259,6 +326,9 @@ Registration :: struct {
     connected: bool,
     tried: time.Tick,
     mapping: Mapping,
+    advertised: [tp.ADDRESSES]tp.Address,
+    advertised_count: int,
+    advertised_at: time.Tick,
     published: Invite_Tag,
     announced: time.Tick,
     admitted: [dynamic]byte, // what publish_admissions said last
@@ -276,7 +346,9 @@ tick_registration :: proc(s: ^Server) {
         r.id, _ = tp.endpoint_connect(e, {peer = r.config.key, addresses = relay_addresses(r.config, &addresses)})
     }
     if !r.connected { return }
-    if mapping_external(&r.mapping) != r.mapping.told { mapping_advertise(&r.mapping, e, r.id, true) }
+    if mapping_external(&r.mapping) != r.mapping.told || r.advertised_at == {} || time.tick_since(r.advertised_at) >= ADVERTISE_REFRESH {
+        registration_advertise(s)
+    }
     publish_invite(s)
     publish_admissions(s)
 }
@@ -293,9 +365,10 @@ registration_event :: proc(s: ^Server, event: tp.Event) {
     #partial switch event.kind {
     case .Connected:
         r.connected, r.wait = true, 0
-        mapping_advertise(&r.mapping, e, r.id, true)
+        registration_advertise(s, force = true)
     case .Disconnected:
         r.id, r.connected, r.published, r.tried = 0, false, {}, time.tick_now()
+        r.advertised, r.advertised_count, r.advertised_at = {}, 0, {}
         r.wait = max(r.wait, time.Second)
         clear(&r.admitted)
         r.admitted_at = {}

@@ -10,7 +10,7 @@ package transport
 // address the NAT of the other drops, and neither finds the other alone. The one that gets no answers asks,
 // also when it is the other that moved.
 
-@(private) ADDRESSES :: 6
+ADDRESSES :: 6
 @(private) INTRODUCTIONS :: 8 // different ones that a peer may ask for in INTRODUCTION_INTERVAL
 @(private) INTRODUCTION_INTERVAL :: 0.2
 @(private) ASKS_RATE :: 10 // that it may ask for in a second, each peer that hears of it counted, and at once
